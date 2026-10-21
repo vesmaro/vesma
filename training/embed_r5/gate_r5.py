@@ -44,6 +44,7 @@ if str(TRAIN_DIR.parent) not in sys.path:
     sys.path.insert(0, str(TRAIN_DIR.parent))
 
 from training.embed_r5 import eval_surfaces_r5 as es5  # noqa: E402
+from training.embed_r5 import paq1_ext  # noqa: E402  (PA-Q1 reporting, used with --paq1)
 
 ENGINE_PYTHON = "/var/home/abyss/LABs/Projects/Project-Vesma/vesma/.venv/bin/python"
 GATE_LATENCY = TRAIN_DIR / "embed_r4" / "gate_latency.py"
@@ -141,6 +142,11 @@ def main() -> int:
     ap.add_argument("--sibling-pop", type=Path,
                     default=TRAIN_DIR / "runs" / "embed-r5" / "sibling_pop.json")
     ap.add_argument("--skip-latency-subprocess", action="store_true")
+    ap.add_argument("--paq1", action="store_true",
+                    help="PA-Q1 reporting extension (prereg owner briefing 2026-10-22): "
+                         "class x direction retrieval splits + per-side mono for candidate "
+                         "AND production, per-pair rank dump, G1..G5 verdict. Purely "
+                         "additive reporting — measurement mechanics unchanged.")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -176,11 +182,21 @@ def main() -> int:
         if abs(got - expected) > tol:
             raise SystemExit(f"PLUMBING ASSERT FAILED: prod {k} {got} != stored {expected}")
     print(f"[plumbing] production floors reproduced: {plumbing}", flush=True)
+    prod_paq1 = None
+    prod_sha = prod.weights_sha256
+    prod_dir_str = str(prod_dir)
+    if args.paq1:
+        prod_paq1 = paq1_ext.measure_per_pair(prod_vec, surfaces, prod_ev, "production")
+        print("[paq1] production per-pair mirrors OK (self-check vs evaluate_space)", flush=True)
     del prod, prod_vec, prod_ev
 
     cand = NanoHarness(artifact, f"candidate-{artifact.parent.name}")
     vec = cand.embed_all(texts)
     ev = es5.evaluate_proxy(vec, surfaces)
+    cand_paq1 = None
+    if args.paq1:
+        cand_paq1 = paq1_ext.measure_per_pair(vec, surfaces, ev, "candidate")
+        print("[paq1] candidate per-pair mirrors OK (self-check vs evaluate_space)", flush=True)
 
     p = ev["proxy"]
     mono_median = ev["retrieval"]["mono"]["overall"]["median_best_distractor_cos"]
@@ -297,6 +313,31 @@ def main() -> int:
         "runtime": {"wall_seconds": round(time.time() - t0, 1)},
         "s1m_g1_report": None,
     }
+    if args.paq1:
+        verdict = paq1_ext.paq1_gates(cand_paq1, prod_paq1)
+        report["paq1"] = {
+            "form": paq1_ext.FORM_NOTE,
+            "thresholds": paq1_ext.PAQ1_THRESHOLDS,
+            "direction_convention": "direction = query_lang->candidate_lang (e.g. en->ru = en query vs ru pool+correct); mono sides = language of the measured side text",
+            "production_artifact": {
+                "dir": prod_dir_str,
+                "weights_sha256": prod_sha,
+            },
+            "candidate": {k: v for k, v in cand_paq1.items() if k != "_rows"},
+            "production": {k: v for k, v in prod_paq1.items() if k != "_rows"},
+            "verdict_block": verdict,
+        }
+        pairs_out = args.out.with_suffix(".paq1_pairs.json")
+        pairs_out.write_text(json.dumps({
+            "kind": "embed-paq1-per-pair-rank-dump",
+            "created_utc": report["created_utc"],
+            "gate_set_sha256": surfaces["gate"]["sha256"],
+            "artifact_weights_sha256": cand.weights_sha256,
+            "production_weights_sha256": prod_sha,
+            "candidate": cand_paq1["_rows"],
+            "production": prod_paq1["_rows"],
+        }, indent=1, ensure_ascii=False))
+        print(f"[paq1] verdict={verdict['verdict']} per-pair dump -> {pairs_out}", flush=True)
     del prod_dir
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=1, ensure_ascii=False))

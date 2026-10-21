@@ -47,6 +47,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sibling-pop", type=Path,
                     default=TRAIN_DIR / "runs" / "embed-r7" / "sibling_pop.json")
     ap.add_argument("--skip-latency-subprocess", action="store_true")
+    ap.add_argument("--paq1", action="store_true",
+                    help="PA-Q1 reporting extension pass (owner prereg 2026-10-22): "
+                         "adds class x direction retrieval splits, per-side mono for "
+                         "candidate AND production, per-pair rank dump, G1..G5 verdict "
+                         "to the report. Measurement mechanics unchanged (r5 verbatim).")
     args = ap.parse_args(argv)
 
     out: Path = args.out
@@ -60,18 +65,30 @@ def main(argv: list[str] | None = None) -> int:
         "--artifact-dir", str(args.artifact_dir),
         "--out", str(tmp_out),
         "--sibling-pop", str(args.sibling_pop),
-    ] + (["--skip-latency-subprocess"] if args.skip_latency_subprocess else [])
+    ] + (["--skip-latency-subprocess"] if args.skip_latency_subprocess else []) \
+      + (["--paq1"] if args.paq1 else [])
     code = gate_main()
     if code != 0:
         return code
 
     report = json.loads(tmp_out.read_text())
-    report["kind"] = "embed-r7-single-shot-gate-pass"
-    report["round7_note"] = (
-        "round-7 decisive gate: mechanics/thresholds/population identical to round-5/6 "
-        "(training.embed_r5.gate_r5); artifact form prereg-fixed to int8-dynamic; "
-        "single pass, no re-rolls; the round-7 variable is llm-class data quality"
-    )
+    if args.paq1:
+        report["kind"] = "embed-r7-paq1-gate-pass"
+        report["paq1_note"] = (
+            "ADOPT-phase PA-Q1 pass per owner prereg 2026-10-22: the round-7 verdict is "
+            "AND(G1..G5) over retrieval numbers on the sealed gate set cb367577 (gate set "
+            "A; gate set v2 is a separate dispatch). Supersedes the defective cosine "
+            "framing per ArchCom 2026-10-20 (4/4); thresholds 0.93/0.90 of the old llm "
+            "gate are recorded but carry NO verdict weight here. Same measured pass as "
+            "the runner's single-shot discipline: one pass, no re-rolls."
+        )
+    else:
+        report["kind"] = "embed-r7-single-shot-gate-pass"
+        report["round7_note"] = (
+            "round-7 decisive gate: mechanics/thresholds/population identical to round-5/6 "
+            "(training.embed_r5.gate_r5); artifact form prereg-fixed to int8-dynamic; "
+            "single pass, no re-rolls; the round-7 variable is llm-class data quality"
+        )
     report_path.write_text(json.dumps(report, indent=1, ensure_ascii=False))
     tmp_out.unlink(missing_ok=True)
     print(f"-> {report_path}")
