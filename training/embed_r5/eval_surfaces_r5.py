@@ -5,8 +5,10 @@ One construction of every read-only evaluation surface, shared by
 train_r5.py (per-epoch monitoring, prereg §4.3) and export_r5.py
 (export-form measurement + the single-shot gate pass):
 
-  * gate set cb367577 (180 pairs): texts, canonical order, pair sides —
-    sha-asserted on every load;
+  * gate set (default: sealed set A cb367577, 180 pairs): texts, canonical
+    order, pair sides — sha-pinned on every load; ADOPT addendum-2 (bdb6238)
+    adds --gate-set/--expected-gate-sha/--distractor-pool overrides for the
+    gate-set-B dispatch (defaults = part-A behavior, bit-identical);
   * burned 144 pairs (corpus-v43-redo translated-dup/duplicate);
   * distractor pool 240/lang (build_pool verbatim = run_phase0 recipe,
     pool source = the r4 corpus train slice — the population the floors
@@ -88,12 +90,17 @@ def rank_stats(ranks: np.ndarray) -> dict:
 # ── surfaces ─────────────────────────────────────────────────────────────────
 
 
-def load_gate_set() -> dict:
-    sha = sha256_file(GATE_FILE)
-    if sha != EXPECTED_GATE_SHA:
-        raise SystemExit(f"GATE SET SHA MISMATCH: {sha}")
-    rows = [json.loads(l) for l in open(GATE_FILE, encoding="utf-8") if l.strip()]
-    assert len(rows) == 180, f"expected 180 gate pairs, got {len(rows)}"
+def load_gate_set(gate_path: Path | None = None, expected_sha: str | None = None) -> dict:
+    """Sealed gate set, sha-pinned on every load. Defaults = set A
+    (cb367577). ADOPT addendum-2 (bdb6238): the len==180 count assert is
+    retired — the sha256 pin fixes the file exactly — and the set label
+    (path + sha) travels into the report for provenance."""
+    path = Path(gate_path) if gate_path is not None else GATE_FILE
+    want = expected_sha or EXPECTED_GATE_SHA
+    sha = sha256_file(path)
+    if sha != want:
+        raise SystemExit(f"GATE SET SHA MISMATCH: {sha} != {want}")
+    rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
     pair_sides = [
         {"src": (sha256_text(r["text_src"]), r["lang_src"]),
          "dst": (sha256_text(r["text_dst"]), r["lang_dst"])}
@@ -110,6 +117,7 @@ def load_gate_set() -> dict:
         "gate_order": gate_order,
         "gate_texts": [uniq_texts[s] for s in gate_order],
         "sha256": sha,
+        "path": str(path),
     }
 
 
@@ -128,20 +136,64 @@ def load_burned144() -> dict:
     return {"sel": sel, "index": index, "texts": texts}
 
 
-def load_pool(gate_rows: list[dict]) -> dict:
-    """240/lang hard-negative pool — build_pool verbatim (run_phase0 recipe),
-    source = the r4 corpus train slice (floor population)."""
-    from audit_kd_teachers import build_pool  # phase-0.5 module (pilot-proven)
+def _assert_pool_gate_disjoint(pool_texts: dict, gate_rows: list[dict]) -> None:
+    """ADOPT addendum-2 (bdb6238): pool x gate-set sides intersection must be
+    0, enforced in code at pool load for BOTH paths (for gate set B this
+    restates the seal-time zero-overlap proofs)."""
+    gate_texts = {t for r in gate_rows for t in (r["text_src"], r["text_dst"])}
+    gate_shas = {sha256_text(t) for t in gate_texts}
+    for lang in ("en", "ru"):
+        for t in pool_texts[lang]:
+            if t in gate_texts or sha256_text(t) in gate_shas:
+                raise SystemExit(
+                    f"POOL x GATE INTERSECTION: a {lang} distractor text appears in the gate set"
+                )
 
-    r4_rows = [json.loads(l) for l in open(R4_CORPUS_TRAIN, encoding="utf-8") if l.strip()]
-    pool = build_pool(gate_rows, r4_rows)
+
+def _load_frozen_pool(path: Path) -> tuple[dict, str]:
+    """Frozen distractor pool (ADOPT addendum-2, bdb6238): per-entry sha
+    verified, 240/lang, file sha256 in the identity label."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if doc.get("kind") != "embed-r7-frozen-distractor-pool":
+        raise SystemExit(f"frozen pool {path}: unexpected kind {doc.get('kind')!r}")
+    pool = doc["pool"]
+    for lang in ("en", "ru"):
+        entries = pool[lang]
+        if len(entries) != 240:
+            raise SystemExit(f"frozen pool {path}: {lang} has {len(entries)} entries, expected 240")
+        for e in entries:
+            if sha256_text(e["text"]) != e["_sha"]:
+                raise SystemExit(f"frozen pool {path}: sha mismatch in {lang} entry")
+    identity = (
+        f"frozen pool file {path} (sha256 {sha256_file(path)}, built for gate set "
+        f"{str(doc.get('source_gate_set_sha256', '?'))[:8]}…, recipe: {doc.get('recipe', 'unspecified')})"
+    )
+    return pool, identity
+
+
+def load_pool(gate_rows: list[dict], pool_path: Path | None = None) -> dict:
+    """240/lang hard-negative pool — default = build_pool verbatim
+    (run_phase0 recipe), source = the r4 corpus train slice (floor
+    population). ADOPT addendum-2 (bdb6238): --distractor-pool loads a
+    frozen pool file instead (gate set B carries no corpus_row refs by
+    construction — fresh material outside the r4 corpus — so the B dispatch
+    runs on the EXACT part-A pool, frozen with sha256)."""
+    if pool_path is not None:
+        pool, identity = _load_frozen_pool(Path(pool_path))
+    else:
+        from audit_kd_teachers import build_pool  # phase-0.5 module (pilot-proven)
+
+        r4_rows = [json.loads(l) for l in open(R4_CORPUS_TRAIN, encoding="utf-8") if l.strip()]
+        pool = build_pool(gate_rows, r4_rows)
+        if CHARACT_NPZ.exists():
+            npz = np.load(CHARACT_NPZ, allow_pickle=True)
+            assert list(npz["pool_en_sha"]) == [r["_sha"] for r in pool["en"]], "en pool mismatch vs npz"
+            assert list(npz["pool_ru_sha"]) == [r["_sha"] for r in pool["ru"]], "ru pool mismatch vs npz"
+            identity = "identical to phase-0 characterization npz"
+        else:
+            identity = "npz not checked"
     texts = {"en": [r["text"] for r in pool["en"]], "ru": [r["text"] for r in pool["ru"]]}
-    identity = "npz not checked"
-    if CHARACT_NPZ.exists():
-        npz = np.load(CHARACT_NPZ, allow_pickle=True)
-        assert list(npz["pool_en_sha"]) == [r["_sha"] for r in pool["en"]], "en pool mismatch vs npz"
-        assert list(npz["pool_ru_sha"]) == [r["_sha"] for r in pool["ru"]], "ru pool mismatch vs npz"
-        identity = "identical to phase-0 characterization npz"
+    _assert_pool_gate_disjoint(texts, gate_rows)
     return {"texts": texts, "identity": identity}
 
 
@@ -154,11 +206,14 @@ def burned_median(burned_sel: list[dict], burned_index: dict, burned_vec: np.nda
     return round(float(np.median(np.array(cos))), 4)
 
 
-def build_surfaces() -> dict:
-    """All proxy surfaces in one call (asserts every input fingerprint)."""
-    gate = load_gate_set()
+def build_surfaces(gate_path: Path | None = None, expected_sha: str | None = None,
+                   pool_path: Path | None = None) -> dict:
+    """All proxy surfaces in one call (asserts every input fingerprint).
+    Keyword defaults = the part-A population and the build-from-gate-rows
+    pool recipe (bit-identical to pre-addendum-2 behavior)."""
+    gate = load_gate_set(gate_path, expected_sha)
     burned = load_burned144()
-    pool = load_pool(gate["rows"])
+    pool = load_pool(gate["rows"], pool_path)
     return {"gate": gate, "burned": burned, "pool": pool}
 
 

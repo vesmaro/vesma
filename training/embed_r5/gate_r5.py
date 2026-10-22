@@ -147,6 +147,16 @@ def main() -> int:
                          "class x direction retrieval splits + per-side mono for candidate "
                          "AND production, per-pair rank dump, G1..G5 verdict. Purely "
                          "additive reporting — measurement mechanics unchanged.")
+    ap.add_argument("--gate-set", type=Path, default=None,
+                    help="ADOPT addendum-2 (bdb6238): sealed gate set jsonl override "
+                         "(default = set A cb367577). Identity is sha-pinned.")
+    ap.add_argument("--expected-gate-sha", default=None,
+                    help="ADOPT addendum-2 (bdb6238): expected gate set sha256 "
+                         "(default = cb367577…, set A)")
+    ap.add_argument("--distractor-pool", type=Path, default=None,
+                    help="ADOPT addendum-2 (bdb6238): frozen distractor pool json "
+                         "(kind embed-r7-frozen-distractor-pool). Default = build from "
+                         "the gate set's corpus_row refs (run_phase0 recipe).")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -156,7 +166,8 @@ def main() -> int:
     if not (artifact / "CHOSEN.txt").exists():
         raise SystemExit("refusing: artifact dir is not the recorded choice (no CHOSEN.txt)")
 
-    surfaces = es5.build_surfaces()
+    surfaces = es5.build_surfaces(gate_path=args.gate_set, expected_sha=args.expected_gate_sha,
+                                  pool_path=args.distractor_pool)
     sl = es5.proxy_texts_and_slices(surfaces)
     texts = sl["texts"]
 
@@ -304,6 +315,8 @@ def main() -> int:
         "artifact_weights_sha256": cand.weights_sha256,
         "artifact_size_mb": cand.size_mb,
         "gate_set_sha256": surfaces["gate"]["sha256"],
+        "gate_set_path": surfaces["gate"]["path"],
+        "distractor_pool": surfaces["pool"]["identity"],
         "pool_identity": surfaces["pool"]["identity"],
         "thresholds": THRESHOLDS,
         "production_plumbing_assert": {"stored": STORED, "measured": plumbing, "ok": True},

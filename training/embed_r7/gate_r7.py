@@ -11,8 +11,10 @@ run-context strings differ.
 
 Runs EXACTLY ONCE on the chosen final artifact
 (export/int8-dynamic/model.onnx — the prereg-fixed form). Population =
-sealed gate set cb367577 (180 pairs), one pass, no re-rolls, no
-post-hoc checkpoint switching. Honest REJECT is a final legal outcome.
+sealed gate set (default cb367577, 180 pairs; ADOPT addendum-2 bdb6238
+adds --gate-set/--expected-gate-sha/--distractor-pool for the gate-set-B
+dispatch), one pass, no re-rolls, no post-hoc checkpoint switching.
+Honest REJECT is a final legal outcome.
 
 Binding gates (round-5 prereg §4.1, inherited unchanged):
   g1   S1m no-harm >= 0.9252  (judged c2ce056d, production mechanics —
@@ -52,6 +54,15 @@ def main(argv: list[str] | None = None) -> int:
                          "adds class x direction retrieval splits, per-side mono for "
                          "candidate AND production, per-pair rank dump, G1..G5 verdict "
                          "to the report. Measurement mechanics unchanged (r5 verbatim).")
+    ap.add_argument("--gate-set", type=Path, default=None,
+                    help="ADOPT addendum-2 (bdb6238): sealed gate set jsonl override "
+                         "(default = set A cb367577)")
+    ap.add_argument("--expected-gate-sha", default=None,
+                    help="ADOPT addendum-2 (bdb6238): expected gate set sha256 "
+                         "(default = cb367577…)")
+    ap.add_argument("--distractor-pool", type=Path, default=None,
+                    help="ADOPT addendum-2 (bdb6238): frozen distractor pool json "
+                         "(default = build from gate rows, run_phase0 recipe)")
     args = ap.parse_args(argv)
 
     out: Path = args.out
@@ -66,7 +77,10 @@ def main(argv: list[str] | None = None) -> int:
         "--out", str(tmp_out),
         "--sibling-pop", str(args.sibling_pop),
     ] + (["--skip-latency-subprocess"] if args.skip_latency_subprocess else []) \
-      + (["--paq1"] if args.paq1 else [])
+      + (["--paq1"] if args.paq1 else []) \
+      + (["--gate-set", str(args.gate_set)] if args.gate_set else []) \
+      + (["--expected-gate-sha", args.expected_gate_sha] if args.expected_gate_sha else []) \
+      + (["--distractor-pool", str(args.distractor_pool)] if args.distractor_pool else [])
     code = gate_main()
     if code != 0:
         return code
@@ -75,9 +89,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.paq1:
         report["kind"] = "embed-r7-paq1-gate-pass"
         report["paq1_note"] = (
-            "ADOPT-phase PA-Q1 pass per owner prereg 2026-10-22: the round-7 verdict is "
-            "AND(G1..G5) over retrieval numbers on the sealed gate set cb367577 (gate set "
-            "A; gate set v2 is a separate dispatch). Supersedes the defective cosine "
+            "ADOPT-phase PA-Q1 pass per owner prereg 2026-10-22 (+ addendum-2 bdb6238): "
+            "the verdict is AND(G1..G5) over retrieval numbers on the sealed gate set "
+            f"{report['gate_set_sha256'][:8]}… ({report['gate_set_path']}); distractor "
+            f"pool: {report['distractor_pool']}. Supersedes the defective cosine "
             "framing per ArchCom 2026-10-20 (4/4); thresholds 0.93/0.90 of the old llm "
             "gate are recorded but carry NO verdict weight here. Same measured pass as "
             "the runner's single-shot discipline: one pass, no re-rolls."
