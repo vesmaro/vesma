@@ -60,11 +60,17 @@ THRESHOLDS = {
     "g1_s1m_no_harm": 0.9252,
 }
 PROD_MONO_MEDIAN = 0.8982
+# prod artifact identity — HARD at any gate set (ADOPT addendum-3, 8166ef7):
+# population-independent, asserted explicitly on every pass.
+EXPECTED_PROD_SHA = "3b752e0671a50da5c108cb50e49630a66c160f7683afedcf879e1880d84317ba"
 # stored characterization numbers (r5_phase0_characterization.json, sha
 # ab58d216…, engine-runtime ORT 1.27) used for the plumbing assert; this
 # script MUST run under the ENGINE venv python (ORT 1.27) — the phase-0.5
 # audit under ORT 1.29 measured mono 0.8984 (+0.0002 interpreter shift),
 # so comparability with the ratified floors requires the same runtime.
+# ADOPT addendum-3 (8166ef7): the STORED comparison is population-bound
+# (set-A numbers); it stays a HARD abort on the set-A population and is
+# downgraded to a recorded calibration note on any non-default gate set.
 STORED = {
     "mono_overall": 0.8982,
     "cross_r5": 0.8722,
@@ -174,6 +180,8 @@ def main() -> int:
     # prod plumbing assert (registered calibration, not a gate re-roll):
     prod_dir = Path("/var/home/abyss/LABs/Projects/Project-Vesma/vesma/src/vesmaro/models/vesma-embed-v1")
     prod = NanoHarness(prod_dir, "production-3b752e06")
+    if prod.weights_sha256 != EXPECTED_PROD_SHA:
+        raise SystemExit(f"PROD ARTIFACT MISMATCH: {prod.weights_sha256} != {EXPECTED_PROD_SHA}")
     prod_vec = prod.embed_all(texts)
     prod_ev = es5.evaluate_proxy(prod_vec, surfaces)
     plumbing = {
@@ -182,17 +190,35 @@ def main() -> int:
         "proxy_median": prod_ev["proxy"]["overall"]["M_cal_median"],
         "proxy_scal": prod_ev["proxy"]["overall"]["S_cal_share_ge_085"],
     }
-    for k, expected in STORED.items():
-        got = plumbing[k]
-        # tolerance: the gX0-defining values (mono, cross R@5) reproduce
-        # EXACTLY under the engine runtime and stay exact-match; the
-        # proxy aggregate carries MLAS run-to-run reduction-order jitter
-        # (observed ±0.0009 median, 14/180 pairs ±0.005 — characterization
-        # vs audit vs this pass), so the non-gate aggregates get 0.002.
-        tol = 0.0005 if k in ("mono_overall", "cross_r5") else 0.002
-        if abs(got - expected) > tol:
-            raise SystemExit(f"PLUMBING ASSERT FAILED: prod {k} {got} != stored {expected}")
-    print(f"[plumbing] production floors reproduced: {plumbing}", flush=True)
+    if surfaces["gate"]["sha256"] == es5.EXPECTED_GATE_SHA:
+        plumbing_mode = "hard"
+        plumbing_note = None
+        for k, expected in STORED.items():
+            got = plumbing[k]
+            # tolerance: the gX0-defining values (mono, cross R@5) reproduce
+            # EXACTLY under the engine runtime and stay exact-match; the
+            # proxy aggregate carries MLAS run-to-run reduction-order jitter
+            # (observed ±0.0009 median, 14/180 pairs ±0.005 — characterization
+            # vs audit vs this pass), so the non-gate aggregates get 0.002.
+            tol = 0.0005 if k in ("mono_overall", "cross_r5") else 0.002
+            if abs(got - expected) > tol:
+                raise SystemExit(f"PLUMBING ASSERT FAILED: prod {k} {got} != stored {expected}")
+        print(f"[plumbing] production floors reproduced: {plumbing}", flush=True)
+    else:
+        # ADOPT addendum-3 (8166ef7): STORED floors are set-A population
+        # numbers — on a non-default gate set they are recorded as a
+        # calibration note, no abort. The G3/G5 production anchor is the
+        # in-process measurement on the same surfaces (differential).
+        plumbing_mode = "recorded-cross-population"
+        plumbing_note = (
+            f"loaded gate set {surfaces['gate']['sha256'][:8]}… differs from the "
+            "set-A characterization population (cb367577…); STORED floors are "
+            "set-A numbers, not comparable across populations — recorded, no "
+            "abort (addendum-3 8166ef7). G3/G5 production anchor = in-process "
+            "measurement on the same surfaces; prod artifact identity asserted "
+            f"hard ({EXPECTED_PROD_SHA[:8]}…)."
+        )
+        print(f"[plumbing] recorded (cross-population, addendum-3): {plumbing}", flush=True)
     prod_paq1 = None
     prod_sha = prod.weights_sha256
     prod_dir_str = str(prod_dir)
@@ -319,7 +345,11 @@ def main() -> int:
         "distractor_pool": surfaces["pool"]["identity"],
         "pool_identity": surfaces["pool"]["identity"],
         "thresholds": THRESHOLDS,
-        "production_plumbing_assert": {"stored": STORED, "measured": plumbing, "ok": True},
+        "production_plumbing_assert": {
+            "stored": STORED, "measured": plumbing, "mode": plumbing_mode,
+            "ok": True, "note": plumbing_note,
+            "prod_weights_sha256_hard_assert": EXPECTED_PROD_SHA,
+        },
         "g6a_report": report_g6a,
         "gates": gate,
         "monitored": monitored,
