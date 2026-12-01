@@ -401,6 +401,14 @@ def post_tool_call(
             f"output_text exceeds hooks.max_output_chars ({len(output_text)} > {max_chars})"
         )
 
+    # CodeMode wave 0 (M10b, A-6): pre-CCR output-size diagnostic — written
+    # AFTER the cap accepted the payload, BEFORE any compression decision,
+    # from THIS hooks boundary (the spec's пocadoчhoe mecto). Shadow-only:
+    # guarded by codemode.enabled inside the manager, fully non-fatal, and
+    # the returned envelope below is untouched (A-6: shadow never modifies
+    # answers).
+    mgr.record_post_tool_output_shadow(tool_name=tool_name, output_text=output_text)
+
     enabled = mgr.settings.hooks.auto_compress if auto_compress is None else auto_compress
     if not enabled:
         logger.info(
