@@ -195,6 +195,34 @@ class TestC1IsolationCanary:
             main_db = settings.db_path
             assert sidecar.exists() and sidecar != main_db
             main_bytes = main_db.read_bytes()
-            assert b"assemble_metrics" not in main_bytes  # born isolated
+            # Born isolated — enumerated over the sidecar's tables (the
+            # CodeMode wave-0 pair included: the run/alarm ledger and the
+            # shadow coverage corpus must never leak into the main store).
+            assert b"assemble_metrics" not in main_bytes
+            assert b"codemode_events" not in main_bytes
+            assert b"codemode_coverage" not in main_bytes
+        finally:
+            mgr.close()
+
+    def test_codemode_sidecar_rows_live_only_in_the_sidecar(self, tmp_path: Path):
+        """C1 companion (CodeMode wave 0): the codemode writes land in the
+        sidecar file and in NOTHING else — the manager writes through the
+        metrics package only, so the main db stays byte-blind to them."""
+        settings = _settings(tmp_path)
+        mgr = _manager(settings)
+        try:
+            # bootstrap both stores the same way the host does (an assemble
+            # boundary call), then a codemode write on top
+            mgr.record_assemble_vitals(mgr.assemble_context(session="sess-1", project="demo"))
+            mgr.record_post_tool_output_shadow(tool_name="vesma_search", output_text="abc")
+            sidecar = settings.vesma.data_dir / SIDECAR_FILENAME
+            conn = sqlite3.connect(sidecar)
+            try:
+                kinds = [str(r[0]) for r in conn.execute("SELECT kind FROM codemode_events")]
+            finally:
+                conn.close()
+            assert "tool_call" in kinds
+            main_bytes = settings.db_path.read_bytes()
+            assert b"codemode_events" not in main_bytes
         finally:
             mgr.close()

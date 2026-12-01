@@ -755,12 +755,19 @@ def _budget_stage(
     texts: list[str] = []
     skipped = 0
     remaining = budget
+    # CodeMode wave 0 (M10a): the pre-cut candidate volume — what the
+    # recall+CCR stages HANDed to the budget stage, summed in the same
+    # tokenizer as the inclusion decisions. Pure stats enrichment: the
+    # number leaves in ``stats`` for the hooks/MCP BOUNDARY to record
+    # (the M10 write rule — no sidecar write inside the pipeline).
+    candidates_tokens = 0
 
     for cand in candidates:
         mem = cand.memory
         provenance = build_provenance(mem, retrieved_iso, project=project)
         block_text = f"{provenance}\n{cand.content}"
         tokens = estimate_tokens(block_text)
+        candidates_tokens += tokens
         if tokens > remaining:
             skipped += 1
             continue
@@ -802,6 +809,9 @@ def _budget_stage(
         "estimated_tokens": budget - remaining,
         "blocks_included": len(included),
         "blocks_skipped": skipped,
+        # CodeMode wave 0 (M10a): pre-cut candidate sum — recorded at the
+        # hooks/MCP boundary (manager.record_assemble_vitals), never here.
+        "candidates_tokens": candidates_tokens,
     }
     return included, texts, stats
 

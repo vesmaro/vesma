@@ -48,6 +48,11 @@ RETENTION_DAYS: dict[str, int] = {
     #: longitudinal by definition (the 2026-10-09 tick) — rides the same
     #: 400-day horizon as the hourly rollup.
     "turn_usage": 400,
+    #: CodeMode wave 0 (spec 2026-12-01 §4.3): the run/alarm ledger and the
+    #: shadow coverage corpus ride the assemble-family horizon (90 days) —
+    #: the classification baseline (M2) reads weeks, not months.
+    "codemode_events": 90,
+    "codemode_coverage": 90,
 }
 
 
@@ -255,6 +260,12 @@ TURN_USAGE = _table(
     ("cached_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    # CodeMode wave 0 (M2/M3): the HARNESS-reported number of model requests
+    # in the turn. Optional (NULL = the harness did not report it — legal
+    # forever); the dedupe index is untouched. One metric = one surface: the
+    # count lives HERE (billing-adjacent, harness-supplied), never derived
+    # server-side.
+    ("requests", "INTEGER"),
 )
 
 #: Legal ``turn_usage.status`` values (mirrored from the CHECK — the
@@ -282,6 +293,11 @@ TURN_USAGE_HARNESS_COLUMNS: tuple[tuple[str, str], ...] = (
     ("agent", "TEXT"),
 )
 
+#: CodeMode wave 0: sidecars opened before the ``requests`` column existed
+#: gain it through the SAME idempotent additive-ALTER pass (nullable —
+#: legacy rows stay NULL, which is a legal state forever).
+TURN_USAGE_REQUESTS_COLUMN: tuple[str, str] = ("requests", "INTEGER")
+
 #: Operator-assigned session labels — the ``session_type`` axis of the
 #: money baseline (task / chat / background). Rows are written ONLY by
 #: the explicit ``vesma metrics session-type`` CLI (and tests); nothing
@@ -308,6 +324,161 @@ SESSION_TYPES: tuple[str, ...] = ("task", "chat", "background", "unclassified")
 SESSION_TYPE_DEFAULT = "unclassified"
 
 
+# ── CodeMode wave 0 (spec 2026-12-01 §4.3/§5): the run/alarm ledger + the ──────
+# ── shadow coverage corpus — additive born-final tables, the AWARENESS_EVENTS ──
+# ── precedent (``CREATE TABLE IF NOT EXISTS`` in the connect script, so        ──
+# ── EXISTING sidecars gain them on their next open — no migration machinery).  ──
+#
+# ``codemode_events`` is the RATIFIED hocitelь shape (spec §4.3): kind, run_id,
+# verb, latency_ms, output_chars_post_cap, scan_redactions, meta_json — NO
+# session/principal columns, ever (the verb-ledger C3 posture; run_id is the
+# only correlation handle). The ``kind`` enum carries the nine RATIFIED kinds
+# (run/tool_call/fallback/cap_violation/scan_refuse/native_crash/egress_attempt/
+# kill_switch/run_reaped) plus ONE minimal diagnostic extension the ratified
+# wave-0 dictionary itself demands: ``assemble_candidates`` — the M10a
+# (raw_context_tokens, assemble half) carrier. No ratified kind fits a
+# per-assemble diagnostic, and M10 collection is ratified for wave 0; the committee
+# itself set the minimal-extension precedent when it widened the enum for the
+# security alarms. ``tool_call`` doubles as the M10b carrier (harness-side
+# pre-CCR output sizes): those rows carry ``run_id = NULL`` (no sandbox run),
+# wave-1 sandbox calls carry the run's run_id — the two M10b-era semantics
+# never mix inside one denominator.
+CODEMODE_EVENTS = _table(
+    "codemode_events",
+    ("id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
+    ("ts", "REAL NOT NULL"),
+    (
+        "kind",
+        "TEXT NOT NULL CHECK (kind IN ('run','tool_call','fallback','cap_violation',"
+        "'scan_refuse','native_crash','egress_attempt','kill_switch','run_reaped',"
+        "'assemble_candidates'))",
+    ),
+    ("run_id", "TEXT"),
+    ("verb", "TEXT"),
+    ("latency_ms", "REAL"),
+    ("output_chars_post_cap", "INTEGER"),
+    ("scan_redactions", "INTEGER"),
+    ("meta_json", "TEXT"),
+)
+
+#: Legal ``codemode_events.kind`` values (mirrored from the born-final CHECK —
+#: the ``AWARENESS_EVENT_KINDS`` precedent: cheap refusal before the write).
+CODEMODE_EVENT_KINDS: tuple[str, ...] = (
+    "run",
+    "tool_call",
+    "fallback",
+    "cap_violation",
+    "scan_refuse",
+    "native_crash",
+    "egress_attempt",
+    "kill_switch",
+    "run_reaped",
+    "assemble_candidates",
+)
+
+#: C5 twin for ``codemode_events.meta_json`` — fail-closed allowlist. Wave-0
+#: writers: the M10 diagnostics (``tokens_est``, int, the render tokenizer's
+#: estimate — the "honest ledger" precedent) and the fallback reason enum
+#: (the §4.1 seam classes, checked against :data:`CODEMODE_RUN_REASONS`).
+#: Wave-1 writers extend THIS set with their own wave — never silently.
+CODEMODE_META_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "tokens_est",  # int, same tokenizer as the render (honest ledger)
+        "reason",  # fallback reason enum (the §4.1 error classes)
+    }
+)
+
+#: The A-4 / §4.1 run-result error classes — born-final enum domain for the
+#: ``reason`` meta key. Owned HERE (the C5 gate lives in this module) and
+#: re-exported by :mod:`vesma.codemode` (the seam's type surface).
+CODEMODE_RUN_REASONS: tuple[str, ...] = (
+    "sandbox_missing",
+    "protocol_error",
+    "cap_violation",
+    "scan_refuse",
+    "kill_switch",
+    "internal",
+)
+
+#: ``tokens_est`` is an integer-by-definition key (strings refused).
+_CODEMODE_INT_ONLY_KEYS = frozenset({"tokens_est"})
+
+
+def validate_codemode_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None:
+    """C5 gate for ``codemode_events.meta_json`` — the awareness twin.
+
+    Returns the sanitised dict, or ``None`` when the meta must be REFUSED:
+    unknown key, non-scalar value, non-finite float, an integer-by-definition
+    key carrying a string, or a ``reason`` outside the born-final §4.1 enum.
+    The caller logs the refusal — loud, never a silent drop, never fatal.
+    """
+    if meta is None:
+        return {}
+    if not isinstance(meta, dict):
+        return None
+    clean: dict[str, Any] = {}
+    for key, value in meta.items():
+        if key not in CODEMODE_META_ALLOWLIST:
+            return None
+        if key in _CODEMODE_INT_ONLY_KEYS:
+            if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 10**9:
+                return None
+            clean[key] = value
+        elif key == "reason":
+            if value not in CODEMODE_RUN_REASONS:
+                return None
+            clean[key] = value
+        elif value is None or isinstance(value, (bool, int)):
+            clean[key] = value
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                return None
+            clean[key] = value
+        else:
+            return None
+    return clean
+
+
+#: Shadow coverage corpus (M11, A-6) — one row per CLASSIFIED TURN. This is
+#: the assemble-family analysis corpus class, NOT a verb ledger: it carries
+#: session/turn_id because M2's median ``requests_per_turn`` line must join
+#: coverage verdicts to ``turn_usage`` rows (one metric = one surface: the
+#: verdict lives HERE, the requests count lives in turn_usage). ``rules_json``
+#: is a JSON array over the CLOSED :data:`CODEMODE_RULE_NAMES` set — never
+#: free text. No money values anywhere (A-6: shadow prints coverage, not
+#: currency).
+CODEMODE_COVERAGE = _table(
+    "codemode_coverage",
+    ("id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
+    ("ts", "REAL NOT NULL"),
+    ("session", "TEXT"),
+    ("turn_id", "TEXT"),
+    ("project", "TEXT"),
+    ("agent", "TEXT"),
+    (
+        "verdict",
+        "TEXT NOT NULL CHECK (verdict IN ('modeable','non_modeable'))",
+    ),
+    ("classifier_version", "TEXT NOT NULL"),
+    ("rules_json", "TEXT"),
+    ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+    ("stubbable_calls", "INTEGER NOT NULL DEFAULT 0"),
+    ("requests", "INTEGER"),
+)
+
+#: Legal ``codemode_coverage.verdict`` values (the CHECK mirror).
+CODEMODE_COVERAGE_VERDICTS: tuple[str, ...] = ("modeable", "non_modeable")
+
+#: Closed rule-name set for ``rules_json`` — the classifier v1 rules
+#: (mirrored in :mod:`vesma.codemode`; the sink refuses anything outside).
+CODEMODE_RULE_NAMES: tuple[str, ...] = (
+    "excluded_class",
+    "batch_calls",
+    "repeat_calls",
+    "default",
+)
+
+
 def sidecar_path(data_dir: Any) -> Any:
     """Resolve the sidecar's path under ``data_dir`` — the ONLY way code
     outside the vendored metrics package may reach for the file. The C1
@@ -332,6 +503,8 @@ TABLE_SCHEMAS: dict[str, TableSchema] = {
         AWARENESS_EVENTS,
         TURN_USAGE,
         SESSION_LABELS,
+        CODEMODE_EVENTS,
+        CODEMODE_COVERAGE,
     )
 }
 TABLE_NAMES: tuple[str, ...] = tuple(TABLE_SCHEMAS)
@@ -349,6 +522,8 @@ INDEXES_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_awareness_project_ts ON awareness_events(project, ts)",
     "CREATE INDEX IF NOT EXISTS idx_turn_ts ON turn_usage(ts)",
     "CREATE INDEX IF NOT EXISTS idx_turn_session_ts ON turn_usage(session, ts)",
+    "CREATE INDEX IF NOT EXISTS idx_codemode_kind_ts ON codemode_events(kind, ts)",
+    "CREATE INDEX IF NOT EXISTS idx_codemode_coverage_ts ON codemode_coverage(ts)",
 )
 
 #: C5 — ``meta_json`` allowlist, fail-closed. Unknown key → the write is
@@ -462,9 +637,11 @@ def migrate_turn_usage_harness(conn: Any) -> None:
     the PRAGMA check finds every column and the function costs one
     pragma + one ``CREATE UNIQUE INDEX IF NOT EXISTS`` no-op. Wave-0
     tables (born between the money-plane schema and this write path)
-    gain ``harness_id``/``project``/``agent`` via ``ALTER TABLE ADD
-    COLUMN`` — additive, row-preserving, and convergent under crashes
-    (an interrupted ALTER rolls back whole; the next open re-checks).
+    gain ``harness_id``/``project``/``agent`` — and, since CodeMode
+    wave 0, the nullable ``requests`` column (:data:`TURN_USAGE_REQUESTS_COLUMN`)
+    — via ``ALTER TABLE ADD COLUMN`` — additive, row-preserving, and
+    convergent under crashes (an interrupted ALTER rolls back whole; the
+    next open re-checks).
 
     The dedup index is created HERE, not in ``INDEXES_SQL``: the flat
     SCHEMA_SQL pass runs before this migration, and a wave-0 table
@@ -477,7 +654,7 @@ def migrate_turn_usage_harness(conn: Any) -> None:
     cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(turn_usage)").fetchall()}
     if not cols:
         return  # absent — SCHEMA_SQL owns creation
-    for name, decl in TURN_USAGE_HARNESS_COLUMNS:
+    for name, decl in (*TURN_USAGE_HARNESS_COLUMNS, TURN_USAGE_REQUESTS_COLUMN):
         if name not in cols:
             # Static schema literals from the born-final table definition
             # (no user input can reach here).
@@ -490,6 +667,13 @@ def migrate_turn_usage_harness(conn: Any) -> None:
 __all__ = [
     "AWARENESS_EVENT_KINDS",
     "AWARENESS_META_ALLOWLIST",
+    "CODEMODE_COVERAGE",
+    "CODEMODE_COVERAGE_VERDICTS",
+    "CODEMODE_EVENTS",
+    "CODEMODE_EVENT_KINDS",
+    "CODEMODE_META_ALLOWLIST",
+    "CODEMODE_RULE_NAMES",
+    "CODEMODE_RUN_REASONS",
     "META_ALLOWLIST",
     "RETENTION_DAYS",
     "SCHEMA_SQL",
@@ -503,6 +687,7 @@ __all__ = [
     "TURN_USAGE",
     "TURN_USAGE_DEDUPE_INDEX_SQL",
     "TURN_USAGE_HARNESS_COLUMNS",
+    "TURN_USAGE_REQUESTS_COLUMN",
     "sidecar_path",
 ]
 
