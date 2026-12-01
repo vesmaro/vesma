@@ -47,7 +47,7 @@ from vesma.consolidation import (
 )
 from vesma.danger_detectors import DetectionResult, detect
 
-# ADR-0027 Ф3 (epic #308) — the docs-as-memory document-ingest
+# ADR-0027 F3 (epic #308) — the docs-as-memory document-ingest
 # authority. Imported as an alias to avoid the module↔manager name
 # collision (the function IS ``ingest_document`` on both sides; the
 # manager's method is the public surface, the module's function is the
@@ -644,7 +644,7 @@ class MemoryManager:
             # page (a request enriched by both legs counts in both).
             "graph_supersedes_enriched_requests_total": 0,
             "graph_walk_enriched_requests_total": 0,
-            # Ф2 (epic #308, ADR-0027 Phase 2) — the owner's standing
+            # F2 (epic #308, ADR-0027 Phase 2) — the owner's standing
             # comparative metric: task-scoped queries SPLIT BY SWITCHER
             # FORM on the search surface. ``task_param`` counts the
             # first-class ``task=`` parameter; ``task_tag`` counts the
@@ -1113,7 +1113,7 @@ class MemoryManager:
     def _normalize_task_boundary(task: str) -> str:
         """Normalize + validate a bare task slug, minting ``task:<slug>``.
 
-        Ф2 (epic #308, ADR-0027 Phase 2) — the ONE boundary authority
+        F2 (epic #308, ADR-0027 Phase 2) — the ONE boundary authority
         shared by every ``task=`` surface (``search`` / ``recall_context``
         / ``list_recent`` / ``agent_recall`` reads and the
         ``save_checkpoint`` write): the ``task:`` prefix is minted HERE,
@@ -1123,7 +1123,7 @@ class MemoryManager:
         on an unsalvageable slug (a dead ``task:`` tag would be
         unreachable at query time, the #368 class) and on a
         prefix-carrying value (an actionable message points at the bare
-        slug, mirroring ``assemble_context``'s Ф0 boundary).
+        slug, mirroring ``assemble_context``'s F0 boundary).
         """
         from vesma.models import TASK_SLUG_RE, normalize_task_slug
 
@@ -1597,7 +1597,7 @@ class MemoryManager:
                     forged,
                 )
                 data.metadata = {k: v for k, v in data.metadata.items() if k not in strip_keys}
-            # ── ADR-0037 Д5 (a separate pass AFTER the stamp strip): ────
+            # ── ADR-0037 D5 (a separate pass AFTER the stamp strip): ────
             # a client-supplied ``canon["lineage_marks"]`` array is forged
             # evidence in the SAME server-minted trust class — only W1-W3
             # (arbiter fold / split / other-envelope sighting) mint marks,
@@ -1610,11 +1610,11 @@ class MemoryManager:
             if marks_stripped:
                 logger.warning(
                     "generic create: stripped client-supplied lineage_marks "
-                    "(server-minted only, ADR-0037 Д5): keys=['canon.lineage_marks']"
+                    "(server-minted only, ADR-0037 D5): keys=['canon.lineage_marks']"
                 )
                 data.metadata = {**data.metadata, "canon": cleaned_canon}
 
-        # ── ADR-0027 Ф3 (review round P3-1): the doc-sweep stamp is ────
+        # ── ADR-0027 F3 (review round P3-1): the doc-sweep stamp is ────
         # server-minted too — only sweep_document_chunks may write
         # ``doc_swept_at`` (the explicit-release audit trail). A client
         # forging it on a generic create would fabricate a release audit
@@ -1625,7 +1625,7 @@ class MemoryManager:
         if doc_forged:
             logger.warning(
                 "generic create: stripped client-supplied doc-sweep stamps "
-                "(server-minted only, ADR-0027 Ф3 review P3-1): keys=%s",
+                "(server-minted only, ADR-0027 F3 review P3-1): keys=%s",
                 doc_forged,
             )
             data.metadata = {
@@ -1905,7 +1905,7 @@ class MemoryManager:
                     forged,
                 )
                 memory.metadata = {k: v for k, v in memory.metadata.items() if k not in strip_keys}
-            # ── ADR-0037 Д5 (a separate pass AFTER the stamp strip): ────
+            # ── ADR-0037 D5 (a separate pass AFTER the stamp strip): ────
             # a client-supplied ``canon["lineage_marks"]`` array is forged
             # evidence (server-minted / arbitration-minted, W1-W3 only) —
             # stripped inside the client-authored envelope that persisted
@@ -1916,11 +1916,11 @@ class MemoryManager:
             if marks_stripped:
                 logger.warning(
                     "update: stripped client-supplied lineage_marks "
-                    "(server-minted only, ADR-0037 Д5): id=%s keys=['canon.lineage_marks']",
+                    "(server-minted only, ADR-0037 D5): id=%s keys=['canon.lineage_marks']",
                     memory_id[:8],
                 )
                 memory.metadata = {**memory.metadata, "canon": cleaned_canon}
-            # ADR-0027 Ф3 (review round P3-1): the doc-sweep stamp joins
+            # ADR-0027 F3 (review round P3-1): the doc-sweep stamp joins
             # the server-minted class — strip a client-supplied
             # ``doc_swept_at`` (a forged release audit entry); the merge
             # back below restores the row's own minted stamp (a client
@@ -1930,7 +1930,7 @@ class MemoryManager:
             if doc_forged:
                 logger.warning(
                     "update: stripped client-supplied doc-sweep stamps "
-                    "(server-minted only, ADR-0027 Ф3 review P3-1): "
+                    "(server-minted only, ADR-0027 F3 review P3-1): "
                     "id=%s keys=%s",
                     memory_id[:8],
                     doc_forged,
@@ -1966,7 +1966,7 @@ class MemoryManager:
             if "canon" in internal and canon_envelope_is_client_authored(internal["canon"]):
                 del internal["canon"]
             memory.metadata = {**memory.metadata, **internal}
-            # ── ADR-0037 Д5 merge-back (W1-W3): the row's own SERVER-
+            # ── ADR-0037 D5 merge-back (W1-W3): the row's own SERVER-
             # minted marks survive a client metadata replacement on a
             # client-authored envelope. The checkpoint branch above
             # already restores whole server-minted envelopes (marks
@@ -1994,7 +1994,7 @@ class MemoryManager:
                     }
                     logger.info(
                         "update: preserved server-minted lineage_marks across a "
-                        "client metadata update (ADR-0037 Д5 merge-back): "
+                        "client metadata update (ADR-0037 D5 merge-back): "
                         "id=%s marks=%d",
                         memory_id[:8],
                         len(stored_marks),
@@ -2014,7 +2014,7 @@ class MemoryManager:
                         memory_id[:8],
                         len(stored_marks),
                     )
-            # ADR-0027 Ф3 (review round P3-1): restore the row's own
+            # ADR-0027 F3 (review round P3-1): restore the row's own
             # minted doc-sweep stamp on top of the replacement dict —
             # a client metadata dict can neither forge nor erase it
             # (the same merge-protect the checkpoint stamps get).
@@ -2844,7 +2844,7 @@ class MemoryManager:
     ) -> list[SearchResult]:
         """Hybrid search: FTS5 + vector + Reciprocal Rank Fusion + graph leg.
 
-                Ф2 (epic #308, ADR-0027 Phase 2) — ``task``: the first-class
+                F2 (epic #308, ADR-0027 Phase 2) — ``task``: the first-class
                 task-scope switcher, the bare slug (the ``task:`` prefix is
                 minted HERE, at the boundary — a value already carrying it is
                 rejected with an actionable message). Semantics are BYTE-IDENTICAL
@@ -2875,7 +2875,7 @@ class MemoryManager:
                 cross-project by definition and is counted in
                 ``search_stats()["cross_project_requests_total"]`` for audit.
 
-                A9-completion (epic #308 Ф1-PREP, #360 review) — the AGENT
+                A9-completion (epic #308 F1-PREP, #360 review) — the AGENT
                 predicate: native on the FTS leg only; the vector resolve loop
                 and the graph leg carry the authoritative resolve-time mirror on
                 the SQLite ``Memory.agent``, so ``agent=``-scoped searches never
@@ -2927,7 +2927,7 @@ class MemoryManager:
                 ``via_graph=True`` provenance, passing the SAME gates as the
                 fused rows on every axis: project (the A9 authoritative guard —
                 an edge never widens a scope), agent (the A9-completion
-                resolve-time mirror — same rule, Ф1-PREP epic #308), status
+                resolve-time mirror — same rule, F1-PREP epic #308), status
                 (default set AND the explicit ``status=`` drill-down), quarantine
                 (ADR-0019 §5) and refined_only (§4). Headroom-gated: the expansion runs only when
                 the fused legs left room (a full fused page needs no
@@ -2994,7 +2994,7 @@ class MemoryManager:
 
             tags = normalize_tag_aliases(tags)
 
-        # Ф2 (epic #308): mint the task tag at the boundary — the SAME
+        # F2 (epic #308): mint the task tag at the boundary — the SAME
         # ``tags`` filter the F1 arm-C call used, so task= ≡ tags=["task:x"]
         # holds by construction (one code path, not two). The shared
         # boundary helper normalizes (the #407 canon) and fails loud on
@@ -3014,7 +3014,7 @@ class MemoryManager:
             # here either way.
             tags = [*(tags or []), task_tag]
 
-        # Ф2 comparative telemetry (the owner's standing metric): split
+        # F2 comparative telemetry (the owner's standing metric): split
         # by switcher FORM on this surface — the task= parameter vs the
         # raw task-tag-in-tags= form. Same _search_stats pattern as the
         # graph-leg counters (in-memory, resets on restart); the
@@ -3092,7 +3092,7 @@ class MemoryManager:
         # (#308): also not for task-scoped queries — the retry would keep
         # the task tag while dropping the project scope, widening a task
         # view across projects (intersection doctrine: a task tag only
-        # NARROWS, never widens). ``task_scoped`` is computed at the Ф2
+        # NARROWS, never widens). ``task_scoped`` is computed at the F2
         # boundary above — it covers BOTH switcher forms (task= and
         # tags=["task:..."]) identically, the equivalence doctrine.
         if project and not results and status is None and not task_scoped:
@@ -3285,7 +3285,7 @@ class MemoryManager:
                     continue
                 if project and (candidate.project or "") != project:
                     continue  # A9 authoritative guard (metadata drift)
-                # A9-completion (epic #308 Ф1-PREP, #360 review): the
+                # A9-completion (epic #308 F1-PREP, #360 review): the
                 # agent predicate — the FTS leg filters natively; this
                 # resolve-time mirror keeps the vector leg symmetric, so
                 # an agent-scoped search never surfaces another agent's
@@ -3526,7 +3526,7 @@ class MemoryManager:
                     # A9 scope, only the soft-fallback retry may, and it tags).
                     if project and (neighbour.project or "") != project:
                         continue
-                    # A9-completion agent mirror (epic #308 Ф1-PREP): an
+                    # A9-completion agent mirror (epic #308 F1-PREP): an
                     # edge must not widen the agent scope either — the same
                     # resolve-time guard as the vector leg above; the FTS
                     # leg filters natively.
@@ -3648,7 +3648,7 @@ class MemoryManager:
                 # A9 scope, only the soft-fallback retry may, and it tags).
                 if project and (neighbour.project or "") != project:
                     continue
-                # A9-completion agent mirror (epic #308 Ф1-PREP): an
+                # A9-completion agent mirror (epic #308 F1-PREP): an
                 # edge must not widen the agent scope either — the same
                 # resolve-time guard as the vector leg above; the FTS
                 # leg filters natively.
@@ -4056,7 +4056,7 @@ class MemoryManager:
         normalization, the recency leg normalizes here so
         ``list_recent_for_agent`` predicates on the canonical slug.
 
-        Ф2 (epic #308, ADR-0027 Phase 2) — ``query.task``: the optional
+        F2 (epic #308, ADR-0027 Phase 2) — ``query.task``: the optional
         task scope, byte-identical to filtering by ``task:<slug>``
         (the F1 arm-C surface). On the search leg the minted tag rides
         the SAME ``tags`` filter ``search`` applies (one code path, the
@@ -4081,7 +4081,7 @@ class MemoryManager:
                 limit=query.limit,
                 include_raw=True,
             )
-        # No query → return most recent N for agent. Ф2: a task scope
+        # No query → return most recent N for agent. F2: a task scope
         # post-filters the recency feed by exact tag membership (the
         # same predicate the search legs apply; list_recent_for_agent
         # has no tags parameter and widening its signature is a store
@@ -4164,7 +4164,7 @@ class MemoryManager:
         tool always passes a concrete project via the ``_detect_project``
         fallback).
 
-        Ф2 (epic #308, ADR-0027 Phase 2) — ``task``: the first-class
+        F2 (epic #308, ADR-0027 Phase 2) — ``task``: the first-class
         task-scope switcher, byte-identical to ``tags=["task:<slug>"]``
         composed with the checkpoint scope (the F1 arm-C surface): the
         minted tag JOINS the ``vesma:checkpoint`` tag on both legs
@@ -4188,7 +4188,7 @@ class MemoryManager:
             task_tag = self._normalize_task_boundary(task)
             tags.append(task_tag)
         if query:
-            # Ф2 review fix 2 (P2, TL decision — attribute at
+            # F2 review fix 2 (P2, TL decision — attribute at
             # CALLER-INTENT): the query leg threads the PARAM form
             # (``task=``), not the minted tags list, so the comparative
             # counters attribute uniformly — a caller who used the
@@ -4266,7 +4266,7 @@ class MemoryManager:
            include ``language`` — a dedup hit returns the first-minted
            row with its own envelope, the new call's language never
            rewrites a stored record (canon §10, new-records-only).
-           Ф2 (epic #308): the payload does NOT include ``task`` either —
+           F2 (epic #308): the payload does NOT include ``task`` either —
            same canon §10 logic: a dedup hit returns the first-minted row
            with ITS task scope; the new call's task never rewrites a
            stored record. The ADR-0050-addendum ``specialist`` slug is
@@ -4287,7 +4287,7 @@ class MemoryManager:
            source of truth (the awareness read surface arrives with
            #254).
 
-        ``task`` (Ф2, epic #308, ADR-0027 Phase 2) is the WRITE-side
+        ``task`` (F2, epic #308, ADR-0027 Phase 2) is the WRITE-side
         switcher: the bare slug, normalized at this boundary via the
         shared ``_normalize_task_boundary`` helper (the #407 canon —
         the SAME normalization the read surfaces apply, so a checkpoint
@@ -4368,7 +4368,7 @@ class MemoryManager:
                 f"(got {project!r})"
             )
 
-        # Ф2 (epic #308) — task slug: normalize at the SAVE boundary via
+        # F2 (epic #308) — task slug: normalize at the SAVE boundary via
         # the shared helper (single authority, the #407 canon applied to
         # the task dimension — the SAME normalization every read surface
         # applies, so a saved task scope is always reachable by either
@@ -4461,7 +4461,7 @@ class MemoryManager:
         }
         if session is not None:
             metadata["checkpoint_session"] = session
-        # Ф2 (epic #308): the minted task tag rides the tags list at the
+        # F2 (epic #308): the minted task tag rides the tags list at the
         # ONE save boundary (never per-tool). The checkpoint channel
         # mints its own tags, so the zero-or-one task invariant holds by
         # construction — exactly one task tag can ever reach this list.
@@ -4509,7 +4509,7 @@ class MemoryManager:
         ``project`` (single authority, same as ``search`` /
         ``recall_context``); ``None``/empty stays the unscoped listing.
 
-        Ф2 (epic #308, ADR-0027 Phase 2) — ``task``: the first-class
+        F2 (epic #308, ADR-0027 Phase 2) — ``task``: the first-class
         task-scope switcher, byte-identical to appending
         ``"task:<slug>"`` to ``tags`` (the F1 arm-C surface): the
         minted tag joins the caller's tags list, so both switcher forms
@@ -4563,7 +4563,7 @@ class MemoryManager:
     ) -> dict[str, Any]:
         """Remove the ``mnemos:no-federate`` tag from a record.
 
-        Per ArchCom 2026-07-17 federation contract §4 КП-6, removing the
+        Per ArchCom 2026-07-17 federation contract §4 KП-6, removing the
         tag re-enables external exchange for the record. Because the tag
         is typically auto-added by the Layer 1 secrets scanner when a
         secret was detected in the content, removing it blindly could
@@ -5113,7 +5113,7 @@ class MemoryManager:
             "graph_walk_enriched_requests_total": int(
                 self._search_stats["graph_walk_enriched_requests_total"]
             ),
-            # Ф2 (epic #308, ADR-0027 Phase 2) — the owner's standing
+            # F2 (epic #308, ADR-0027 Phase 2) — the owner's standing
             # comparative metric: task-scoped queries split by switcher
             # form (the first-class task= parameter vs the raw
             # tags=["task:…"] form). See the _search_stats init comment
@@ -5597,7 +5597,7 @@ class MemoryManager:
                 # None means the pipeline has never run yet.
                 "last_processed_at": self.sqlite.get_meta("pipeline_last_run"),
             },
-            # ADR-0027 Ф3 (epic #308, review round P2-2): the doc-chunk
+            # ADR-0027 F3 (epic #308, review round P2-2): the doc-chunk
             # ccr_cache invalidation counter — the graph_epoch posture:
             # EXPOSED for any assembly-cache consumer, bumped
             # transactionally on every document re-fragmentation; no
@@ -5954,10 +5954,10 @@ class MemoryManager:
         agent: str,
         source_url: str | None = None,
     ) -> DocIngestResult:
-        """ADR-0027 Ф3 (epic #308) — ingest a document as doc-chunk rows.
+        """ADR-0027 F3 (epic #308) — ingest a document as doc-chunk rows.
 
         Thin wrapper over :func:`vesma.docs_ingest.ingest_document`
-        (the single authority for the Ф3 lifecycle: chunk →
+        (the single authority for the F3 lifecycle: chunk →
         born-quarantine → danger-sweep → release/refuse). The chunks
         are BORN QUARANTINED (ADR-0027 invariant 8 — untrusted
         content) and released per-chunk by the ADR-0019 Phase A danger
@@ -5966,8 +5966,8 @@ class MemoryManager:
         version in the same transaction (invariant 4).
 
         This is the DOCUMENT surface; the single-URL :meth:`ingest_url`
-        keeps its pre-Ф3 semantics (one row, the ordinary visibility
-        policy, no born-quarantine) — the boundary is pinned in the Ф3
+        keeps its pre-F3 semantics (one row, the ordinary visibility
+        policy, no born-quarantine) — the boundary is pinned in the F3
         tests and documented on both tool surfaces.
         """
         return docs_ingest_document(
@@ -6978,6 +6978,15 @@ class MemoryManager:
         ``metrics_id`` when later reporting usage via
         :meth:`record_usage_vitals` / the MCP ``vesma_usage_report``
         tool), or ``None`` on refusal/failure/disabled plane.
+
+        CodeMode wave 0 (M10a, spec 2026-12-01): when the shadow plane
+        is on, the SAME boundary also emits the raw-context diagnostic
+        — the pre-cut candidate token sum the budget stage exposed in
+        ``stats.budget.candidates_tokens`` — as one
+        ``assemble_candidates`` event. The write stays ON THIS
+        BOUNDARY (after the result exists), never inside the assemble
+        pipeline; a missing/unshaped stats key simply skips the event
+        (async handles, envelope-less results).
         """
         store = self._vitals_store
         if store is None:
@@ -6989,10 +6998,24 @@ class MemoryManager:
             # redeemed and returns the full result.
             return None
         try:
-            return store.record_assemble(result)
+            metrics_id = store.record_assemble(result)
         except Exception:  # the plane must never surface
             logger.warning("vitals: boundary record failed (non-fatal)", exc_info=True)
             return None
+        if getattr(self.settings, "codemode", None) is not None and self.settings.codemode.enabled:
+            try:
+                candidates_tokens = ((result.get("stats") or {}).get("budget") or {}).get(
+                    "candidates_tokens"
+                )
+                if isinstance(candidates_tokens, int) and candidates_tokens >= 0:
+                    store.record_codemode_event(
+                        kind="assemble_candidates",
+                        verb="assemble",
+                        meta={"tokens_est": candidates_tokens},
+                    )
+            except Exception:  # diagnostics never break the boundary
+                logger.warning("codemode: M10a event failed (non-fatal)", exc_info=True)
+        return metrics_id
 
     def record_usage_vitals(
         self,
@@ -7100,6 +7123,108 @@ class MemoryManager:
             )
         except Exception:
             logger.warning("vitals: awareness event record failed (non-fatal)", exc_info=True)
+
+    # ── CodeMode wave 0 shadow plane (spec 2026-12-01 §5; A-6/A-8) ────────
+
+    def record_post_tool_output_shadow(self, *, tool_name: str, output_text: str) -> None:
+        """M10b: one pre-CCR tool-output size diagnostic (non-fatal).
+
+        Called at the ``post_tool_call`` hook boundary AFTER the size
+        cap has accepted the payload and BEFORE any compression — the
+        event carries the exact size that would have entered the
+        harness window raw (``output_chars_post_cap`` = post-cap IS
+        pre-CCR: the boundary rejects anything larger). Anonymous by
+        the C3 posture (no session/principal on the events ledger);
+        ``tokens_est`` uses the same tokenizer as the assemble render
+        (the honest-ledger precedent). Guarded by
+        ``settings.codemode.enabled`` (A-8: flag OFF = no shadow at
+        all); every failure swallowed — the hook's response contract
+        is untouched (A-6).
+        """
+        if getattr(self.settings, "codemode", None) is None or not self.settings.codemode.enabled:
+            return
+        store = self._vitals_store
+        if store is None:
+            return
+        try:
+            from vesma.filter.pipeline import estimate_tokens  # the render tokenizer
+
+            store.record_codemode_event(
+                kind="tool_call",
+                verb=tool_name,
+                output_chars_post_cap=len(output_text),
+                meta={"tokens_est": estimate_tokens(output_text)},
+            )
+        except Exception:
+            logger.warning("codemode: M10b event failed (non-fatal)", exc_info=True)
+
+    def record_turn_usage_shadow(
+        self,
+        *,
+        harness_id: str,
+        session: str,
+        turns: list[dict[str, Any]],
+        project: str | None = None,
+        agent: str | None = None,
+    ) -> None:
+        """M11/A-6: classify the signal's turns and write coverage rows.
+
+        Runs AFTER the turn-usage batch is committed (the classifier's
+        window bounds read the PREVIOUS turn of the same harness
+        session from ``turn_usage`` — replays dedup upstream, so the
+        bounds stay honest). Per turn: the verb ledger window
+        ``(prev_ts, ts]`` under the signal's (project, agent) feeds the
+        DETERMINISTIC :func:`vesma.codemode.classify_turn`; the verdict
+        lands in ``codemode_coverage`` with the pinned classifier
+        version. A signal without project/agent yields empty windows —
+        the conservative default verdict (honest low-bound coverage,
+        never a guess). COVERAGE ONLY: no money values are read or
+        written anywhere on this path (A-6); the responses the harness
+        received are untouched — this method is called after the fact
+        and returns nothing.
+
+        Guarded by ``settings.codemode.enabled``; fully non-fatal (any
+        failure degrades to a warning — shadow must never break the
+        signal endpoint that hosts it).
+        """
+        if getattr(self.settings, "codemode", None) is None or not self.settings.codemode.enabled:
+            return
+        store = self._vitals_store
+        if store is None:
+            return
+        try:
+            from vesma.codemode import CLASSIFIER_VERSION, classify_turn
+
+            for turn in sorted(
+                (t for t in turns if isinstance(t, dict)), key=lambda t: float(t.get("ts") or 0.0)
+            ):
+                turn_ts = turn.get("ts")
+                if isinstance(turn_ts, bool) or not isinstance(turn_ts, (int, float)):
+                    continue
+                prev_ts = store.codemode_last_turn_ts_before(
+                    harness_id=harness_id, session=session, ts=float(turn_ts)
+                )
+                window = store.codemode_verb_window(
+                    project=project,
+                    agent=agent,
+                    since_ts=prev_ts if prev_ts is not None else float(turn_ts),
+                    until_ts=float(turn_ts),
+                )
+                verdict = classify_turn(window, requests=turn.get("requests"))
+                store.record_codemode_coverage(
+                    verdict=verdict.verdict,
+                    classifier_version=CLASSIFIER_VERSION,
+                    rules=list(verdict.rules),
+                    session=session,
+                    turn_id=str(turn.get("turn_id"))[:128] if turn.get("turn_id") else None,
+                    project=project,
+                    agent=agent,
+                    tool_calls=verdict.tool_calls,
+                    stubbable_calls=verdict.stubbable_calls,
+                    requests=turn.get("requests"),
+                )
+        except Exception:
+            logger.warning("codemode: shadow coverage failed (non-fatal)", exc_info=True)
 
     def vitals_exposition(self) -> str:
         """Prometheus text for the vitals plane ('' when disabled)."""

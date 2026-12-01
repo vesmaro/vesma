@@ -82,8 +82,8 @@ SESSION = "sess-e1"
 # must reproduce these hashes; ANY unregistered observable output
 # change on the default path fails here.
 
-NO_FILE_FIXTURE_SHA256 = "9e08a4496199fc7a6444e1e6927b5ed22cdf2eab5c72a94f9ceec89e0660caf1"
-WITH_FILE_FIXTURE_SHA256 = "3ed0db35035dc6e3a6d9fa8157da18fed3d31ce7a10cb460180723ba5294ac30"
+NO_FILE_FIXTURE_SHA256 = "cea28674678c54a2d8ce597b4e83328d98a47b0d96cc6b7fd0e7f2131b497c16"
+WITH_FILE_FIXTURE_SHA256 = "0298e26cd0a125c73e05aa05065580993a5a7ad1a0b77bef7a6437074e83ae83"
 
 FROZEN_ISO = "2026-09-13T12:00:00+00:00"
 FROZEN = datetime.fromisoformat(FROZEN_ISO)
@@ -401,7 +401,12 @@ class TestFlagOffEquivalence:
         prefix terms with the ranked OR fallback — the query-bearing
         assembly's recall output changed, a registered issuance-path
         change per ADR-0020; the query-less no-file output is unchanged
-        in shape and re-pinned for continuity)."""
+        in shape and re-pinned for continuity), and re-captured for the
+        CodeMode wave-0 M10a stats key (spec 2026-12-01 §4.3: the budget
+        stage now exposes ``stats.budget.candidates_tokens`` — the
+        pre-cut candidate volume the hooks/MCP boundary records; a
+        pure-observability envelope addition, verified by stripping the
+        key to reproduce the previous pins byte-for-byte)."""
         _freeze_assemble_clock(monkeypatch, manager)
         with seeded_memory_ids("lanes-flag-off"):
             _corpus(manager)
