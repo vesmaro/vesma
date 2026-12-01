@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -243,7 +243,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     # ADR-0050 W3 — the per-token quota (the resource axis of harness
     # isolation): a sliding in-process window keyed by the token jti,
     # checked by the gate before every session-manager hand-off. The
-    # object is process-local by design (Ф1: one core process).
+    # object is process-local by design (F1: one core process).
     application.state.mcp_token_quota = TokenQuota(settings.mcp.quota.calls_per_minute)
     mcp_session_manager: Any = None
     if settings.mcp.endpoint_enabled:
@@ -644,7 +644,7 @@ async def list_memories(
         # Input boundary (6.0.0): normalize vesma:* aliases so a typed
         # alias filters against the stored mnemos:* tags.
         tag_list = normalize_tag_aliases([t.strip() for t in tags.split(",") if t.strip()])
-    # Ф2 (epic #308): the task boundary's ValueError (unsalvageable
+    # F2 (epic #308): the task boundary's ValueError (unsalvageable
     # slug / prefix-carrying value) maps to 400 like the recall twin —
     # the #407 twin discipline: the SAME error string, never a raw
     # traceback to the REST caller.
@@ -824,7 +824,7 @@ async def delete_memory(
 @app.post("/search")
 async def search(query: SearchQuery) -> list[dict[str, Any]]:
     mgr = get_manager()
-    # Ф2 (epic #308): the task boundary's ValueError (unsalvageable slug /
+    # F2 (epic #308): the task boundary's ValueError (unsalvageable slug /
     # prefix-carrying value) maps to 400 like the recall/save twins — the
     # #407 twin discipline: the SAME error string, never a raw traceback.
     try:
@@ -885,7 +885,7 @@ async def agent_recall(
     limit: int = Query(default=20, le=100),
 ) -> list[dict[str, Any]]:
     mgr = get_manager()
-    # Ф2 review fix 1 (P1): the task boundary's ValueError (unsalvageable
+    # F2 review fix 1 (P1): the task boundary's ValueError (unsalvageable
     # slug / prefix-carrying value) maps to 400 like every other REST
     # twin of this wave — the #407 twin discipline; without the handler
     # the probe GET /recall/agent/x?task=my/task surfaced as a 500,
@@ -1319,7 +1319,7 @@ class SaveContextRequest(BaseModel):
     context: str | list[str] | None = None
     agent: str | None = None
     session: str | None = None
-    # Ф2 (epic #308, ADR-0027 Phase 2) — the write-side task switcher:
+    # F2 (epic #308, ADR-0027 Phase 2) — the write-side task switcher:
     # the bare slug, minted as the ``task:<slug>`` tag on the checkpoint
     # at the single manager save boundary (at most one task per record).
     # Normalized / fail-loud there (the #407 canon); ValueError → 400.
@@ -1336,7 +1336,7 @@ class RecallContextRequest(BaseModel):
 
     project: str
     query: str | None = None
-    # Ф2 (epic #308): the read-side task switcher — byte-identical to the
+    # F2 (epic #308): the read-side task switcher — byte-identical to the
     # checkpoint tag filter plus ``task:<slug>`` (the F1 arm-C surface);
     # normalized / fail-loud at the manager boundary (ValueError → 400).
     task: str | None = None
@@ -1649,6 +1649,10 @@ class TurnUsageTurnIn(BaseModel):
     cached_write: int = Field(default=0, ge=0, le=10**12)
     output: int = Field(default=0, ge=0, le=10**12)
     reasoning: int = Field(default=0, ge=0, le=10**12)
+    # CodeMode wave 0 (M2/M3): the harness-reported number of model
+    # requests in this turn. OPTIONAL forever (absent = NULL — legacy
+    # harnesses stay legal); the M2 median line joins it from turn_usage.
+    requests: int | None = Field(default=None, ge=0, le=10**12)
 
 
 class TurnUsageSignalIn(BaseModel):
@@ -1731,26 +1735,28 @@ async def post_turn_usage_signal(request: Request) -> dict[str, Any]:
     store = getattr(get_manager(), "_vitals_store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="metrics plane unavailable (disabled)")
+    turn_payloads = [
+        {
+            "turn_id": t.turn_id,
+            "ts": t.ts,
+            "model": t.model,
+            "status": t.status,
+            "input_tokens": t.input,
+            "cached_read_tokens": t.cached_read,
+            "cached_write_tokens": t.cached_write,
+            "output_tokens": t.output,
+            "reasoning_tokens": t.reasoning,
+            "requests": t.requests,
+        }
+        for t in req.turns
+    ]
     try:
         result = store.record_turn_usage_batch(
             harness_id=req.harness_id,
             session=req.session,
             project=req.project,
             agent=req.agent,
-            turns=[
-                {
-                    "turn_id": t.turn_id,
-                    "ts": t.ts,
-                    "model": t.model,
-                    "status": t.status,
-                    "input_tokens": t.input,
-                    "cached_read_tokens": t.cached_read,
-                    "cached_write_tokens": t.cached_write,
-                    "output_tokens": t.output,
-                    "reasoning_tokens": t.reasoning,
-                }
-                for t in req.turns
-            ],
+            turns=turn_payloads,
         )
     except ValueError as exc:
         # Store-side contract refusal (newline in identity slugs etc.) —
@@ -1759,6 +1765,18 @@ async def post_turn_usage_signal(request: Request) -> dict[str, Any]:
     if result is None:
         raise HTTPException(status_code=503, detail="metrics plane write failed")
     accepted, deduped = result
+    # CodeMode wave 0 (M11/A-6): shadow coverage — classify the committed
+    # turns from server-side signals and write coverage rows. AFTER the
+    # money write, guarded + fully non-fatal inside the manager: the
+    # response body below is IDENTICAL whether shadow runs or not.
+    with suppress(Exception):  # belt and braces — the manager swallows too
+        get_manager().record_turn_usage_shadow(
+            harness_id=req.harness_id,
+            session=req.session,
+            turns=turn_payloads,
+            project=req.project,
+            agent=req.agent,
+        )
     return {"accepted": accepted, "deduped": deduped}
 
 
@@ -2114,13 +2132,13 @@ class IngestDocumentRequest(BaseModel):
 
 @app.post("/ingest-document", status_code=201)
 async def ingest_document(req: IngestDocumentRequest) -> dict[str, Any]:
-    """Ingest a document as chunked, born-quarantined memory rows (Ф3).
+    """Ingest a document as chunked, born-quarantined memory rows (F3).
 
     Mirrors the ``vesma_ingest_document`` MCP tool. Chunks are born
     quarantined (ADR-0027 invariant 8) and swept at completion; a
     re-ingest of the same ``doc_id`` replaces the rows and bumps the
     ccr_cache doc-chunk version in the same transaction (invariant 4).
-    ``POST /ingest-url`` keeps its single-row pre-Ф3 semantics — that
+    ``POST /ingest-url`` keeps its single-row pre-F3 semantics — that
     boundary is deliberate (the existing tool is not retroactively
     quarantined).
     """

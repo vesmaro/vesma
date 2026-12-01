@@ -66,7 +66,7 @@ class VesmaConfig(BaseModel):
     # near-duplicate candidates (provenance 'auto-dedupe', raised weight;
     # exclusions per ADR-0030 I4/§5/intra-project). DEFAULT ON (owner
     # decision 2026-09-28 «graphs on by default»): the A0-review density
-    # gate was met on the live corpus (cohort ≥0.5 edges/write, 7-day
+    # gate was met on the live corpus (cohort >=0.5 edges/write, 7-day
     # window, ADR-0030 addendum B.1) — minting is the fuel line the
     # ecosystem builds on. Minting is best-effort: a minting failure
     # never fails the write.
@@ -81,7 +81,7 @@ class VesmaConfig(BaseModel):
     # (tests/test_graph_walk_invariants.py) — the Security condition
     # for letting minted fuel reach search. DEFAULT ON (owner decision
     # 2026-09-28): S1 shipped with the reserved-quota discipline and
-    # the dedicated guard floor recall@5 ≥ 0.9121 (ADR-0030 B.3).
+    # the dedicated guard floor recall@5 >= 0.9121 (ADR-0030 B.3).
     # Canonical env override: VESMA_VESMA__GRAPH_WALK=false.
     graph_walk: bool = True
     # ADR-0030 A1-S2 (issue #325) — feedback APPLY: the edge_stats
@@ -210,7 +210,7 @@ class VesmaConfig(BaseModel):
     #     CH-0/CH-5 sightings. NO fold ever happens: a spare copy is
     #     cheap, a false fold is irreversible.
     #   * "apply" — the consolidation executor runs on a keep verdict:
-    #     marks carry over onto the keeper (ADR-0037 D6), the Д3
+    #     marks carry over onto the keeper (ADR-0037 D6), the D3
     #     ``relates_to`` edge (provenance ``merge-arbiter``) mints, and
     #     folded rows go through the store's own Stage-1 tombstone.
     #     CODE INVARIANT (W1-W3 fix-slice, ``MERGE-E-GATE``): a fold
@@ -365,7 +365,7 @@ class McpQuotaConfig(BaseModel):
 
 
 class McpFrontConfig(BaseModel):
-    """ADR-0050 W2 (Ф2) — the component-front knobs (``mcp.front.*``).
+    """ADR-0050 W2 (F2) — the component-front knobs (``mcp.front.*``).
 
     The component front (``contrib/mcp-front/`` — the supervised
     stateless streamable-HTTP proxy that gives harnesses ONE entry point
@@ -442,7 +442,7 @@ class McpConfig(BaseModel):
     # groups below (the local CLI / stdio MCP plane is untouched by both).
     namespace: McpNamespaceConfig = McpNamespaceConfig()
     quota: McpQuotaConfig = McpQuotaConfig()
-    # ADR-0050 W2 (Ф2) — the component front's declared deployment
+    # ADR-0050 W2 (F2) — the component front's declared deployment
     # defaults (``contrib/mcp-front/``; the manifest carries the
     # operative literals). Additive: configs without the key parse
     # unchanged.
@@ -957,7 +957,7 @@ class FederationConfig(BaseModel):
             to place the log on a persistent volume — useful for
             containerised deployments where ``~/.vesma`` is ephemeral.
             The log is never replicated, never exported, never synced
-            (leak surface, contract §10 "Где хранится").
+            (leak surface, contract §10 "Gde xpahitcя").
         index_title_blocklist: Q10.9 title-regex patterns (Python ``re``,
             ``re.search`` semantics) applied to the S2 ``federation_index``
             at BOTH gates — metadata rows whose ``title`` matches any
@@ -1378,7 +1378,7 @@ class CodeGraphConfig(BaseModel):
     # skip PG3 poison-marking at index time (still indexed normally) and a
     # previously-poisoned matching path is un-poisoned on the next index
     # call (audited, reason ``allowlist-unpoison``). Default [] = today's
-    # PG3 «навсегда» semantics, byte-identical.
+    # PG3 «habcegda» semantics, byte-identical.
     secret_allowlist: list[str] = Field(default_factory=list)
     # Defect 2026-10-03: ephemeral directories (git worktrees, venvs,
     # build output, dependency trees) are never first-party sources.
@@ -1442,7 +1442,7 @@ class ResilienceDegradedConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # The explicit posture key (§7.5: «явный ключ»). True = the front
+    # The explicit posture key (§7.5: «яbhый klюч»). True = the front
     # spools writes while the core is unreachable; False = refuse-writes
     # (the W2 behavior: the honest 503).
     enabled: bool
@@ -1510,6 +1510,41 @@ class ResilienceConfig(BaseModel):
     degraded: ResilienceDegradedConfig | None = None
 
 
+class CodeModeConfig(BaseModel):
+    """CodeMode track configuration (spec 2026-12-01, fopmyla A-8 ratified).
+
+    The ratified enablement formula (A-8, owner word 2026-12-01):
+
+    * ``enabled=True`` (DEFAULT) — the SHADOW plane is always on: the
+      wave-0 telemetry (``codemode_events``, ``codemode_coverage``,
+      the M10 raw-context diagnostics) is collected on live traffic
+      while agents' answers stay byte-identical (A-6: shadow
+      observes, never modifies). Setting ``false`` stops the shadow
+      collection entirely (no events, no coverage rows) — the kill
+      switch for the observability plane;
+    * ``execution_stage`` — the EXECUTION stage policy. Wave 0 pins
+      the literal to ``"off"`` ONLY: the stage does not exist yet, and
+      a config that pretends otherwise would be a silent lie. Wave 1
+      WIDENS this literal (per-agent policy map, A/B gating) — until
+      that wave, any other value is a config LOADING error (fail at
+      the boundary, never a half-enabled stage).
+
+    Read-only posture of wave 0: enabling shadow requires nothing else
+    (spec §8: enabling shadow requires nothing — read-only) and no
+    config-guard pair is needed — there is no side-effecting write the
+    flag could unlock (the CCR-pair precedent applies to stages that
+    WRITE; the shadow plane writes telemetry only).
+    """
+
+    # A-8 (a): ON = shadow always. Canonical env override:
+    # VESMA_CODEMODE__ENABLED=false.
+    enabled: bool = True
+    # A-8 (b): the per-agent execution policy — wave-0 stub, OFF only.
+    # Canonical env override: none (the literal accepts exactly "off";
+    # wave 1 introduces the policy values together with the mechanics).
+    execution_stage: Literal["off"] = "off"
+
+
 class VitalsConfig(BaseModel):
     """Passive assemble metrics into the vitals sidecar (ADR-0026).
 
@@ -1540,7 +1575,7 @@ class VitalsConfig(BaseModel):
 class AwarenessConfig(BaseModel):
     """Native awareness heartbeat (ADR-0035, W2a wave 0 — shadow).
 
-    The owner's «око/рой» delivery contour: a delta-gated, observed-only
+    The owner's «oko/poй» delivery contour: a delta-gated, observed-only
     awareness tail appended to MCP tool responses through the single
     ``call_tool`` injection point. The mode ladder is the committee's
     shadow → canary → default-on phasing; the DEFAULT ``off`` is the
@@ -1770,6 +1805,7 @@ class Settings(BaseSettings):
     resilience: ResilienceConfig = ResilienceConfig()
     code_graph: CodeGraphConfig = CodeGraphConfig()
     vitals: VitalsConfig = VitalsConfig()
+    codemode: CodeModeConfig = CodeModeConfig()
     updates: UpdatesConfig = Field(default_factory=UpdatesConfig)
     awareness: AwarenessConfig = AwarenessConfig()
     logging: LoggingConfig = LoggingConfig()

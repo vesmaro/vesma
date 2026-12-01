@@ -53,6 +53,9 @@ from typing import Any
 from vesma.metrics.ledger import VerbLedgerMixin
 from vesma.metrics.schema import (
     AWARENESS_EVENT_KINDS,
+    CODEMODE_COVERAGE_VERDICTS,
+    CODEMODE_EVENT_KINDS,
+    CODEMODE_RULE_NAMES,
     RETENTION_DAYS,
     SCHEMA_SQL,
     TABLE_NAMES,
@@ -62,6 +65,9 @@ from vesma.metrics.schema import (
 )
 from vesma.metrics.schema import (
     validate_awareness_meta as validate_awareness_meta,  # re-export: sink contract
+)
+from vesma.metrics.schema import (
+    validate_codemode_meta as validate_codemode_meta,  # re-export: sink contract
 )
 from vesma.metrics.schema import (
     validate_meta as validate_meta,  # re-export: part of the sink contract
@@ -677,7 +683,9 @@ class MetricsStore(VerbLedgerMixin):
           - each turn: ``turn_id`` (non-empty single-line, 128 chars),
             ``ts`` (finite epoch seconds, not absurdly future),
             ``status`` in the born-final enum (default ``completed``),
-            optional ``model`` (single-line, 128 chars), and
+            optional ``model`` (single-line, 128 chars), optional
+            ``requests`` (int >= 0 or absent/None — the harness-reported
+            request count, CodeMode wave 0), and
             non-negative integer token counters (bools refused) capped
             at 10**12 — ids and counters only, never text (the C3
             posture of the whole sidecar).
@@ -767,6 +775,17 @@ class MetricsStore(VerbLedgerMixin):
                     ):
                         raise ValueError(f"{key} must be an int >= 0, got {value!r}")
                     counters.append(value)
+                # CodeMode wave 0 (M2/M3): the harness-reported request count —
+                # OPTIONAL (absent/None = NULL, legal forever); present must be
+                # a non-negative int (bools refused), same sane cap as tokens.
+                requests = turn.get("requests")
+                if requests is not None and (
+                    isinstance(requests, bool)
+                    or not isinstance(requests, int)
+                    or requests < 0
+                    or requests > _TURN_TOKEN_LIMIT
+                ):
+                    raise ValueError(f"requests must be an int >= 0 or None, got {requests!r}")
                 rows.append(
                     (
                         session,
@@ -778,6 +797,7 @@ class MetricsStore(VerbLedgerMixin):
                         status,
                         model,
                         *counters,
+                        requests,
                     )
                 )
 
@@ -788,8 +808,8 @@ class MetricsStore(VerbLedgerMixin):
             conn.executemany(
                 "INSERT OR IGNORE INTO turn_usage (session, turn_id, harness_id, project,"
                 " agent, ts, status, model, input_tokens, cached_read_tokens,"
-                " cached_write_tokens, output_tokens, reasoning_tokens)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " cached_write_tokens, output_tokens, reasoning_tokens, requests)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 rows,
             )
             accepted = conn.total_changes - before
@@ -814,6 +834,239 @@ class MetricsStore(VerbLedgerMixin):
             if conn is not None:
                 with suppress(sqlite3.Error):
                     conn.rollback()
+            return None
+
+    # ── CodeMode wave 0 (spec 2026-12-01 §4.3/§5): run/alarm ledger + shadow ──
+
+    def record_codemode_event(
+        self,
+        *,
+        kind: str,
+        run_id: str | None = None,
+        verb: str | None = None,
+        latency_ms: float | None = None,
+        output_chars_post_cap: int | None = None,
+        scan_redactions: int | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> int | None:
+        """Record one event into ``codemode_events``. Non-fatal; id or None.
+
+        The ``record_awareness_event`` discipline over the RATIFIED
+        ledger shape: kind checked against the born-final enum BEFORE
+        the write, C3 posture (no identity parameters exist on this
+        surface at all — ``run_id`` is the only correlation handle),
+        scalar columns range/shape-checked, meta through the codemode
+        allowlist gate (:func:`vesma.metrics.schema.validate_codemode_meta`)
+        — a refused meta logs a warning and the WHOLE write is refused,
+        never silently dropped, never raised into the host.
+        """
+        try:
+            if kind not in CODEMODE_EVENT_KINDS:
+                raise ValueError(f"codemode event kind not allowed: {kind!r}")
+            for name, sval in (("run_id", run_id), ("verb", verb)):
+                if sval is not None and (
+                    not isinstance(sval, str) or not sval or len(sval) > 128 or "\n" in sval
+                ):
+                    raise ValueError(f"{name} must be a short single-line string")
+            for name, nval in (
+                ("latency_ms", latency_ms),
+                ("output_chars_post_cap", output_chars_post_cap),
+                ("scan_redactions", scan_redactions),
+            ):
+                if nval is None:
+                    continue
+                if name == "latency_ms":
+                    if (
+                        isinstance(nval, bool)
+                        or not isinstance(nval, (int, float))
+                        or not math.isfinite(float(nval))
+                        or nval < 0
+                    ):
+                        raise ValueError(f"{name} must be a finite number >= 0, got {nval!r}")
+                else:
+                    if (
+                        isinstance(nval, bool)
+                        or not isinstance(nval, int)
+                        or nval < 0
+                        or nval > 10**12
+                    ):
+                        raise ValueError(f"{name} must be an int >= 0, got {nval!r}")
+            clean_meta = validate_codemode_meta(meta)
+            if clean_meta is None:
+                raise ValueError("meta refused by the codemode allowlist")
+            conn = self._conn()
+            if conn is None:
+                return None
+            cur = conn.execute(
+                "INSERT INTO codemode_events (ts, kind, run_id, verb, latency_ms,"
+                " output_chars_post_cap, scan_redactions, meta_json) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    datetime.now(UTC).timestamp(),
+                    kind,
+                    run_id,
+                    verb,
+                    latency_ms,
+                    output_chars_post_cap,
+                    scan_redactions,
+                    None if not clean_meta else json.dumps(clean_meta),
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+        except (sqlite3.Error, ValueError, TypeError, AttributeError, OSError) as exc:
+            self._fail("record_codemode_event", exc)
+            conn = getattr(self._local, "conn", None)
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.rollback()
+            return None
+
+    def record_codemode_coverage(
+        self,
+        *,
+        verdict: str,
+        classifier_version: str,
+        rules: list[str],
+        session: str | None = None,
+        turn_id: str | None = None,
+        project: str | None = None,
+        agent: str | None = None,
+        tool_calls: int = 0,
+        stubbable_calls: int = 0,
+        requests: int | None = None,
+    ) -> int | None:
+        """Record one classified-turn coverage row (M11/A-6). Non-fatal.
+
+        The analysis-corpus discipline (the ``assemble_metrics`` class,
+        NOT the verb ledger): identity columns are the caller-declared
+        slugs the M2 median line needs for the ``turn_usage`` join.
+        ``rules`` is validated against the CLOSED
+        :data:`CODEMODE_RULE_NAMES` set (capped, order-preserving,
+        deduped) — never free text; ``requests`` is the optional
+        harness-reported count (NULL-able, the M2 numerator rides the
+        turn_usage row of the same turn). No money values — the A-6
+        posture is enforced by having NO column that could hold one.
+        """
+        try:
+            if verdict not in CODEMODE_COVERAGE_VERDICTS:
+                raise ValueError(f"coverage verdict not allowed: {verdict!r}")
+            if (
+                not isinstance(classifier_version, str)
+                or not classifier_version
+                or len(classifier_version) > 64
+                or "\n" in classifier_version
+            ):
+                raise ValueError(
+                    f"classifier_version must be a short single-line string, "
+                    f"got {classifier_version!r}"
+                )
+            if not isinstance(rules, list) or len(rules) > 16:
+                raise ValueError("rules must be a list of at most 16 rule names")
+            for rule in rules:
+                if rule not in CODEMODE_RULE_NAMES:
+                    raise ValueError(f"rule name not allowed: {rule!r}")
+            rules = list(dict.fromkeys(rules))  # dedup, order preserved
+            for name, sval in (
+                ("session", session),
+                ("turn_id", turn_id),
+                ("project", project),
+                ("agent", agent),
+            ):
+                if sval is not None and (
+                    not isinstance(sval, str) or len(sval) > 128 or "\n" in sval
+                ):
+                    raise ValueError(f"{name} must be a short single-line string")
+            for name, nval in (("tool_calls", tool_calls), ("stubbable_calls", stubbable_calls)):
+                if isinstance(nval, bool) or not isinstance(nval, int) or not 0 <= nval <= 10**9:
+                    raise ValueError(f"{name} must be an int >= 0, got {nval!r}")
+            if requests is not None and (
+                isinstance(requests, bool)
+                or not isinstance(requests, int)
+                or not 0 <= requests <= 10**12
+            ):
+                raise ValueError(f"requests must be an int >= 0 or None, got {requests!r}")
+            conn = self._conn()
+            if conn is None:
+                return None
+            cur = conn.execute(
+                "INSERT INTO codemode_coverage (ts, session, turn_id, project, agent,"
+                " verdict, classifier_version, rules_json, tool_calls, stubbable_calls,"
+                " requests) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    datetime.now(UTC).timestamp(),
+                    session,
+                    turn_id,
+                    project,
+                    agent,
+                    verdict,
+                    classifier_version,
+                    json.dumps(rules, separators=(",", ":")),
+                    tool_calls,
+                    stubbable_calls,
+                    requests,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+        except (sqlite3.Error, ValueError, TypeError, AttributeError, OSError) as exc:
+            self._fail("record_codemode_coverage", exc)
+            conn = getattr(self._local, "conn", None)
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.rollback()
+            return None
+
+    def codemode_verb_window(
+        self,
+        *,
+        project: str | None,
+        agent: str | None,
+        since_ts: float,
+        until_ts: float,
+        limit: int = 512,
+    ) -> list[str]:
+        """Read the verb names observed in a (project, agent, ts] window.
+
+        Read-only classifier input for the wave-0 shadow coverage
+        (M11): the verb ledger is the ONLY server-side record of which
+        tools a turn issued. All surfaces count (the coverage estimator
+        is an UPPER bound); errors degrade to an empty window — the
+        classifier must never break the signal path that feeds it.
+        """
+        try:
+            conn = self._conn()
+            if conn is None or project is None or agent is None:
+                return []
+            rows = conn.execute(
+                "SELECT verb FROM verb_metrics WHERE project = ? AND agent = ?"
+                " AND ts > ? AND ts <= ? ORDER BY ts, id LIMIT ?",
+                (project, agent, float(since_ts), float(until_ts), int(limit)),
+            ).fetchall()
+            return [str(r[0]) for r in rows]
+        except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
+            self._fail("codemode_verb_window", exc)
+            return []
+
+    def codemode_last_turn_ts_before(
+        self, *, harness_id: str, session: str, ts: float
+    ) -> float | None:
+        """Latest stored turn timestamp strictly before ``ts`` (or None).
+
+        Bounds the classifier window of a turn to the PREVIOUS turn of
+        the same harness session (replays dedup upstream, so this stays
+        honest across signals). Read-only; degrades to None.
+        """
+        try:
+            conn = self._conn()
+            if conn is None:
+                return None
+            row = conn.execute(
+                "SELECT MAX(ts) FROM turn_usage WHERE harness_id = ? AND session = ? AND ts < ?",
+                (harness_id, session, float(ts)),
+            ).fetchone()
+            return float(row[0]) if row is not None and row[0] is not None else None
+        except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
+            self._fail("codemode_last_turn_ts_before", exc)
             return None
 
     # ── Retention (C4: nightly DELETE + VACUUM; refusal to run = alert) ──
