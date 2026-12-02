@@ -2273,18 +2273,22 @@ def _vesma_code_tool(*, api_reference: str) -> Tool:
     from vesma.codemode import RUN_ERROR_REASONS
 
     description = (
-        "Execute BATCHED read-only memory/graph queries as one TypeScript program "
-        "in an isolated throwaway sandbox (CodeMode, phase 1). Call it INSTEAD of "
-        "many individual vesma_* read tools: write plain statements in the module "
-        "body (return the final value; `await` freely), the typed API object "
-        "`vesma` is in scope. Every call is allowlisted read-only (default-DENY), "
-        "capped (wall-time <= 30 s, per-call timeouts, step budget, output "
-        "<= max_output_chars) and secret-scanned fail-closed. Results come back "
-        "as the structured envelope {status, reason, run_id, detail} plus "
-        "`output` on success; error reasons: "
-        + ", ".join(RUN_ERROR_REASONS)
-        + ".\n\n"
-        + api_reference
+        "Execute BATCHED memory/graph operations as one call (CodeMode). "
+        "Either `code` — a TypeScript program in an isolated throwaway "
+        "sandbox (write plain statements, `await` freely; the typed API "
+        "object `vesma` from the reference below is in scope) — or "
+        "`operations`, a direct batch of {verb, args} executed "
+        "server-side with the same enforcement. Reads AND the audited "
+        "phase-2 mutations (each carries a mini threat model; the "
+        "workflow surface is exposed WITHOUT force). Everything is "
+        "allowlisted (default-DENY), capped (wall-time, per-call "
+        "timeouts, step budget, output <= max_output_chars, batch "
+        "budget) and secret-scanned fail-closed; idempotent repeats are "
+        "served from an anti-zombie cache. Results come back as the "
+        "structured envelope {status, reason, run_id, detail} plus "
+        "`output` on success (code mode) or `summary` + `results` "
+        "(operations mode); aborted runs carry `partial.executed` — "
+        "what DID run; error reasons: " + ", ".join(RUN_ERROR_REASONS) + ".\n\n" + api_reference
     )
     return Tool(
         name="vesma_code",
@@ -2296,10 +2300,28 @@ def _vesma_code_tool(*, api_reference: str) -> Tool:
                     "type": "string",
                     "description": (
                         "TypeScript program body. Plain statements; the final "
-                        "`return` value is the run output. The typed read-only "
+                        "`return` value is the run output. The typed sandbox "
                         "API object `vesma` (see the reference below) is in "
-                        "scope; each method takes ONE args object."
+                        "scope; each method takes ONE args object. "
+                        "Mutually exclusive with `operations`."
                     ),
+                },
+                "operations": {
+                    "type": "array",
+                    "description": (
+                        "Direct batch mode: a list of {verb, args} operations "
+                        "executed server-side through the same enforcement "
+                        "path, answered with {status, run_id, summary, "
+                        "results}. Mutually exclusive with `code`."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "verb": {"type": "string"},
+                            "args": {"type": "object"},
+                        },
+                        "required": ["verb", "args"],
+                    },
                 },
                 "timeout_sec": {
                     "type": "integer",
@@ -2323,7 +2345,7 @@ def _build_codemode_bridge(mgr: Any) -> CodeModeBridge:
     """Wire the bridge from settings (runtime pin, caps, journal)."""
     from pathlib import Path as _Path
 
-    from vesma.codemode_bridge import BridgeCaps, CodeModeBridge
+    from vesma.codemode_bridge import BridgeCaps, CodeModeBridge, IdempotencyCache, StageGuard
     from vesma.codemode_sandbox import SandboxLaunch
 
     cfg = mgr.settings.codemode
@@ -2332,6 +2354,7 @@ def _build_codemode_bridge(mgr: Any) -> CodeModeBridge:
         per_call_timeout_sec=float(cfg.per_call_timeout_sec),
         max_steps=cfg.max_steps,
         max_output_chars=mgr.settings.hooks.max_output_chars,
+        max_batch_ops=cfg.max_batch_ops,
     )
     launch: Any = None
     if cfg.sandbox_deno_path:
@@ -2340,11 +2363,22 @@ def _build_codemode_bridge(mgr: Any) -> CodeModeBridge:
             expected_sha256=cfg.sandbox_deno_sha256,
             v8_max_old_space_mb=cfg.v8_max_old_space_mb,
         )
+    cache = IdempotencyCache(
+        ttl_sec=float(cfg.cache_ttl_sec),
+        max_entries=cfg.cache_max_entries,
+    )
+    guard = StageGuard(
+        cap_overrun_max_per_window=cfg.m6_cap_overrun_max_per_window,
+        zombie_max_per_window=cfg.m6_zombie_max_per_window,
+        window_sec=float(cfg.m6_window_sec),
+    )
     return CodeModeBridge(
         caps=caps,
         launch=launch,
         events=mgr.record_codemode_event,
         verbs=mgr.record_verb_vitals,
+        cache=cache,
+        guard=guard,
     )
 
 
@@ -2396,22 +2430,37 @@ async def _handle_vesma_code_text(args: dict[str, Any]) -> str:
             "detail": "execution_stage_off",
         }
     else:  # pragma: no cover — unreachable while the literal stays "off"
-        code = args.get("code")
         timeout = args.get("timeout_sec")
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 30:
             timeout = None
-        if not isinstance(code, str) or not code.strip():
-            envelope = {
-                "status": "error",
-                "reason": "protocol_error",
-                "run_id": run_id,
-                "detail": "missing_code",
-            }
+        operations = args.get("operations")
+        if operations is not None:
+            # the batch envelope (the «1-3 messages» server half):
+            # {status, reason, run_id, detail, summary, results} — the
+            # machine contract documented in codemode_bridge.run_batch.
+            batch = await bridge.run_batch(operations, wall_time_sec=timeout)
+            envelope = batch.to_dict()
         else:
-            outcome = await bridge.run(code, wall_time_sec=timeout)
-            envelope = outcome.envelope.to_dict()
-            if outcome.envelope.status == "ok":
-                output = outcome.output
+            code = args.get("code")
+            if not isinstance(code, str) or not code.strip():
+                envelope = {
+                    "status": "error",
+                    "reason": "protocol_error",
+                    "run_id": run_id,
+                    "detail": "missing_code",
+                }
+            else:
+                outcome = await bridge.run(code, wall_time_sec=timeout)
+                # dict[str, Any] constructor: keep the WIDE envelope type —
+                # the partial/output keys below are additive and not str.
+                envelope = dict[str, Any](outcome.envelope.to_dict())
+                if outcome.envelope.status == "ok":
+                    output = outcome.output
+                elif outcome.partial is not None:
+                    # A-4 full partiality: an ADDITIVE key on the error
+                    # envelope — what the aborted run managed to do
+                    # (the fixed four-key envelope shape is untouched).
+                    envelope["partial"] = outcome.partial
     if output is not None:
         envelope["output"] = output
     return json.dumps(envelope, default=str, ensure_ascii=False)
