@@ -24,7 +24,10 @@ import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
+
+if TYPE_CHECKING:
+    from vesma.codemode_bridge import CodeModeBridge
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -464,7 +467,7 @@ async def _canonical_tools() -> list[Tool]:
         )
     )
 
-    return [
+    tools = [
         Tool(
             name="vesma_search",
             description=_search_desc,
@@ -2247,6 +2250,171 @@ async def _canonical_tools() -> list[Tool]:
             },
         ),
     ]
+    tools.append(_vesma_code_tool(api_reference=_codemode_api_reference(tools)))
+    return tools
+
+
+def _codemode_api_reference(tools: list[Tool]) -> str:
+    """The sandbox docstring API digest (spec §4.1, deterministic)."""
+    from vesma.codemode_stubs import generate_api_reference
+
+    return generate_api_reference(tools)
+
+
+def _vesma_code_tool(*, api_reference: str) -> Tool:
+    """The ``vesma_code`` manifest entry — one schema instead of 41.
+
+    Wave-1 MVP (spec §5): the description carries the sandbox
+    contract and the docstring API reference (the "package.json-like"
+    digest). The execution stage stays OFF this wave (A-8 (b)):
+    calls fail closed with the fallback envelope until the A/B gate
+    flips the stage — the CODE is complete and battery-tested.
+    """
+    from vesma.codemode import RUN_ERROR_REASONS
+
+    description = (
+        "Execute BATCHED read-only memory/graph queries as one TypeScript program "
+        "in an isolated throwaway sandbox (CodeMode, phase 1). Call it INSTEAD of "
+        "many individual vesma_* read tools: write plain statements in the module "
+        "body (return the final value; `await` freely), the typed API object "
+        "`vesma` is in scope. Every call is allowlisted read-only (default-DENY), "
+        "capped (wall-time <= 30 s, per-call timeouts, step budget, output "
+        "<= max_output_chars) and secret-scanned fail-closed. Results come back "
+        "as the structured envelope {status, reason, run_id, detail} plus "
+        "`output` on success; error reasons: "
+        + ", ".join(RUN_ERROR_REASONS)
+        + ".\n\n"
+        + api_reference
+    )
+    return Tool(
+        name="vesma_code",
+        description=description,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": (
+                        "TypeScript program body. Plain statements; the final "
+                        "`return` value is the run output. The typed read-only "
+                        "API object `vesma` (see the reference below) is in "
+                        "scope; each method takes ONE args object."
+                    ),
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "description": "Optional wall-time cap in seconds (1-30, default 30).",
+                },
+            },
+            "required": ["code"],
+        },
+    )
+
+
+# ── vesma_code bridge wiring (CodeMode wave 1) ────────────────────────────────
+
+#: One bridge per manager instance: the kill-switch latch lives for the
+#: process lifetime of the manager (the ratified manual reset is a
+#: restart); a swapped manager (test isolation) gets a fresh bridge.
+_CODEMODE_BRIDGE: tuple[int, CodeModeBridge] | None = None
+
+
+def _build_codemode_bridge(mgr: Any) -> CodeModeBridge:
+    """Wire the bridge from settings (runtime pin, caps, journal)."""
+    from pathlib import Path as _Path
+
+    from vesma.codemode_bridge import BridgeCaps, CodeModeBridge
+    from vesma.codemode_sandbox import SandboxLaunch
+
+    cfg = mgr.settings.codemode
+    caps = BridgeCaps(
+        wall_time_sec=float(cfg.wall_time_sec),
+        per_call_timeout_sec=float(cfg.per_call_timeout_sec),
+        max_steps=cfg.max_steps,
+        max_output_chars=mgr.settings.hooks.max_output_chars,
+    )
+    launch: Any = None
+    if cfg.sandbox_deno_path:
+        launch = SandboxLaunch(
+            runtime_path=_Path(cfg.sandbox_deno_path),
+            expected_sha256=cfg.sandbox_deno_sha256,
+            v8_max_old_space_mb=cfg.v8_max_old_space_mb,
+        )
+    return CodeModeBridge(
+        caps=caps,
+        launch=launch,
+        events=mgr.record_codemode_event,
+        verbs=mgr.record_verb_vitals,
+    )
+
+
+def _get_codemode_bridge() -> CodeModeBridge:
+    global _CODEMODE_BRIDGE
+    mgr = get_manager()
+    key = id(mgr)
+    if _CODEMODE_BRIDGE is None or _CODEMODE_BRIDGE[0] != key:
+        _CODEMODE_BRIDGE = (key, _build_codemode_bridge(mgr))
+    return _CODEMODE_BRIDGE[1]
+
+
+async def _handle_vesma_code_text(args: dict[str, Any]) -> str:
+    """The ``vesma_code`` handler — the envelope seam (§4.1 fallback).
+
+    NEVER raises: every failure is the structured envelope. While the
+    execution stage stays OFF (A-8 (b): the per-agent policy starts
+    disabled until the A/B gate) the refusal below is UNCONDITIONAL —
+    the bridge underneath is complete and battery-tested; the stage
+    flip is a separate ratified decision (spec §5 wave 1 scope).
+    """
+    import uuid as _uuid
+
+    mgr = get_manager()
+    cfg = mgr.settings.codemode
+    bridge = _get_codemode_bridge()
+    run_id = _uuid.uuid4().hex
+
+    envelope: dict[str, Any]
+    output: Any = None
+    if not cfg.enabled:
+        mgr.record_codemode_event(
+            kind="fallback", run_id=run_id, meta={"reason": "sandbox_missing"}
+        )
+        envelope = {
+            "status": "error",
+            "reason": "sandbox_missing",
+            "run_id": run_id,
+            "detail": "codemode_disabled",
+        }
+    elif cfg.execution_stage == "off":
+        mgr.record_codemode_event(
+            kind="fallback", run_id=run_id, meta={"reason": "sandbox_missing"}
+        )
+        envelope = {
+            "status": "error",
+            "reason": "sandbox_missing",
+            "run_id": run_id,
+            "detail": "execution_stage_off",
+        }
+    else:  # pragma: no cover — unreachable while the literal stays "off"
+        code = args.get("code")
+        timeout = args.get("timeout_sec")
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 30:
+            timeout = None
+        if not isinstance(code, str) or not code.strip():
+            envelope = {
+                "status": "error",
+                "reason": "protocol_error",
+                "run_id": run_id,
+                "detail": "missing_code",
+            }
+        else:
+            outcome = await bridge.run(code, wall_time_sec=timeout)
+            envelope = outcome.envelope.to_dict()
+            if outcome.envelope.status == "ok":
+                output = outcome.output
+    if output is not None:
+        envelope["output"] = output
+    return json.dumps(envelope, default=str, ensure_ascii=False)
 
 
 # ── Tool call handler ──────────────────────────────────────────────────────────
@@ -2330,6 +2498,12 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
     through to the dispatch error reporting the name the caller used.
     """
     _track_call(is_save=(name == "vesma_save_context"))
+    if name == "vesma_code":
+        # The envelope is a MACHINE contract (§4.1 fallback seam: the
+        # harness parses {status, reason, run_id, detail}) — it must
+        # never carry the checkpoint reminder or the upgrade notice
+        # appended, so this branch bypasses the suffix machinery.
+        return [TextContent(type="text", text=await _handle_vesma_code_text(arguments))]
     reminder = _checkpoint_reminder()
     # #456: the one-time upgrade notice rides the FIRST dispatch of the
     # process (checked once, fail-open on any store error).

@@ -101,3 +101,7 @@ integrations/skills/.remember/
 
 # 481: machine-local release symlink — repo-local only, never tracked again
 scripts/run-release-local.sh
+
+# CodeMode wave 1: the pinned sandbox runtime (deno) lives here per
+# developer workstation; NEVER in the repo (spec: binary outside the wheel).
+.scratch/
