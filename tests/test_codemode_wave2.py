@@ -45,6 +45,7 @@ from vesma.codemode import (
 )
 from vesma.codemode_bridge import (
     BridgeCaps,
+    BridgeStateError,
     CodeModeBridge,
     IdempotencyCache,
     StageGuard,
@@ -52,7 +53,13 @@ from vesma.codemode_bridge import (
     cache_key,
     mutation_cacheable,
 )
-from vesma.codemode_sandbox import DENO_298_SHA256, SandboxLaunch
+from vesma.codemode_sandbox import (
+    DENO_298_SHA256,
+    SandboxLaunch,
+    SandboxProcess,
+    kill_tree,
+    start_sandbox,
+)
 from vesma.codemode_stubs import (
     ALL_STUB_VERBS,
     PHASE2_VERBS,
@@ -496,6 +503,96 @@ class TestCacheBridge:
         outcome2 = await bridge.run_batch([{"verb": "vesma_compress", "args": {"text": "t" * 600}}])
         assert outcome2.envelope.status == "ok"
         assert outcome2.results[0].cached is False
+
+
+class TestBanditHardening:
+    """The CI bandit B101 fix: enforcement-path asserts became explicit
+    raises (asserts vanish under python -O — an enforcement path must
+    fail closed and LOUD). Reaching any of these is a coding error
+    (mis-wired bridge / mis-built process), never an expected case."""
+
+    async def test_bridge_wiring_invariants_raise(self) -> None:
+        async def dispatch(verb: str, args: dict[str, Any]) -> Any:
+            return {"ok": 1}
+
+        bridge = _bridge(dispatch=dispatch, events=_EventRecorder())
+        # the invariants are structural: __post_init__ always fills
+        # them — simulate a mis-wired bridge by cutting each collaborator
+        for attr, ctx, verb in (
+            ("guard", _ctx(), "vesma_stats"),  # _record_cap / preflight
+            ("cache", _ctx(), "vesma_stats"),  # _bridge_call cache leg
+            ("dispatch", _ctx(), "vesma_stats"),  # dispatch leg
+        ):
+            saved = getattr(bridge, attr)
+            setattr(bridge, attr, None)
+            try:
+                with pytest.raises(BridgeStateError, match="mis-wired"):
+                    if attr == "guard":
+                        bridge._record_cap("rid")
+                    else:
+                        await bridge._bridge_call(ctx, verb, {}, stop=_noop_stop)
+            finally:
+                setattr(bridge, attr, saved)
+
+    def test_scanner_missing_raises(self) -> None:
+        bridge = _bridge(events=_EventRecorder())
+        bridge.scanner = None
+        with pytest.raises(BridgeStateError, match="scanner missing"):
+            bridge._inspect_outgoing("rid", "text", "vesma_stats")
+
+    async def test_run_batch_finish_raises_on_missing_cache(self) -> None:
+        async def dispatch(verb: str, args: dict[str, Any]) -> Any:
+            return {"ok": 1}
+
+        bridge = _bridge(dispatch=dispatch, events=_EventRecorder())
+        bridge.cache = None
+        with pytest.raises(BridgeStateError, match="cache missing"):
+            await bridge.run_batch([{"verb": "vesma_stats", "args": {}}])
+
+    async def test_sandbox_pipes_missing_fails_closed_and_cleans(
+        self, codemode_runtime: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """start_sandbox: if asyncio ever violates the PIPE contract,
+        the child is killed, the scratch cleaned, and the sanctioned
+        fail-closed fallback fires — nothing leaks."""
+        from vesma.codemode_sandbox import SandboxUnavailableError
+
+        killed = MagicMock()
+
+        class _BrokenProcess:
+            stdin = None
+            stdout = None
+
+            def kill(self) -> None:
+                killed()
+
+        async def _broken_exec(*_a: Any, **_kw: Any) -> _BrokenProcess:
+            return _BrokenProcess()
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", _broken_exec)
+        launch = SandboxLaunch(runtime_path=codemode_runtime, expected_sha256=DENO_298_SHA256)
+        with pytest.raises(SandboxUnavailableError, match="sandbox_pipes_missing"):
+            await start_sandbox(launch, "return 1;", scratch_base=tmp_path, run_id="rid")
+        killed.assert_called_once()
+        assert not list(tmp_path.glob("vesma-codemode-*")), "scratch leaked"
+
+    def test_sandbox_kill_tree_state_error(self) -> None:
+        """kill_tree on a mis-built SandboxProcess fails LOUD (the old
+        assert would vanish under python -O and SIGKILL nothing)."""
+        from vesma.codemode_sandbox import SandboxStateError
+
+        scratch = Path(".")
+        fake = SandboxProcess(
+            argv=[],
+            scratch=scratch,
+            user_code_path=scratch,
+            stdin=None,  # type: ignore[arg-type]
+            stdout=None,  # type: ignore[arg-type]
+            process=None,  # type: ignore[arg-type]
+            wall_started=0.0,
+        )
+        with pytest.raises(SandboxStateError, match="subprocess handle"):
+            asyncio.run(kill_tree(fake))
 
 
 # ── A-4: partiality + late mutations + reaping ────────────────────────────────
