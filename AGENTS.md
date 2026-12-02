@@ -74,6 +74,17 @@ read it as a constraint, not a suggestion. Product canon lives in [CONTRIBUTING.
 - Graph tools: secrets-redacted output, project-scoped resolvers, poisoned-file
   refusal; the walk verdict (ADR-0038) adds a to_id project-prefix check as a
   REQUIRED invariant of any new walk code.
+- CodeMode sandbox (executes model-written code — a NEW trust boundary): the 4-layer
+  boundary passed cascade review (2026-12-01) — V8 cage → bwrap process layer
+  (namespaces net/pid/ipc/uts, tmpfs, no_new_privs, constructed env) → zero-network
+  egress (phase 1; the ONLY channel is the IPC bridge) → IPC bridge as the single
+  enforcement point. Invariants: P0 — the delete class is physically not generated
+  (stub-generator pin test); M5 — a mutation leaves the sandbox ONLY through
+  normal-API dispatch with mint protection AND a journal row; a failed mint or a
+  missing journal row on a legal path is an incident and trips the security kill
+  switch (manual restart); sandbox output passes the secret scan fail-closed.
+  Going forward: a new mutation surface enters the sandbox API only through a
+  mini-threat-model + allowlist update (change-control).
 - A security spot-check review is mandatory before merge for: metadata/stamp paths,
   trust boundaries, lifecycle/availability code — per the owner's cascade-review
   directive; executor refutations of review findings are verified personally (read
