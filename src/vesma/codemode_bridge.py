@@ -178,6 +178,20 @@ VerbWriter = Callable[..., Any]
 Scanner = Callable[[str], Any]
 
 
+class BridgeStateError(RuntimeError):
+    """An internal bridge enforcement invariant is broken.
+
+    Raised INSTEAD of a bare ``assert`` on the enforcement paths (the
+    CI bandit B101 fix): asserts vanish under ``python -O`` and an
+    enforcement path must fail closed and LOUD. Reaching one of these
+    is a coding error (a mis-wired bridge — ``cache``/``guard``/
+    ``scanner``/``dispatch`` lost, or a wrong child-process handle),
+    never an expected condition — the raise is deliberately the alarm
+    and surfaces as the ``internal`` envelope where the run paths
+    catch it.
+    """
+
+
 @dataclass
 class RunOutcome:
     """What one run leaves behind — envelope plus the (data) output.
@@ -544,14 +558,16 @@ class CodeModeBridge:
         """Journal a cap_violation + count it into the M6 guard."""
         self.stats.cap_overruns += 1
         self._event(kind="cap_violation", run_id=run_id, verb=verb, **extra)
-        assert self.guard is not None
+        if self.guard is None:
+            raise BridgeStateError("stage guard missing — bridge mis-wired")
         if self.guard.record("cap"):
             _LOGGER.error("codemode: M6 stage stop (cap_overrun) run_id=%s", run_id)
 
     def _record_zombie(self, ctx: _RunCtx) -> None:
         """An in-run repeat of the same verb+args key — M6 zombie signal."""
         self.stats.zombie_repeats += 1
-        assert self.guard is not None
+        if self.guard is None:
+            raise BridgeStateError("stage guard missing — bridge mis-wired")
         if self.guard.record("zombie"):
             _LOGGER.error("codemode: M6 stage stop (zombie_repeats) run_id=%s", ctx.run_id)
 
@@ -561,7 +577,8 @@ class CodeModeBridge:
         """Kill-switch / stage-guard / policy refusals (no child spawn)."""
         if self.kill_switch.tripped:
             return RunOutcome(envelope=error_run(run_id, "kill_switch", "switch_tripped_earlier"))
-        assert self.guard is not None
+        if self.guard is None:
+            raise BridgeStateError("stage guard missing — bridge mis-wired")
         if self.guard.stopped:
             self._event(
                 kind="fallback",
@@ -643,14 +660,16 @@ class CodeModeBridge:
                 # Partiality cache rule: a not-ok run's MUTATION entries
                 # are untrusted (the dispatch thread may land the write
                 # after the abort) — drop them; reads stay servable.
-                assert self.cache is not None
+                if self.cache is None:
+                    raise BridgeStateError("idempotency cache missing — bridge mis-wired")
                 self.cache.invalidate_run(run_id, mutations_only=True)
         if outcome is not None and ctx.executed and outcome.envelope.status != "ok":
             outcome.partial = {
                 "note": "executed_partially",
                 "executed": list(ctx.executed),
             }
-        assert outcome is not None
+        if outcome is None:
+            raise BridgeStateError("_drive returned no outcome")
         return outcome
 
     # ── child driving ─────────────────────────────────────────────────────
@@ -699,7 +718,8 @@ class CodeModeBridge:
             (v) — kept, see the module docstring.)
             """
             process = sandbox.process
-            assert isinstance(process, asyncio.subprocess.Process)
+            if not isinstance(process, asyncio.subprocess.Process):
+                raise BridgeStateError("SandboxProcess built without a real subprocess handle")
             if process.returncode is None:
                 try:
                     await asyncio.wait_for(process.wait(), timeout=0.25)
@@ -857,7 +877,8 @@ class CodeModeBridge:
         is_mutation = verb in STUBBABLE_MUTATION_VERBS
 
         # ── idempotency cache (the anti-zombie rule) ───────────────────
-        assert self.cache is not None
+        if self.cache is None:
+            raise BridgeStateError("idempotency cache missing — bridge mis-wired")
         cacheable = mutation_cacheable(verb, args) if is_mutation else True
         if cacheable:
             hit = self.cache.lookup(key)
@@ -885,7 +906,8 @@ class CodeModeBridge:
                 return _CallAnswer(ok=True, text=hit, cached=True)
 
         # ── dispatch (worker thread; the bridge loop stays async) ─────
-        assert self.dispatch is not None
+        if self.dispatch is None:
+            raise BridgeStateError("dispatch layer missing — bridge mis-wired")
         dispatch = self.dispatch
         t0 = time.monotonic()
         remaining = ctx.deadline - t0
@@ -1064,7 +1086,8 @@ class CodeModeBridge:
                 # dispatch thread may land the write after the abort)
                 # and must never be served. Preflight/shape refusals
                 # have no entries yet — the call is a no-op there.
-                assert self.cache is not None
+                if self.cache is None:
+                    raise BridgeStateError("idempotency cache missing — bridge mis-wired")
                 self.cache.invalidate_run(run_id, mutations_only=True)
             self._event(
                 kind="run",
@@ -1136,7 +1159,8 @@ class CodeModeBridge:
         if len(text) > self.caps.max_output_chars:
             self._record_cap(run_id, verb, output_chars_post_cap=len(text))
             return "cap_violation", "output_cap"
-        assert self.scanner is not None
+        if self.scanner is None:
+            raise BridgeStateError("secret scanner missing — bridge mis-wired")
         findings = self.scanner(text)
         if findings:
             # A-3 fail-closed AND A-13: ANY scan_refuse trips the switch.
@@ -1161,7 +1185,8 @@ class CodeModeBridge:
     async def _reap(self, sandbox: SandboxProcess, run_id: str, *, clean: bool) -> None:
         """Reap the child on EVERY path; classify; alarm on native crash."""
         process = sandbox.process
-        assert isinstance(process, asyncio.subprocess.Process)
+        if not isinstance(process, asyncio.subprocess.Process):
+            raise BridgeStateError("SandboxProcess built without a real subprocess handle")
         if process.returncode is None:
             # grace window: a self-dying child (native crash!) must
             # classify as such — only kill what survives the grace
