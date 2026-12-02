@@ -455,6 +455,48 @@ class TestCacheBridge:
         assert not a2.ok and a2.abort and a2.abort[0] == "scan_refuse"
         assert bridge.kill_switch.tripped  # the alarm posture holds on the cache path
 
+    async def test_batch_abort_invalidates_mutation_cache_entries(self) -> None:
+        """The run() symmetry (wave-2 security-review hardening): a
+        batch aborting mid-loop drops its MUTATION cache entries — the
+        timed-out op's dispatch thread may still land the write, so an
+        untrusted partial is never served. Read entries survive (data,
+        vouchable); a POLICY abort (per-call timeout) — not the kill
+        switch — is sufficient to trigger the rule."""
+        release = threading.Event()
+
+        def dispatch(verb: str, args: dict[str, Any]) -> Any:
+            if args.get("hang"):
+                release.wait(timeout=10)  # the timed-out op: never caches
+                return {"late": True}
+            if verb == "vesma_compress":
+                return {"marker": "[compressed: x]"}
+            return {"ok": verb}
+
+        bridge = _bridge(dispatch=dispatch, events=_EventRecorder())
+        bridge.caps.per_call_timeout_sec = 0.05
+        assert bridge.cache is not None
+        outcome = await bridge.run_batch(
+            [
+                {"verb": "vesma_compress", "args": {"text": "t" * 600}},  # caches (mutation)
+                {"verb": "vesma_stats", "args": {}},  # caches (read)
+                {"verb": "vesma_stats", "args": {"hang": True}},  # timeout → abort
+            ],
+            wall_time_sec=10,
+        )
+        assert outcome.envelope.status == "error"
+        assert outcome.envelope.reason == "cap_violation"  # policy, not security
+        assert not bridge.kill_switch.tripped
+        assert outcome.summary["total"] == 2  # results-so-far (partiality)
+        release.set()
+        await asyncio.sleep(0.05)
+        key_compress = cache_key("vesma_compress", {"text": "t" * 600})
+        assert bridge.cache.lookup(key_compress) is None  # mutation entry DEAD
+        assert bridge.cache.lookup(cache_key("vesma_stats", {})) is not None  # read alive
+        # the next batch re-executes the mutation instead of serving stale
+        outcome2 = await bridge.run_batch([{"verb": "vesma_compress", "args": {"text": "t" * 600}}])
+        assert outcome2.envelope.status == "ok"
+        assert outcome2.results[0].cached is False
+
 
 # ── A-4: partiality + late mutations + reaping ────────────────────────────────
 
