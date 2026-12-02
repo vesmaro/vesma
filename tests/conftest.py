@@ -454,3 +454,46 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     if guards:
         rest = [item for item in items if item.name != USER_STORE_GUARD_TEST]
         items[:] = rest + guards
+
+
+# ── CodeMode wave 1: pinned runtime discovery (task:codemode) ────────────────
+#
+# The sandbox e2e tests (parity, §C battery) need the PINNED deno binary
+# (sha256-verified before use — the §4.1 pin discipline). It is NOT in the
+# wheel (spec §4.1): tests look at VESMA_CODEMODE_DENO_PATH, then the
+# worktree scratch .scratch/codemode/deno/deno. Absent → the e2e tests
+# SKIP with an explicit reason; unit tests never needed it.
+
+
+@pytest.fixture(scope="session")
+def codemode_runtime() -> Path:
+    """Locate + sha256-verify the pinned sandbox runtime (skip if absent)."""
+    import os
+
+    from vesma.codemode_sandbox import DENO_298_SHA256, SandboxUnavailableError, verify_runtime
+
+    env_path = os.environ.get("VESMA_CODEMODE_DENO_PATH")
+    candidates = [Path(env_path)] if env_path else []
+    candidates.append(Path(__file__).resolve().parent.parent / ".scratch/codemode/deno/deno")
+    for candidate in candidates:
+        try:
+            verify_runtime(candidate, DENO_298_SHA256)
+        except SandboxUnavailableError:
+            continue
+        return candidate
+    pytest.skip(
+        "codemode runtime unavailable: pinned deno 2.9.8 not found "
+        "(set VESMA_CODEMODE_DENO_PATH or place the binary at "
+        ".scratch/codemode/deno/deno)"
+    )
+
+
+@pytest.fixture(scope="session")
+def codemode_bwrap() -> str:
+    """The bwrap path (skip the OS-layer battery legs if absent)."""
+    from vesma.codemode_sandbox import find_bwrap
+
+    bwrap = find_bwrap()
+    if bwrap is None:
+        pytest.skip("bwrap unavailable — the OS-layer sandbox cannot start")
+    return bwrap

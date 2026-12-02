@@ -311,6 +311,11 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "RUF"]
 "training/dataset/synthetic_templates.py" = ["RUF001"]
 "tests/test_training_dataset.py" = ["RUF001"]
 "tests/test_training_round3.py" = ["RUF001"]
+# codemode_stubs.py: the pinned STUBS_TS/RUNNER_TS constants EMBED the
+# generated TypeScript verbatim (spec §5 drift-test pin) — schema
+# description prose rides single-line JSDoc and cannot be wrapped;
+# E501 inside the string literals is generated content, not style.
+"src/vesma/codemode_stubs.py" = ["E501"]
 # benchmarks/reports/generate_report.py: the Russian analysis text mixes
 # Cyrillic and latin identifiers — RUF001's lookalike warnings are noise
 # (same rationale as the synthetic RU corpus files).
@@ -359,6 +364,7 @@ markers = [
     # ADR-0017 D5 golden evaluation suite (tests/golden/) — deterministic,
     # part of the default run; deselect with `-m "not golden"`.
   "golden: D5 golden-set baseline metrics (precision/recall@k, injection-acceptance, A9 delta, ADR-0018 rewrite pair)",
+  "codemode_battery: cascade-review §C security battery (task:codemode wave 1) — needs the pinned deno runtime + bwrap",
 ]
 
 [tool.mypy]
