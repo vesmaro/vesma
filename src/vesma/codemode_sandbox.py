@@ -170,14 +170,16 @@ class SandboxProcess:
     _stderr_tail: str = ""
 
 
-def build_scratch(base: Path | None, code: str) -> Path:
+def build_scratch(base: Path | None, code: str, *, run_id: str | None = None) -> Path:
     """Create the throwaway scratch tree with runner+stubs+user code.
 
     Deterministic layout (documented for the battery tests):
     ``runner.ts`` (static prelude), ``vesma_stubs.ts`` (pinned
     generation), ``user_code.ts`` (the agent's code wrapped in an
     async default export — plain statements, ``return`` allowed),
-    ``home/`` (empty HOME), ``deno_cache/`` (DENO_DIR).
+    ``home/`` (empty HOME), ``deno_cache/`` (DENO_DIR), ``run_id``
+    (the A-4 handle — wave-2: lets the orphan janitor attribute a
+    leaked scratch tree to its run and journal ``run_reaped``).
     """
     scratch = Path(tempfile.mkdtemp(prefix="vesma-codemode-", dir=str(base) if base else None))
     (scratch / "runner.ts").write_text(RUNNER_TS, encoding="utf-8")
@@ -192,6 +194,7 @@ def build_scratch(base: Path | None, code: str) -> Path:
     (scratch / "user_code.ts").write_text(wrapped, encoding="utf-8")
     (scratch / "home").mkdir()
     (scratch / "deno_cache").mkdir()
+    (scratch / "run_id").write_text(run_id or "", encoding="utf-8")
     return scratch
 
 
@@ -273,15 +276,17 @@ async def start_sandbox(
     code: str,
     *,
     scratch_base: Path | None = None,
+    run_id: str | None = None,
 ) -> SandboxProcess:
     """Verify the pin, build the scratch, spawn the child (async).
 
     Raises :class:`SandboxUnavailableError` (fail-closed fallback signal)
     or ``OSError`` for genuine spawn failures — both are the bridge's
-    ``sandbox_missing`` path, never a kernel crash.
+    ``sandbox_missing`` path, never a kernel crash. ``run_id`` rides the
+    scratch (the orphan janitor's attribution file).
     """
     verify_runtime(launch.runtime_path, launch.expected_sha256)
-    scratch = build_scratch(scratch_base, code)
+    scratch = build_scratch(scratch_base, code, run_id=run_id)
     argv = build_argv(launch, scratch)
     try:
         process = await asyncio.create_subprocess_exec(

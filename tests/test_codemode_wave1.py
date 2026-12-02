@@ -413,7 +413,12 @@ class TestKillSwitchAndFallback:
 
 
 class _FakeSettings:
-    """Just enough Settings for the handler seam (stage OFF is the wave rule)."""
+    """Just enough Settings for the handler seam (stage OFF is the wave rule).
+
+    Wave 2: the fake mirrors the config defaults the bridge wiring
+    reads (cache/M6/batch fields) — the handler builds the bridge even
+    on the stage-off refusal path.
+    """
 
     class _Cfg:
         enabled = True
@@ -424,6 +429,12 @@ class _FakeSettings:
         per_call_timeout_sec = 10
         max_steps = 200
         v8_max_old_space_mb = 256
+        cache_ttl_sec = 120
+        cache_max_entries = 256
+        max_batch_ops = 50
+        m6_zombie_max_per_window = 10
+        m6_cap_overrun_max_per_window = 20
+        m6_window_sec = 300
 
     class _Hooks:
         max_output_chars = 1_048_576

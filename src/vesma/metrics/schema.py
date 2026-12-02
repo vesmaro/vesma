@@ -381,10 +381,18 @@ CODEMODE_EVENT_KINDS: tuple[str, ...] = (
 #: estimate — the "honest ledger" precedent) and the fallback reason enum
 #: (the §4.1 seam classes, checked against :data:`CODEMODE_RUN_REASONS`).
 #: Wave-1 writers extend THIS set with their own wave — never silently.
+#: Wave-2 additions: ``cached``/``late`` (bools — the idempotency-cache hit
+#: marker and the post-abort late-completion mutation marker of the
+#: partiality taxonomy) and ``stop_reason`` (the GRANULAR stop slug
+#: alongside the coarse envelope-class ``reason``: which mechanism exactly
+#: stopped the run — the wave-2 security-review minor (b)).
 CODEMODE_META_ALLOWLIST: frozenset[str] = frozenset(
     {
         "tokens_est",  # int, same tokenizer as the render (honest ledger)
         "reason",  # fallback reason enum (the §4.1 error classes)
+        "cached",  # bool — the answer came from the idempotency cache
+        "late",  # bool — a mutation whose dispatch outlived its run
+        "stop_reason",  # granular stop slug (CODEMODE_STOP_REASONS)
     }
 )
 
@@ -400,8 +408,27 @@ CODEMODE_RUN_REASONS: tuple[str, ...] = (
     "internal",
 )
 
+#: The GRANULAR stop slugs — the wave-2 ``stop_reason`` meta domain (the
+#: security-review minor (b): the latch row keeps the envelope class in
+#: ``reason`` and gains WHY exactly it tripped). Closed set: the two
+#: security trips (allowlist egress, secret scan), the native-crash alarm,
+#: the M5 journal-missing incident (a mutation without its ledger line) and
+#: the M6 POLICY autostop (the corridor stop — deliberately NOT a
+#: kill-switch trip, it is a policy corridor, not a security alarm).
+CODEMODE_STOP_REASONS: tuple[str, ...] = (
+    "egress_attempt",
+    "scan_refuse",
+    "native_crash",
+    "journal_missing",
+    "m6_stage_stop",
+)
+
 #: ``tokens_est`` is an integer-by-definition key (strings refused).
 _CODEMODE_INT_ONLY_KEYS = frozenset({"tokens_est"})
+
+#: Boolean-by-definition meta keys (the wave-2 markers) — a truthy int or
+#: string is refused (the same strictness as ``tokens_est``).
+_CODEMODE_BOOL_ONLY_KEYS = frozenset({"cached", "late"})
 
 
 def validate_codemode_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -426,6 +453,14 @@ def validate_codemode_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None
             clean[key] = value
         elif key == "reason":
             if value not in CODEMODE_RUN_REASONS:
+                return None
+            clean[key] = value
+        elif key == "stop_reason":
+            if value not in CODEMODE_STOP_REASONS:
+                return None
+            clean[key] = value
+        elif key in _CODEMODE_BOOL_ONLY_KEYS:
+            if not isinstance(value, bool):
                 return None
             clean[key] = value
         elif value is None or isinstance(value, (bool, int)):
@@ -674,6 +709,7 @@ __all__ = [
     "CODEMODE_META_ALLOWLIST",
     "CODEMODE_RULE_NAMES",
     "CODEMODE_RUN_REASONS",
+    "CODEMODE_STOP_REASONS",
     "META_ALLOWLIST",
     "RETENTION_DAYS",
     "SCHEMA_SQL",
