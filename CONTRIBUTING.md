@@ -58,6 +58,18 @@ One command, the full gate — the same composition the release pipeline trusts:
 If it's green, the change is good to ship. If `pip-audit` flags a pinned CVE, follow the
 [dependency-updates runbook](docs/en/admin/runbooks/dependency-updates.md).
 
+### Suite discipline
+
+- **Run suites with the default `TMPDIR` (`/tmp`) — do not override it.** AF_UNIX socket
+  paths must fit into 107 bytes; a long custom `TMPDIR` makes the socket tests fail.
+- **Sandbox e2e tests (parity, the CodeMode battery) need the pinned runtime** — deno 2.9.8,
+  binary sha256 `368bca08…1dbda7` — via `VESMA_CODEMODE_DENO_PATH` (or the binary at
+  `.scratch/codemode/deno/deno`). Without it those legs skip honestly: a green suite without
+  them is green, but the sandbox was not exercised.
+- **Do not keep heavy persistent artifacts in a container's `/tmp`.** fuse-overlayfs degrades
+  under that I/O; the signature is ENOENT on binaries that exist and empty records — the
+  recovery is a machine reboot, not a rerun.
+
 ## Git workflow
 
 ```
