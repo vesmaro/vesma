@@ -56,8 +56,8 @@ DENO_298_SHA256: Final[str] = "368bca08999e02c6911b8f248167b582276b1f547db5712b6
 #: tmp content; /home + /var/home mask the secrets-bearing home tree
 #: (the probe §B-1 host layout); /var/tmp and /run/user complete it.
 _MASK_CANDIDATES: Final[tuple[str, ...]] = (
-    "/tmp",
-    "/var/tmp",
+    "/tmp",  # nosec B108 — bwrap tmpfs MASK candidate: the sandbox hides the host tmp inside its namespaces (deliberate design, §A.2), not a shared-dir usage
+    "/var/tmp",  # nosec B108 — bwrap tmpfs MASK candidate: same masking rationale as /tmp above
     "/home",
     "/var/home",
     "/run/user",
@@ -72,13 +72,25 @@ class SandboxUnavailableError(Exception):
 
     ``slug`` is a short machine string (lands in the fallback envelope
     detail and the ``codemode_events`` row): ``runtime_missing``,
-    ``runtime_pin_mismatch``, ``bwrap_missing``. NEVER carries paths
-    into user-visible surfaces beyond the slug.
+    ``runtime_pin_mismatch``, ``bwrap_missing``, ``sandbox_pipes_missing``.
+    NEVER carries paths into user-visible surfaces beyond the slug.
     """
 
     def __init__(self, slug: str) -> None:
         super().__init__(slug)
         self.slug = slug
+
+
+class SandboxStateError(RuntimeError):
+    """An internal sandbox-lifecycle invariant is broken.
+
+    Raised INSTEAD of a bare ``assert`` on the process-layer
+    enforcement paths (the CI bandit B101 fix): asserts vanish under
+    ``python -O``, an explicit raise fails closed and LOUD. Reaching
+    one of these is a coding error (a mis-built
+    :class:`SandboxProcess`), never an expected condition — the raise
+    is deliberately the alarm, not a handled case.
+    """
 
 
 def file_sha256(path: Path) -> str:
@@ -299,7 +311,13 @@ async def start_sandbox(
     except OSError:
         shutil.rmtree(scratch, ignore_errors=True)
         raise
-    assert process.stdin is not None and process.stdout is not None
+    if process.stdin is None or process.stdout is None:
+        # the PIPE contract guarantees both streams; if asyncio ever
+        # violates it, kill the child and clean the scratch so NOTHING
+        # leaks, then fail closed (the bridge's sanctioned fallback)
+        process.kill()
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise SandboxUnavailableError("sandbox_pipes_missing")
     return SandboxProcess(
         argv=argv,
         scratch=scratch,
@@ -320,7 +338,8 @@ async def kill_tree(sandbox: SandboxProcess) -> int:
     import signal
 
     process = sandbox.process
-    assert isinstance(process, asyncio.subprocess.Process)
+    if not isinstance(process, asyncio.subprocess.Process):
+        raise SandboxStateError("SandboxProcess built without a real subprocess handle")
     pid = process.pid
     if process.returncode is not None:
         # already reaped — the flag stays UNTOUCHED (a self-exited
@@ -369,6 +388,7 @@ __all__ = [
     "DENO_298_SHA256",
     "SandboxLaunch",
     "SandboxProcess",
+    "SandboxStateError",
     "SandboxUnavailableError",
     "build_argv",
     "build_scratch",

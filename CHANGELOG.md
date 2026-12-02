@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **bandit B101/B108 cleanup on the CodeMode enforcement code (`src/vesma/codemode_bridge.py`, `src/vesma/codemode_sandbox.py`) — the CI Security step (`bandit -r src/ -f json -o bandit-report.json`, blocking) is back to 0 findings** — the local Makefile `security` target runs bandit with `|| true` (advisory by design) while CI blocks, and the wave-2 codemode code had slipped past the advisory gate with 15 findings. B101 ×13: every bare `assert` on a bridge/sandbox ENFORCEMENT path became an explicit typed raise — asserts vanish under `python -O` and an enforcement path must fail closed and LOUD; new `BridgeStateError`/`SandboxStateError` (RuntimeError subclasses, exported) mark mis-wired-bridge / mis-built-process coding errors (cache/guard/scanner/dispatch lost, wrong child-process handle) — deliberately the alarm, surfacing as the `internal` envelope where the run paths catch; the `start_sandbox` PIPE-contract branch becomes the sanctioned `SandboxUnavailableError("sandbox_pipes_missing")` WITH child-kill + scratch-cleanup so nothing leaks (the only behavioral branch, now covered by a test). B108 ×2: `# nosec B108` with rationale on the bwrap tmpfs MASK candidates `/tmp`//`/var/tmp` — masking the host tmp inside the sandbox namespaces is the deliberate layer-2 design (cascade review §A.2), not a shared-dir usage. Tests: the new raise paths (wiring invariants raise `BridgeStateError`; pipes-missing kills + cleans + fails closed; `kill_tree` on a mis-built process raises instead of silently no-oping under -O).
+
 ## [6.14.0] — 2026-12-02
 
 ### Added
