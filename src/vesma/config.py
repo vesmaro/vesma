@@ -1550,8 +1550,8 @@ class CodeModeConfig(BaseModel):
     # sandbox_missing fallback envelope (never an install error).
     sandbox_deno_path: str = ""
     # The runtime pin — sha256 of the BINARY (cascade review correction
-    # (в)); default is the ratified deno 2.9.8 binary hash. A mismatch
-    # is the same fail-closed fallback (A-8 (в)), never a kernel crash.
+    # (v)); default is the ratified deno 2.9.8 binary hash. A mismatch
+    # is the same fail-closed fallback (A-8 (v)), never a kernel crash.
     sandbox_deno_sha256: str = "368bca08999e02c6911b8f248167b582276b1f547db5712b6e736d7eda1dbda7"
     # Caps (A-1 start values; the corridor numbers are preregistered
     # separately — never import metric thresholds from here).
@@ -1560,6 +1560,29 @@ class CodeModeConfig(BaseModel):
     max_steps: int = Field(default=200, ge=1, le=10_000)
     # The process memory cap: the v8 old-space limit for the runtime.
     v8_max_old_space_mb: int = Field(default=256, ge=32, le=4096)
+    # ── wave 2 (mutation circuit + batch executor): the idempotency
+    # cache (the anti-zombie rule «verb+args → the same answer»),
+    # the batch-op budget and the M6 corridor DRAFT thresholds.
+    # Idempotency cache: 0 disables the cache entirely; entries expire
+    # after the TTL and the store is bounded (oldest evicted). Mutations
+    # are cached ONLY where the semantics allow (pure/deterministic
+    # payloads — the per-verb policy lives in the bridge).
+    cache_ttl_sec: int = Field(default=120, ge=0, le=3600)
+    cache_max_entries: int = Field(default=256, ge=1, le=10_000)
+    # The batch envelope (the «1-3 messages» server half): max
+    # operations per batch call.
+    max_batch_ops: int = Field(default=50, ge=1, le=1_000)
+    # M6 corridor autostop — DRAFT values (deliberate: documented as
+    # draft in the spec sense, NOT a ratified gate; the real numbers
+    # return to the owner after the shadow line per the prereg rule).
+    # Zombie anomaly = in-run repeats of the SAME verb+args key (a loop
+    # inside one program) over the window; cap overrun = runs aborted
+    # by any cap over the window. Breaching either stops the EXECUTION
+    # stage (a policy stop — fallback envelopes with the
+    # ``m6_stage_stop`` stop reason; NOT the security kill switch).
+    m6_zombie_max_per_window: int = Field(default=10, ge=1, le=100_000)
+    m6_cap_overrun_max_per_window: int = Field(default=20, ge=1, le=100_000)
+    m6_window_sec: int = Field(default=300, ge=10, le=3600)
 
 
 class VitalsConfig(BaseModel):

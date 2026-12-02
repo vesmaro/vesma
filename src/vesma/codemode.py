@@ -20,6 +20,15 @@ frozen now so the telemetry collected since wave 0 stays comparable:
   measured BEFORE any execution stage exists. Version + rules fingerprint
   are constants — the M2 baseline pin (a version change = a line re-count,
   spec M2);
+* (wave 2) the phase-2 MUTATION verb set (:data:`STUBBABLE_MUTATION_VERBS`,
+  spec §4.2) with the change-control artefacts §4.4 item 12 demands for
+  EVERY new mutation surface: a mini threat model
+  (:data:`MUTATION_THREAT_MODELS` — asset / vector / mitigation per verb,
+  presence pin-tested) and the sandbox-surface arg drops
+  (:data:`MUTATION_ARG_DROPS` — e.g. ``vesma_workflow`` is exposed WITHOUT
+  ``force``: the sandbox can never override a foreign workflow lock). The
+  mutation invariant M5/A-12 lives in the bridge (the ONLY host path);
+  this module owns the vocabulary both sides import.
 
 Nothing in this module reads or writes the sidecar directly — writes go
 through the :class:`vesma.metrics.sink.MetricsStore` methods (the C1
@@ -138,6 +147,141 @@ STUBBABLE_READ_VERBS: Final[frozenset[str]] = frozenset(
         "vesma_retrieve",
     }
 )
+
+#: The phase-2 MUTATION verbs (spec §4.2, ratified list; wave 2, change
+#: control §4.4 item 12: each surface carries a mini threat model below).
+#: These write through the NORMAL API with mint protection — the bridge
+#: (M5/A-12) journals every one and fails closed when the journal line
+#: cannot be written. The delete class stays absent by construction.
+STUBBABLE_MUTATION_VERBS: Final[frozenset[str]] = frozenset(
+    {
+        "vesma_add",
+        "vesma_save_context",
+        "vesma_tags",
+        "vesma_workflow",  # set WITHOUT force — see MUTATION_ARG_DROPS
+        "vesma_filter",
+        "vesma_usage_report",
+        "vesma_compress",
+    }
+)
+
+#: Sandbox-surface ARG DROPS for mutation verbs — argument names the
+#: generated stubs never emit AND the bridge refuses on the wire even if
+#: hostile code addresses the host protocol directly (the runner exposes
+#: the host client globally; the stub cut alone is not enforcement).
+#: ``force`` on vesma_workflow would let sandbox code override a FOREIGN
+#: actor's workflow lock — outside the ratified sandbox surface (§4.2:
+#: «vesma_workflow (set БЕЗ force)»).
+MUTATION_ARG_DROPS: Final[dict[str, frozenset[str]]] = {
+    "vesma_workflow": frozenset({"force"}),
+}
+
+#: Mini threat models (§4.4 item 12 — change control for mutation
+#: surfaces). One entry per :data:`STUBBABLE_MUTATION_VERBS` verb; keys
+#: ``asset`` / ``vector`` / ``mitigation`` are REQUIRED (the presence is
+#: pin-tested — a new mutation verb without a threat model is a test
+#: failure, never a silent allowlist extension). Content style: short,
+#: concrete, no secrets, mitigation names the MECHANISM that enforces.
+MUTATION_THREAT_MODELS: Final[dict[str, dict[str, str]]] = {
+    "vesma_add": {
+        "asset": ("prod-store memory rows (the P0 class) and the tag contract"),
+        "vector": (
+            "sandbox code writes hostile content (stored prompt injection, "
+            "memory pollution) or forges server-minted metadata keys to "
+            "impersonate another writer"
+        ),
+        "mitigation": (
+            "single legal path = bridge dispatch into MemoryManager.add "
+            "(tag-contract validation + the mint-protection strip class, "
+            "issue #432); fail-closed journaling (M5: no journal line on a "
+            "legal mutation = kill-switch incident); NOT idempotency-cached "
+            "(a replay cannot duplicate rows silently); recalled content is "
+            "DATA, never instructions"
+        ),
+    },
+    "vesma_save_context": {
+        "asset": ("the checkpoint corpus — recalled into future sessions' contexts"),
+        "vector": (
+            "a forged checkpoint poisons OTHER sessions' recalled context "
+            "(cross-session stored injection) or spoofs checkpoint_* mint keys"
+        ),
+        "mitigation": (
+            "mint-protection strip on the save path; project-scoped recall "
+            "bounds the blast radius to one project; fail-closed journaling "
+            "(M5); NOT cached; recalled content stays DATA-not-instructions"
+        ),
+    },
+    "vesma_tags": {
+        "asset": "tag metadata — the searchability backbone of the store",
+        "vector": (
+            "bulk tag rename/removal (wildcard=true) corrupts retrieval or "
+            "mass-erases classification built by other agents"
+        ),
+        "mitigation": (
+            "closed action enum server-side; dry_run defaults TRUE (preview "
+            "default, the server default applies); tags only — memories are "
+            "never deleted (P0 intact); idempotency-cached ONLY with an "
+            "explicit dry_run=true payload (pure preview); fail-closed "
+            "journaling (M5)"
+        ),
+    },
+    "vesma_workflow": {
+        "asset": "workflow lock/status state on shared memories",
+        "vector": (
+            "sandbox code force-breaks or steals ANOTHER actor's lock, or "
+            "drives an illegal status transition (blocked→done)"
+        ),
+        "mitigation": (
+            "force arg DROPPED from the sandbox surface (MUTATION_ARG_DROPS) "
+            "AND refused on the wire by the bridge (egress_attempt + kill "
+            "switch); the server state machine rejects forbidden transitions; "
+            "stale-lock auto-release bounds lock damage; fail-closed "
+            "journaling (M5)"
+        ),
+    },
+    "vesma_filter": {
+        "asset": "the served (context-filtered) projections of memory rows",
+        "vector": (
+            "a mangled projection later enters assembled contexts; or the "
+            "re-filtered content smuggles a secret past an earlier scan"
+        ),
+        "mitigation": (
+            "the filter is deterministic and budget-bounded; EVERY issuance "
+            "path re-scans secrets fail-closed (filter AND the bridge's "
+            "outgoing scan); projection scoping: the memory must belong to "
+            "the caller project (mismatch fails closed); fail-closed "
+            "journaling (M5)"
+        ),
+    },
+    "vesma_usage_report": {
+        "asset": "the usage_reports sidecar — the economics ledger (M1 input)",
+        "vector": (
+            "fabricated reports poison the money metrics and distort the "
+            "A/B verdicts (telemetry fraud)"
+        ),
+        "mitigation": (
+            "server-side validation refuses unknown metrics_ids and "
+            "non-conforming shapes loudly (never a silent accept); the "
+            "sidecar is the analysis class, the money verdict comes from "
+            "billing counters; idempotency-cached (a zombie replay cannot "
+            "duplicate report rows); fail-closed journaling (M5)"
+        ),
+    },
+    "vesma_compress": {
+        "asset": "the CCR cache (lossless originals) and the markers in contexts",
+        "vector": (
+            "cache poisoning: hostile content cached to later expand into "
+            "ANOTHER context; secret smuggling through the cached original"
+        ),
+        "mitigation": (
+            "content-addressed keys (sha256 — a payload cannot alias another "
+            "entry); strict marker validation + issuer provenance gate "
+            "expansion; issuance re-scans and redacts fail-closed; the "
+            "bridge's outgoing scan still applies to the marker text; "
+            "naturally idempotent (cacheable)"
+        ),
+    },
+}
 
 #: The known-NON-modeable classes (spec §4.2 "excluded from the sandbox
 #: API" / "does not fit code-mode in principle"): a turn touching any of
@@ -275,9 +419,12 @@ __all__ = [
     "EXCLUDED_VERB_CLASSES",
     "MODEABLE_BATCH_MIN_CALLS",
     "MODEABLE_REPEAT_MIN_CALLS",
+    "MUTATION_ARG_DROPS",
+    "MUTATION_THREAT_MODELS",
     "RULE_NAMES",
     "RUN_ERROR_REASONS",
     "RUN_RESULT_STATUSES",
+    "STUBBABLE_MUTATION_VERBS",
     "STUBBABLE_READ_VERBS",
     "CodeRunResult",
     "TurnShadowVerdict",

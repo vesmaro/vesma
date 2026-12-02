@@ -21,9 +21,15 @@ deterministic codegen, never an LLM step. Three artifacts live here:
 Security properties (pin-tested, §4.4):
 
 * the delete class is PHYSICALLY not generated — the generator's verb
-  universe is :data:`vesma.codemode.STUBBABLE_READ_VERBS` only; no
+  universe is the closed READ set + the change-controlled MUTATION set
+  (:data:`vesma.codemode.STUBBABLE_MUTATION_VERBS`, wave 2); no
   excluded verb (delete/watch/network-ingest/file-export/internal)
   can appear even if its schema exists in the manifest;
+* mutation surfaces carry their sandbox-surface ARG DROPS
+  (:data:`vesma.codemode.MUTATION_ARG_DROPS`) — e.g. ``vesma_workflow``
+  is generated WITHOUT ``force`` (spec §4.2: «set БЕЗ force»); the
+  bridge enforces the same drops on the wire, so the stub cut is the
+  DX half, not the whole enforcement;
 * no ``node:`` module is imported by the stubs or the runner — the
   node:zlib native-glue class (Check Point UAF transfer, cascade
   review A.3) is excluded by construction;
@@ -39,11 +45,20 @@ from collections.abc import Sequence
 from typing import Any, Final
 from typing import Protocol as _Protocol
 
-from vesma.codemode import STUBBABLE_READ_VERBS
+from vesma.codemode import MUTATION_ARG_DROPS, STUBBABLE_MUTATION_VERBS, STUBBABLE_READ_VERBS
 
 #: The phase-1 verb universe — the generator's CLOSED input set (the
 #: allowlist twin; one source of truth in :mod:`vesma.codemode`).
 PHASE1_VERBS: Final[tuple[str, ...]] = tuple(sorted(STUBBABLE_READ_VERBS))
+
+#: The phase-2 mutation verbs (wave 2, change control §4.4 item 12 —
+#: each surface's mini threat model lives in
+#: :data:`vesma.codemode.MUTATION_THREAT_MODELS`).
+PHASE2_VERBS: Final[tuple[str, ...]] = tuple(sorted(STUBBABLE_MUTATION_VERBS))
+
+#: The full generated verb universe (sorted union; the bridge allowlist
+#: is built from the same two constants in :mod:`vesma.codemode`).
+ALL_STUB_VERBS: Final[tuple[str, ...]] = tuple(sorted((*PHASE1_VERBS, *PHASE2_VERBS)))
 
 
 class _StubTool(_Protocol):
@@ -150,21 +165,53 @@ def _prop_doc(name: str, schema: dict[str, Any], required: set[str]) -> str:
     return f"{comment}  {name}{opt}: {_ts_type(schema)};"
 
 
+def _schema_view(tool: _StubTool) -> tuple[dict[str, Any], set[str], frozenset[str]]:
+    """The (props, required, drops) slice for ONE verb's schema.
+
+    The sandbox-surface arg drops (:data:`MUTATION_ARG_DROPS`) are
+    applied HERE — the generated interface never carries a dropped
+    arg, and a dropped name is removed from ``required`` too (it can
+    only disappear from a truly optional position; a drop of a
+    required arg would change the call contract and is refused by the
+    wave-2 pin test).
+    """
+    schema = tool.input_schema or {}
+    drops = MUTATION_ARG_DROPS.get(tool.name, frozenset())
+    props: dict[str, Any] = {
+        name: pschema
+        for name, pschema in (schema.get("properties", {}) or {}).items()
+        if name not in drops
+    }
+    required: set[str] = {name for name in (schema.get("required", []) or []) if name not in drops}
+    if drops & set(schema.get("required", []) or []):
+        raise ValueError(
+            f"sandbox arg drop of a REQUIRED arg is not allowed: {tool.name} {sorted(drops)}"
+        )
+    return props, required, drops
+
+
 def generate_stubs(tools: Sequence[_StubTool]) -> str:
     """Generate the TypeScript stubs module from the tool schemas.
 
     Deterministic: verbs sorted, properties in schema declaration
     order, no clock/randomness. The verb universe is the closed
-    :data:`PHASE1_VERBS` set — schemas of any OTHER manifest verb are
+    :data:`ALL_STUB_VERBS` set (phase-1 reads + the change-controlled
+    phase-2 mutations) — schemas of any OTHER manifest verb are
     ignored by construction (the P0 delete-class pin).
     """
     by_name = {t.name: t for t in tools}
     lines: list[str] = []
     lines.append("// vesma CodeMode stubs — DETERMINISTIC codegen output, do not edit.")
-    lines.append(f"// verbs: {len(PHASE1_VERBS)} (phase 1 read-only, spec 2026-12-01 §4.2)")
+    lines.append(
+        f"// verbs: {len(ALL_STUB_VERBS)} "
+        f"(phase 1 read: {len(PHASE1_VERBS)}, phase 2 mutations: {len(PHASE2_VERBS)}; "
+        "spec 2026-12-01 §4.2)"
+    )
     lines.append("// DX search/describe helpers: CUT (ratified cut order §5 item 1) —")
     lines.append("// signatures live in this file and the tool docstring reference only.")
-    lines.append("// Security pins: delete class not generated; no node:* imports (zlib excluded).")
+    lines.append("// Security pins: delete class not generated; no node:* imports (zlib excluded);")
+    lines.append("// mutation surfaces: arg drops applied (vesma_workflow without force);")
+    lines.append("// every mutation verb carries a mini threat model (vesma.codemode).")
     lines.append("")
     lines.append("/** The host bridge client injected by the runner prelude. */")
     lines.append("export interface VesmaHost {")
@@ -188,19 +235,24 @@ def generate_stubs(tools: Sequence[_StubTool]) -> str:
     lines.append("  });")
     lines.append("}")
     aggregate: list[str] = []
-    for verb in PHASE1_VERBS:
+    for verb in ALL_STUB_VERBS:
         tool = by_name.get(verb)
         if tool is None:
             # A manifest verb vanished — the drift test catches this
             # against the pinned STUBS_TS; here we fail loud, never
             # silently generate a thinner API.
             raise ValueError(f"phase-1 verb absent from the manifest: {verb}")
-        schema = tool.input_schema or {}
-        props: dict[str, Any] = schema.get("properties", {}) or {}
-        required: set[str] = set(schema.get("required", []) or [])
+        props, required, _drops = _schema_view(tool)
+        is_mutation = verb in STUBBABLE_MUTATION_VERBS
         lines.append("")
         iface = _interface_name(verb)
-        lines.append(_jsdoc(tool.description, extra=[f"Bridge verb: {verb}"]))
+        extra = [f"Bridge verb: {verb}"]
+        if is_mutation:
+            extra.append(
+                "MUTATION surface (phase 2) — audited; sandbox-surface arg "
+                "drops apply; see the vesma_code tool docs."
+            )
+        lines.append(_jsdoc(tool.description, extra=extra))
         lines.append(f"export interface {iface} {{")
         for pname, pschema in props.items():
             if not isinstance(pschema, dict):
@@ -214,13 +266,17 @@ def generate_stubs(tools: Sequence[_StubTool]) -> str:
             "Bridge verb: " + verb,
             "Returns the parsed JSON of the bridge response (raw text if not JSON).",
         ]
+        if is_mutation:
+            fn_doc_extra.append("MUTATION surface (phase 2) — audited; arg drops apply.")
         lines.append(_jsdoc(tool.description, extra=fn_doc_extra))
         lines.append(f"export function {verb}(args: {iface}): Promise<unknown> {{")
         lines.append(f'  return __call("{verb}", args);')
         lines.append("}")
         aggregate.append(f"  {_camel(verb)}: {verb},")
     lines.append("")
-    lines.append("/** The sandbox API surface (phase 1, read-only) — default export. */")
+    lines.append(
+        "/** The sandbox API surface (phase 1 reads + phase 2 mutations) — default export. */"
+    )
     lines.append("const vesma = {")
     lines.extend(aggregate)
     lines.append("} as const;")
@@ -238,20 +294,23 @@ def generate_api_reference(tools: Sequence[_StubTool]) -> str:
     reference of §4.1) — bounded, deterministic, no schemas.
     """
     by_name = {t.name: t for t in tools}
-    lines = ["Sandbox API (phase 1, read-only), called via the default export 'vesma':"]
-    for verb in PHASE1_VERBS:
+    lines = [
+        "Sandbox API (phase 1 reads + phase 2 mutations; mutations are audited "
+        "and arg-dropped per the sandbox contract), called via the default export 'vesma':",
+    ]
+    for verb in ALL_STUB_VERBS:
         tool = by_name.get(verb)
         if tool is None:
             raise ValueError(f"phase-1 verb absent from the manifest: {verb}")
-        schema = tool.input_schema or {}
-        props: dict[str, Any] = schema.get("properties", {}) or {}
-        required: set[str] = set(schema.get("required", []) or [])
+        props, required, _drops = _schema_view(tool)
         params = ", ".join(
             f"{name}: {_short_type(pschema if isinstance(pschema, dict) else {})}"
             + ("" if name in required else "?")
             for name, pschema in props.items()
         )
         desc = " ".join(str(tool.description or "").split())
+        if verb in STUBBABLE_MUTATION_VERBS:
+            desc = "[MUTATION] " + desc
         if len(desc) > 140:
             desc = desc[:137] + "..."
         lines.append(f"vesma.{_camel(verb)}({{{params}}}) — {desc}")
@@ -281,10 +340,12 @@ def _short_type(schema: dict[str, Any]) -> str:
 _PINNED_STUBS_TS: Final[
     str
 ] = r"""// vesma CodeMode stubs — DETERMINISTIC codegen output, do not edit.
-// verbs: 14 (phase 1 read-only, spec 2026-12-01 §4.2)
+// verbs: 21 (phase 1 read: 14, phase 2 mutations: 7; spec 2026-12-01 §4.2)
 // DX search/describe helpers: CUT (ratified cut order §5 item 1) —
 // signatures live in this file and the tool docstring reference only.
-// Security pins: delete class not generated; no node:* imports (zlib excluded).
+// Security pins: delete class not generated; no node:* imports (zlib excluded);
+// mutation surfaces: arg drops applied (vesma_workflow without force);
+// every mutation verb carries a mini threat model (vesma.codemode).
 
 /** The host bridge client injected by the runner prelude. */
 export interface VesmaHost {
@@ -302,6 +363,37 @@ function __call(verb: string, args: object): Promise<unknown> {
       return text;
     }
   });
+}
+
+/**
+ * Add a new entry to long-term memory. Tags MUST include: project:<slug>, agent:<slug>, and vesma:<subtype>. Valid subtypes: session, bug-pattern, learning, decision, rule, open-question, checkpoint, legacy.
+ * Bridge verb: vesma_add
+ * MUTATION surface (phase 2) — audited; sandbox-surface arg drops apply; see the vesma_code tool docs.
+ */
+
+export interface VesmaAddArgs {
+    /** Text content to remember */
+  content: string;
+    /** Short title (auto-generated if omitted) */
+  title?: string;
+    /** Tags. REQUIRED: project:<slug>, agent:<slug>, vesma:<subtype>. Optional: task:<slug> (at most one — task scope, ADR-0027), severity:, stack:, applyTo:, source: prefixes. */
+  tags: ReadonlyArray<string>;
+    /** Optional specialist attribution — the executor ROLE behind this write (e.g. 'tech-lead', 'senior-system-engineer'). BARE slug, 1-64 chars of [a-z0-9_-], normalized to lowercase; the server mints the specialist:<slug> tag itself. Pure attribution (ADR-0050 addendum): it never overrides or replaces the enforced agent:<slug> identity. */
+  specialist?: string;
+    memory_type?: "note" | "fact" | "snippet" | "bookmark" | "conversation";
+    /** Context Filter profile (M10). Auto-selected if omitted. */
+  filter_profile?: "log" | "terminal" | "code" | "docs" | "web" | "default";
+}
+
+/**
+ * Add a new entry to long-term memory. Tags MUST include: project:<slug>, agent:<slug>, and vesma:<subtype>. Valid subtypes: session, bug-pattern, learning, decision, rule, open-question, checkpoint, legacy.
+ * Bridge verb: vesma_add
+ * Returns the parsed JSON of the bridge response (raw text if not JSON).
+ * MUTATION surface (phase 2) — audited; arg drops apply.
+ */
+
+export function vesma_add(args: VesmaAddArgs): Promise<unknown> {
+  return __call("vesma_add", args);
 }
 
 /**
@@ -328,6 +420,64 @@ export interface VesmaCheckGraphCoverageArgs {
 
 export function vesma_check_graph_coverage(args: VesmaCheckGraphCoverageArgs): Promise<unknown> {
   return __call("vesma_check_graph_coverage", args);
+}
+
+/**
+ * Compress large content (tool output, logs, JSON) with ZERO data loss. The original is cached in SQLite keyed by its hash; the compressed output embeds a marker so the LLM can call vesma_retrieve to fetch the full original back. 70-90% token reduction. Inspired by headroom's CCR (Apache 2.0).
+ * Bridge verb: vesma_compress
+ * MUTATION surface (phase 2) — audited; sandbox-surface arg drops apply; see the vesma_code tool docs.
+ */
+
+export interface VesmaCompressArgs {
+    /** Content to compress (>=500 chars to cache) */
+  text: string;
+    /** Filter profile (auto-detected if omitted) */
+  profile?: "log" | "terminal" | "code" | "docs" | "web" | "default";
+    /** Project slug to scope the cache entry (optional) */
+  project?: string;
+    /** A2 issuer ledger: your agent slug — recorded as the cache entry issuer so strict marker validation can later prove the marker was minted in your context (optional) */
+  agent?: string;
+    /** A2 issuer ledger: your session id — recorded with the agent slug as the issuer pair (optional) */
+  session?: string;
+}
+
+/**
+ * Compress large content (tool output, logs, JSON) with ZERO data loss. The original is cached in SQLite keyed by its hash; the compressed output embeds a marker so the LLM can call vesma_retrieve to fetch the full original back. 70-90% token reduction. Inspired by headroom's CCR (Apache 2.0).
+ * Bridge verb: vesma_compress
+ * Returns the parsed JSON of the bridge response (raw text if not JSON).
+ * MUTATION surface (phase 2) — audited; arg drops apply.
+ */
+
+export function vesma_compress(args: VesmaCompressArgs): Promise<unknown> {
+  return __call("vesma_compress", args);
+}
+
+/**
+ * Run or refresh the context filter on an existing memory. Useful when auto_filter was off, or to re-filter with a different profile. Issuance-gated: only published/processed memories are filterable into context, and the returned clean_content is secret-scanned.
+ * Bridge verb: vesma_filter
+ * MUTATION surface (phase 2) — audited; sandbox-surface arg drops apply; see the vesma_code tool docs.
+ */
+
+export interface VesmaFilterArgs {
+    /** ID of the memory to filter */
+  memory_id: string;
+    /** Context Filter profile (auto-selected if omitted) */
+  profile?: "log" | "terminal" | "code" | "docs" | "web" | "default";
+    /** Token budget for truncation (optional) */
+  budget?: number;
+    /** Caller project slug — the memory must belong to it (mismatch fails closed). Omit for operator semantics. */
+  project?: string;
+}
+
+/**
+ * Run or refresh the context filter on an existing memory. Useful when auto_filter was off, or to re-filter with a different profile. Issuance-gated: only published/processed memories are filterable into context, and the returned clean_content is secret-scanned.
+ * Bridge verb: vesma_filter
+ * Returns the parsed JSON of the bridge response (raw text if not JSON).
+ * MUTATION surface (phase 2) — audited; arg drops apply.
+ */
+
+export function vesma_filter(args: VesmaFilterArgs): Promise<unknown> {
+  return __call("vesma_filter", args);
 }
 
 /**
@@ -567,6 +717,48 @@ export function vesma_retrieve(args: VesmaRetrieveArgs): Promise<unknown> {
 }
 
 /**
+ * Save current session context/checkpoint to long-term memory. Use PROACTIVELY to preserve: current goals, completed tasks, decisions made, active file paths, architecture notes. Call after completing significant work steps or before switching major tasks. Optional `agent`/`session` params are the validated identity channel: `agent` defaults to 'user'; presenting a `session` binds it to that agent server-side (first writer wins, later mismatches are rejected).
+ * Bridge verb: vesma_save_context
+ * MUTATION surface (phase 2) — audited; sandbox-surface arg drops apply; see the vesma_code tool docs.
+ */
+
+export interface VesmaSaveContextArgs {
+    /** Project name (auto-detected from cwd if omitted) */
+  project?: string;
+    /** Current session goals */
+  goals?: string;
+    /** What has been completed */
+  completed?: string;
+    /** What is in progress */
+  in_progress?: string;
+    /** Key technical decisions and rationale */
+  decisions?: string;
+    /** Other critical context (file paths, architecture, gotchas) */
+  context?: string;
+    /** Agent identity for this checkpoint — the validated identity channel (defaults to 'user'). Must match the server-side session→agent binding when a session id is supplied. */
+  agent?: string;
+    /** Optional session id binding this checkpoint to a conversation. First presentation records the session→agent binding server-side; later calls with the same session but a different agent are rejected. */
+  session?: string;
+    /** ADR-0027 Phase 2 (epic #308): optional task scope — the BARE slug ([a-z0-9_-]{1,64}, no 'task:' prefix). Mints the task:<slug> tag on this checkpoint at the save boundary (one mint point, at most one task per record); recall it with task= on vesma_recall_context / vesma_search / vesma_list_recent. */
+  task?: string;
+    /** Optional specialist attribution — the executor ROLE (e.g. 'tech-lead'). BARE slug, 1-64 chars of [a-z0-9_-], lowercased; the save boundary mints the specialist:<slug> tag. Pure attribution (ADR-0050 addendum): never overrides the enforced agent:<slug> identity. */
+  specialist?: string;
+    /** Primary language of the checkpoint body (vesma-canon envelope). Omitted → the server config default; no language guessing is performed. */
+  language?: "ru" | "en";
+}
+
+/**
+ * Save current session context/checkpoint to long-term memory. Use PROACTIVELY to preserve: current goals, completed tasks, decisions made, active file paths, architecture notes. Call after completing significant work steps or before switching major tasks. Optional `agent`/`session` params are the validated identity channel: `agent` defaults to 'user'; presenting a `session` binds it to that agent server-side (first writer wins, later mismatches are rejected).
+ * Bridge verb: vesma_save_context
+ * Returns the parsed JSON of the bridge response (raw text if not JSON).
+ * MUTATION surface (phase 2) — audited; arg drops apply.
+ */
+
+export function vesma_save_context(args: VesmaSaveContextArgs): Promise<unknown> {
+  return __call("vesma_save_context", args);
+}
+
+/**
  * Search long-term memory using semantic + full-text hybrid search (RRF). Only searches 'published' knowledge units by default. Add status filter to query raw/processing/processed entries.
  * Bridge verb: vesma_search
  */
@@ -660,6 +852,46 @@ export function vesma_stats(args: VesmaStatsArgs): Promise<unknown> {
 }
 
 /**
+ * Bulk tag operations across memories: rename a prefix, remove tags, or add tags. Action-based dispatch — the grouped pilot tool (vesma #97). action='rename' is the same as vesma_tags_rename; 'remove' drops exact (or, with wildcard=true, prefix-matched) tags; 'add' appends tags to memories matching a project/agent filter.
+ * Bridge verb: vesma_tags
+ * MUTATION surface (phase 2) — audited; sandbox-surface arg drops apply; see the vesma_code tool docs.
+ */
+
+export interface VesmaTagsArgs {
+    /** rename: from_prefix->to_prefix (use from_prefix/to_prefix). remove: drop tags matching the tags list (exact match by default). add: append tags to memories matching the project/agent filter. */
+  action: "rename" | "remove" | "add";
+    /** Source prefix for rename (e.g. 'gcw:') */
+  from_prefix?: string;
+    /** Target prefix for rename (e.g. 'vesma:') */
+  to_prefix?: string;
+    /** Tags to remove or add (exact match). Required for action='remove' and 'add'. */
+  tags?: ReadonlyArray<string>;
+    /** Optional whitelist filter (rename only) */
+  subtypes?: ReadonlyArray<string>;
+    /** Prefix match (remove) vs exact. rename is prefix-based by design. */
+  wildcard?: boolean;
+    /** Preview without writing (default true) */
+  dry_run?: boolean;
+    /** Scope to a project slug (optional) */
+  project?: string;
+    /** Scope to an agent slug (optional) */
+  agent?: string;
+    /** rename: rename invalid subtypes to <to_prefix>legacy instead of skipping them */
+  invalid_subtypes_to_legacy?: boolean;
+}
+
+/**
+ * Bulk tag operations across memories: rename a prefix, remove tags, or add tags. Action-based dispatch — the grouped pilot tool (vesma #97). action='rename' is the same as vesma_tags_rename; 'remove' drops exact (or, with wildcard=true, prefix-matched) tags; 'add' appends tags to memories matching a project/agent filter.
+ * Bridge verb: vesma_tags
+ * Returns the parsed JSON of the bridge response (raw text if not JSON).
+ * MUTATION surface (phase 2) — audited; arg drops apply.
+ */
+
+export function vesma_tags(args: VesmaTagsArgs): Promise<unknown> {
+  return __call("vesma_tags", args);
+}
+
+/**
  * BFS over project_edges from one symbol. Resolution: an exact qname traces directly; a bare tail (e.g. 'update_fields') that resolves UNIQUELY also traces; an AMBIGUOUS tail returns a ranked candidate list (candidates:true, candidate_list with qname/kind/path/lines, max 10) plus a hint to re-run with the qualified name — a helpful payload, not an error; a missing symbol is a clear not-found. Depth ≤ 2, per-node fanout cap, total-work cap (the ADR-0030 walk discipline). Token contract applies.
  * Bridge verb: vesma_trace_path
  */
@@ -689,9 +921,72 @@ export function vesma_trace_path(args: VesmaTracePathArgs): Promise<unknown> {
   return __call("vesma_trace_path", args);
 }
 
-/** The sandbox API surface (phase 1, read-only) — default export. */
+/**
+ * Phase C usage-loop closure (ADR-0026 §C) — call ONCE per model turn, AFTER your model answered, to report how a previous vesma_assemble_context injection was used. THE CALLER IS THE HARNESS: the assembled window went into a model call, and this report records what came of it — the server never self-reports usage. Inputs: metrics_id = the id from the assemble result's 'usage_report' key (the assemble call being reported); block_ids_touched = the opaque block ordinals '"<metrics_id>:<i>"' exactly as they appeared in that assemble result's blocks — empty list is LEGITIMATE (the call used nothing); tokens_out = output token count of the model turn (optional); wrong_tool_flag = true when the call should not have gone to this tool at all (optional, default false). Every report is validated hostile-input style server-side and refused loudly on any non-conforming shape (unknown metrics_id included).
+ * Bridge verb: vesma_usage_report
+ * MUTATION surface (phase 2) — audited; sandbox-surface arg drops apply; see the vesma_code tool docs.
+ */
+
+export interface VesmaUsageReportArgs {
+    /** Id of the assemble call being reported — the 'usage_report' key of that call's vesma_assemble_context result. */
+  metrics_id: number;
+    /** Opaque injected-block ordinals '"<metrics_id>:<i>"' the model actually used, from the assemble result's blocks. An EMPTY list is a legitimate report (touched nothing). */
+  block_ids_touched: ReadonlyArray<string>;
+    /** Optional output token count of the model turn built on the injected window. */
+  tokens_out?: number;
+    /** True when the call should not have gone to this tool at all. */
+  wrong_tool_flag?: boolean;
+}
+
+/**
+ * Phase C usage-loop closure (ADR-0026 §C) — call ONCE per model turn, AFTER your model answered, to report how a previous vesma_assemble_context injection was used. THE CALLER IS THE HARNESS: the assembled window went into a model call, and this report records what came of it — the server never self-reports usage. Inputs: metrics_id = the id from the assemble result's 'usage_report' key (the assemble call being reported); block_ids_touched = the opaque block ordinals '"<metrics_id>:<i>"' exactly as they appeared in that assemble result's blocks — empty list is LEGITIMATE (the call used nothing); tokens_out = output token count of the model turn (optional); wrong_tool_flag = true when the call should not have gone to this tool at all (optional, default false). Every report is validated hostile-input style server-side and refused loudly on any non-conforming shape (unknown metrics_id included).
+ * Bridge verb: vesma_usage_report
+ * Returns the parsed JSON of the bridge response (raw text if not JSON).
+ * MUTATION surface (phase 2) — audited; arg drops apply.
+ */
+
+export function vesma_usage_report(args: VesmaUsageReportArgs): Promise<unknown> {
+  return __call("vesma_usage_report", args);
+}
+
+/**
+ * Workflow lifecycle management for a memory (vesma #96). Separates mutable workflow state (open/in-progress/blocked/resolved/done/withdrawn) from append-only tag classification. Action-based dispatch — same pattern as vesma_tags. 'set' transitions the status through a server-enforced state machine (blocked->done is forbidden; terminal states are final), acquires/releases a lock, and records every transition in an audit log. 'get' returns the current status + lock owner. 'history' returns the audit trail. Guardrails: stale-lock auto-release (>24h), idempotent transitions (no-op on same status), force-unlock (requires reason), per-memory rate limit.
+ * Bridge verb: vesma_workflow
+ * MUTATION surface (phase 2) — audited; sandbox-surface arg drops apply; see the vesma_code tool docs.
+ */
+
+export interface VesmaWorkflowArgs {
+    /** set: transition status (requires memory_id, to, actor). get: return current status + lock. history: return the audit trail. */
+  action: "set" | "get" | "history";
+    /** Target memory id. */
+  memory_id: string;
+    /** Target status (action='set' only). blocked->done is forbidden — a blocked memory must resolve first. */
+  to?: "open" | "in-progress" | "blocked" | "resolved" | "done" | "withdrawn";
+    /** Free-form actor id (Phase 1 weak identity — NO authn/authz). Required for action='set'. */
+  actor?: string;
+    /** Human-readable reason. Required when force=true. */
+  reason?: string;
+    /** Max history rows (action='history' only). */
+  limit?: number;
+}
+
+/**
+ * Workflow lifecycle management for a memory (vesma #96). Separates mutable workflow state (open/in-progress/blocked/resolved/done/withdrawn) from append-only tag classification. Action-based dispatch — same pattern as vesma_tags. 'set' transitions the status through a server-enforced state machine (blocked->done is forbidden; terminal states are final), acquires/releases a lock, and records every transition in an audit log. 'get' returns the current status + lock owner. 'history' returns the audit trail. Guardrails: stale-lock auto-release (>24h), idempotent transitions (no-op on same status), force-unlock (requires reason), per-memory rate limit.
+ * Bridge verb: vesma_workflow
+ * Returns the parsed JSON of the bridge response (raw text if not JSON).
+ * MUTATION surface (phase 2) — audited; arg drops apply.
+ */
+
+export function vesma_workflow(args: VesmaWorkflowArgs): Promise<unknown> {
+  return __call("vesma_workflow", args);
+}
+
+/** The sandbox API surface (phase 1 reads + phase 2 mutations) — default export. */
 const vesma = {
+  add: vesma_add,
   checkGraphCoverage: vesma_check_graph_coverage,
+  compress: vesma_compress,
+  filter: vesma_filter,
   getCodeSnippet: vesma_get_code_snippet,
   getFileOutline: vesma_get_file_outline,
   getGraphSchema: vesma_get_graph_schema,
@@ -701,10 +996,14 @@ const vesma = {
   projectGraphStatus: vesma_project_graph_status,
   recallContext: vesma_recall_context,
   retrieve: vesma_retrieve,
+  saveContext: vesma_save_context,
   search: vesma_search,
   searchGraph: vesma_search_graph,
   stats: vesma_stats,
+  tags: vesma_tags,
   tracePath: vesma_trace_path,
+  usageReport: vesma_usage_report,
+  workflow: vesma_workflow,
 } as const;
 
 export default vesma;
@@ -902,7 +1201,9 @@ def regenerate_pinned_stubs(tools: Sequence[_StubTool]) -> str:
 
 
 __all__ = [
+    "ALL_STUB_VERBS",
     "PHASE1_VERBS",
+    "PHASE2_VERBS",
     "RUNNER_TS",
     "STUBS_TS",
     "generate_api_reference",
