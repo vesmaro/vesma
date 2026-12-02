@@ -1543,6 +1543,23 @@ class CodeModeConfig(BaseModel):
     # Canonical env override: none (the literal accepts exactly "off";
     # wave 1 introduces the policy values together with the mechanics).
     execution_stage: Literal["off"] = "off"
+    # ── wave 1 (vesma_code MVP): sandbox runtime + caps. The deno
+    # binary is NOT in the wheel (spec §4.1) — its absolute path comes
+    # from config/env (VESMA_CODEMODE__SANDBOX_DENO_PATH); empty = the
+    # sandbox is UNAVAILABLE and vesma_code fails closed with the
+    # sandbox_missing fallback envelope (never an install error).
+    sandbox_deno_path: str = ""
+    # The runtime pin — sha256 of the BINARY (cascade review correction
+    # (в)); default is the ratified deno 2.9.8 binary hash. A mismatch
+    # is the same fail-closed fallback (A-8 (в)), never a kernel crash.
+    sandbox_deno_sha256: str = "368bca08999e02c6911b8f248167b582276b1f547db5712b6e736d7eda1dbda7"
+    # Caps (A-1 start values; the corridor numbers are preregistered
+    # separately — never import metric thresholds from here).
+    wall_time_sec: int = Field(default=30, ge=1, le=120)
+    per_call_timeout_sec: int = Field(default=10, ge=1, le=60)
+    max_steps: int = Field(default=200, ge=1, le=10_000)
+    # The process memory cap: the v8 old-space limit for the runtime.
+    v8_max_old_space_mb: int = Field(default=256, ge=32, le=4096)
 
 
 class VitalsConfig(BaseModel):

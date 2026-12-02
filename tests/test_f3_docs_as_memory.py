@@ -732,8 +732,8 @@ class TestSurfaceSmoke:
         names = [t.name for t in tools]
         assert "vesma_ingest_document" in names
         # 27 canonical + Ф3 document tool + 11 project-graph tools (+#454 register)
-        # + vesma_usage_report (vitals wave 9, harness-authored usage loop)
-        assert len(names) == 41
+        # + vesma_usage_report (vitals wave 9) + vesma_code (CodeMode wave 1)
+        assert len(names) == 42
 
         result = await mcp_server._dispatch(
             "vesma_ingest_document",

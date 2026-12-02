@@ -7124,6 +7124,28 @@ class MemoryManager:
         except Exception:
             logger.warning("vitals: awareness event record failed (non-fatal)", exc_info=True)
 
+    def record_codemode_event(self, **kwargs: Any) -> int | None:
+        """Record one ``codemode_events`` row (non-fatal passthrough).
+
+        Wave-1 sandbox journal entry point: the bridge's 100 %-journal
+        contract (A-5/M5) routes through this wrapper exactly like the
+        other vitals boundaries — the sink owns ALL validation (kind
+        enum, C5 meta allowlist, column shapes), the wrapper only keeps
+        the guest contract: everything the sink refuses is swallowed
+        with a loud warning, never raised into the enforcement path.
+
+        Returns the row id, or ``None`` when the sidecar is absent or
+        the write was refused.
+        """
+        store = self._vitals_store
+        if store is None:
+            return None
+        try:
+            return store.record_codemode_event(**kwargs)
+        except Exception:
+            logger.warning("vitals: codemode event record failed (non-fatal)", exc_info=True)
+            return None
+
     # ── CodeMode wave 0 shadow plane (spec 2026-12-01 §5; A-6/A-8) ────────
 
     def record_post_tool_output_shadow(self, *, tool_name: str, output_text: str) -> None:
