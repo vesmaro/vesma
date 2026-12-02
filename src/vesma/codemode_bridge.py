@@ -1058,6 +1058,14 @@ class CodeModeBridge:
         def _finish(envelope: CodeRunResult, results: list[BatchOpResult]) -> BatchOutcome:
             if envelope.status != "ok":
                 self.stats.runs_failed += 1
+                # EVERY batch abort path funnels through here — the
+                # symmetric twin of run()'s finally-path: a not-ok
+                # batch's MUTATION cache entries are untrusted (the
+                # dispatch thread may land the write after the abort)
+                # and must never be served. Preflight/shape refusals
+                # have no entries yet — the call is a no-op there.
+                assert self.cache is not None
+                self.cache.invalidate_run(run_id, mutations_only=True)
             self._event(
                 kind="run",
                 run_id=run_id,
