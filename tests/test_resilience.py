@@ -2226,6 +2226,10 @@ _CURATED_CLASSIFIER_MAP: dict[str, str] = {
     "vesma_register_project": "read",
     "vesma_index_project": "read",
     "vesma_delete_graph_project": "read",
+    # CodeMode wave 1: the sandbox tool itself mutates nothing (phase 1
+    # is read-only by allowlist; stage OFF refuses) — a read for spool
+    # purposes, matching classify_tool_call's default verdict
+    "vesma_code": "read",
 }
 
 

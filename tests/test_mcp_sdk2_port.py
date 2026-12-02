@@ -36,7 +36,8 @@ from vesma.cli.doctor import CheckStatus, _check_mcp_transport
 # closure as a harness-authored report tool (ADR-0026 §C).
 # 40 → 41 (nhi-9/nhi-14): vesma_ambient_brief added — the situation brief
 # (NOTAM form), the REST/MCP twin pair over ONE compose core.
-EXPECTED_TOOL_COUNT = 41
+# CodeMode wave 1 (spec 2026-12-01 §5): vesma_code joined — 41 → 42.
+EXPECTED_TOOL_COUNT = 42
 
 
 # The conftest installs MagicMock stubs into sys.modules BEFORE any test
