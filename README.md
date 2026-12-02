@@ -28,6 +28,7 @@
   <a href="#-what-vesma-is">What it is</a> ·
   <a href="#-connect-any-harness">Connect a harness</a> ·
   <a href="#%EF%B8%8F-architecture">Architecture</a> ·
+  <a href="#-codemode">CodeMode</a> ·
   <a href="#-documentation">Docs</a>
 </p>
 
@@ -344,6 +345,50 @@ The same `MemoryManager` powers all three interfaces. Pick the one that fits you
 
 The HTTP surface also exposes the **A2A Sessions API** — a persistent backend for multi-step agent
 conversations that survive restarts. See [a2a-sessions.md](docs/en/architecture/a2a-sessions.md).
+
+---
+
+## ⚡ CodeMode
+
+Instead of issuing one request per tool call, the agent can write a short TypeScript program.
+The `vesma_code` tool executes it in a sandbox where the memory tools are callable as plain
+functions, and only the program's final output returns to the model context — capped and
+passed through the secret scan first. One tool schema on `tools/list`, many tool calls inside
+one execution: multi-step flows stop paying a model round trip per step. Inside the sandbox
+the agent sees a typed stub API generated deterministically from the tool schemas (a guarded
+mutation set included — every mutation surface is threat-modeled, journaled, and mint-protected).
+
+**Enablement formula (A-8).** CodeMode is two independent switches:
+
+| Switch | Default | What it does |
+|--------|---------|--------------|
+| `codemode.enabled` | `true` | Shadow accounting, always on: tool usage is classified and measured in the metrics sidecar while agent answers stay byte-identical. `false` stops the collection entirely — the observability kill switch (env: `VESMA_CODEMODE__ENABLED=false`) |
+| `codemode.execution_stage` | `"off"` | The execution stage. A per-agent policy that starts OFF and flips only after the A/B gate (quality ≥ baseline, savings verified). While off, `vesma_code` answers with a structured `execution_stage_off` envelope and agents keep direct tool calls |
+
+**Caps.** Every run is bounded — start values, overridable in the `[codemode]` config section:
+
+| Cap | Default | Config key |
+|-----|---------|------------|
+| Wall time | 30 s | `wall_time_sec` |
+| Per-call timeout | 10 s | `per_call_timeout_sec` |
+| Steps | 200 | `max_steps` |
+| Memory (v8 old space) | 256 MB | `v8_max_old_space_mb` |
+| Output | ≤ `max_output_chars` — the same cap as direct tool output, after the fail-closed secret scan | hooks |
+
+**Runtime installation.** The sandbox runtime binary is NOT part of the wheel. The sandbox runs
+deno 2.9.8 pinned by the binary's sha256 (`368bca08…1dbda7`, verified before every launch):
+
+1. Install deno 2.9.8 somewhere local (the official static release).
+2. Point the server at it: the `codemode.sandbox_deno_path` config key or the
+   `VESMA_CODEMODE__SANDBOX_DENO_PATH` env var. The test suite additionally accepts
+   `VESMA_CODEMODE_DENO_PATH` and the worktree path `.scratch/codemode/deno/deno`.
+3. A missing binary or a hash mismatch is not an install error: `vesma_code` fails closed with
+   a structured `sandbox_missing` envelope, and everything keeps working through direct tool calls.
+
+**Security.** Every run executes in a throwaway sandbox — a fresh process under bubblewrap
+(network/pid/ipc/uts namespaces, tmpfs scratch, no_new_privs, a constructed empty environment)
+with zero network access; the output passes the fail-closed secret scan before it ever reaches
+the model, and a security kill switch stops the execution stage on any violation.
 
 ---
 
