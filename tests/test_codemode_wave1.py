@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
@@ -423,6 +423,7 @@ class _FakeSettings:
     class _Cfg:
         enabled = True
         execution_stage = "off"
+        enabled_agents: ClassVar[list[str]] = []  # per-agent stage policy (enablement slice)
         sandbox_deno_path = ""
         sandbox_deno_sha256 = "0" * 64
         wall_time_sec = 30

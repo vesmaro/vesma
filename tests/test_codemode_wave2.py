@@ -942,6 +942,7 @@ class TestHandlerSeam:
         settings = MagicMock()
         settings.codemode.enabled = True
         settings.codemode.execution_stage = "on"  # the FAKE unlocks the live branch
+        settings.codemode.enabled_agents = ["seam-agent"]  # the per-agent policy gate
         mgr.settings = settings
         mgr.record_codemode_event = _EventRecorder()
         monkeypatch.setattr("vesma.mcp_server.get_manager", lambda: mgr)
@@ -958,9 +959,12 @@ class TestHandlerSeam:
                 )
 
         monkeypatch.setattr("vesma.mcp_server._get_codemode_bridge", lambda: _FakeBridge())
-        result = await call_tool(
-            "vesma_code", {"operations": [{"verb": "vesma_stats", "args": {}}]}
-        )
+        from tests.test_codemode_stage_policy import as_agent
+
+        with as_agent("seam-agent"):
+            result = await call_tool(
+                "vesma_code", {"operations": [{"verb": "vesma_stats", "args": {}}]}
+            )
         envelope = json.loads(result[0].text)
         assert envelope["status"] == "ok"
         assert envelope["run_id"] == "batch-run-1"
@@ -978,6 +982,7 @@ class TestHandlerSeam:
         settings = MagicMock()
         settings.codemode.enabled = True
         settings.codemode.execution_stage = "on"
+        settings.codemode.enabled_agents = ["seam-agent"]  # the per-agent policy gate
         mgr.settings = settings
         mgr.record_codemode_event = _EventRecorder()
         monkeypatch.setattr("vesma.mcp_server.get_manager", lambda: mgr)
@@ -993,7 +998,10 @@ class TestHandlerSeam:
                 )
 
         monkeypatch.setattr("vesma.mcp_server._get_codemode_bridge", lambda: _FakeBridge())
-        result = await call_tool("vesma_code", {"code": "return 1"})
+        from tests.test_codemode_stage_policy import as_agent
+
+        with as_agent("seam-agent"):
+            result = await call_tool("vesma_code", {"code": "return 1"})
         envelope = json.loads(result[0].text)
         assert set(envelope) == {"status", "reason", "run_id", "detail", "partial"}
         assert envelope["partial"]["note"] == "executed_partially"
