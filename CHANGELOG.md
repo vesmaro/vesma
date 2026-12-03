@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`scripts/publish-plugin.sh` — the zcode plugin marketplace becomes a release-surface channel with its own train step** — builds the plugin skills tree from `integrations/skills/*.md` (one `skills/<stem>/SKILL.md` per flat file) and syncs it into the marketplace repo (`Korrnals/zcode-plugins`, plugin tree `plugins/vesma/`). `--check` (default) is the read-only pre-flight drift gate against any marketplace clone (`--marketplace-clone`; ZCode's live clone is safe — nothing is written outside a temp dir under `$HOME`): a per-skill identical/differs/missing table, market-owned skills (no repo counterpart, e.g. the umbrella `vesma` connector skill) listed as kept and never deleted, and the version equality of the TWO version locations (`marketplace.json → plugins[vesma].version` and `plugins/vesma/.zcode-plugin/plugin.json`) with an explicit `IN SYNC` / `DRIFT: N skills, version X≠Y` verdict. The pinned invariant is enforced on every build: each SKILL.md must begin its bytes with the YAML frontmatter delimiter `---` (known bug pattern: a stamp inserted before the frontmatter breaks skill parsing — the run refuses loudly). `--publish` clones the marketplace repo FRESH into a throwaway dir under `$HOME` (ZCode's own live clone is never touched; `--marketplace-clone` is refused in this mode), syncs only the changed skills, bumps BOTH version locations consistently (next version always computed from the marketplace's current value; `--minor` bumps minor and resets patch, `--patch` is the default), rewrites nothing else (a canonical-JSON gate refuses any incidental reformat of the two manifests), stages only the touched paths, commits with an added/changed bullet body — author AND committer forced to `Korrnals <Korrnals@users.noreply.github.com>` (identity rule CR-032) — pushes `origin main` once and verifies the landing (`git ls-remote` sha == local HEAD). Fail-loud throughout, no retries: a push auth failure ends the run with a pointer to the GWS (Git Workflow Specialist) release channel — the marketplace push belongs to the release-role monopoly — and no credential is ever printed or stored.
+
+- **`vesma-code` — the new CodeMode guidance skill** (`integrations/skills/vesma-code.md`) — agent guidance for `vesma_code`: when to batch vesma operations as one sandboxed TypeScript program versus calling the tools directly, the run envelope, error recovery, and the sandbox constraints. Joins the plugin build automatically (19 repo-sourced skills on the next plugin publish).
+
+### Changed
+
+- **server-version drift hint in `vesma-core.md`** — the umbrella workflow skill now tells the agent what to do on the one-time `vesma server updated: X → Y` line in a tool response: report to the owner that the server version changed and the installed zcode plugin may lag behind it, and suggest updating the plugin via ZCode Settings → Plugin Management (vesma → update) with a session restart afterwards — no automatic updating, there is no such mechanism, and self-modifying plugin state is out of bounds.
+
 ## [6.15.0] — 2026-12-03
 
 ### Added
