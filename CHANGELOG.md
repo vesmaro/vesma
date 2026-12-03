@@ -7,9 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.15.0] — 2026-12-03
+
 ### Added
 
 - **CodeMode — the per-agent execution-stage policy: the stage can now be turned ON for NAMED agents (spec v0.2 §7 А-8/§8; owner directive 2026-12-03 — enable on live traffic, decide keep/fix/fail on the metrics; the A/B prep-reg stage before enablement is cancelled, the А-7 savings-print rule stays a REPORTING constraint)** — config (`src/vesma/config.py` `CodeModeConfig`, additive born-final): `execution_stage` widens from the wave-0 stub literal `Literal["off"]` to `Literal["off", "on"]` (the EXECUTION stage MASTER switch; default stays `"off"` — fail-closed, the stage executes for nobody until an operator flips it; any other value is a config LOADING error), plus the NEW `enabled_agents: list[str] = []` — the per-agent allowlist of W3 identity `agent_id` values (entries validated at the boundary: non-empty, no whitespace, unique — a dirty entry is a LOADING error, not a silent no-match). The permission rule (`src/vesma/mcp_server.py` `_execution_permitted` + the `vesma_code` handler branch): the stage executes for agent X ⟺ `codemode.enabled` AND `execution_stage == "on"` AND X ∈ `enabled_agents`; the identity comes from the W3 request contextvar (`vesma.mcp_namespace.current_agent` — the same source the `/mcp` gate publishes per request), an absent/unknown identity NEVER executes (fail-closed: the identity-less planes — stdio/CLI/REST — keep the fallback). Non-admitted agents keep the wave-1 fallback envelope byte-identical (`{status: error, reason: sandbox_missing, run_id, detail: "execution_stage_off"}`) WITH its cheap journal row; the execution branch drops its `# pragma: no cover` (it is reachable now, complete since wave 1: caps, per-call timeouts, batch envelope, partiality). The enforcement downstream of the policy (allowlist default-DENY, caps, secret scan, kill switch, journal) is unchanged and NOT bypassed by the policy — a tripped kill switch still refuses an admitted agent. Tests: `tests/test_codemode_stage_policy.py` (the acceptance matrix — off+listed/off+unlisted → fallback, on+listed → execution, on+unlisted → fallback, `enabled=False` beats the policy, identity absent fails closed, batch path under the policy, the fallback journal rows, kill-switch independence; a LIVE run of a permitted agent against the real bwrap+deno child; config boundary legs — defaults, `on` loads, bogus literal refused, dirty allowlist entries refused) — live legs skip honestly when the pinned runtime is absent. NOT in this slice (deliberate): the production deploy config (`/etc/vesma/config.yaml` + `enabled_agents=["zcode"]`) — an operator step after merge.
+
+### Changed
+
+- **bandit gate is now BLOCKING locally** (`Makefile` `security` target) — the advisory `|| true` shim is removed, so `make verify` fails on any new bandit finding exactly like the CI Security step (the precedent: the wave-2 codemode findings that slipped past the advisory-only local gate); `main` stands at 0 findings, verified with the exact CI command.
 
 ### Security
 
