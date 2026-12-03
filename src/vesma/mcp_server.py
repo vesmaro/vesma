@@ -51,6 +51,7 @@ from vesma.mcp_namespace import (
     NamespaceViolationError,
     assert_rows_owned,
     cross_read_visible,
+    current_agent,
     current_identity,
     enforce_agent_arg,
     enforce_agent_tags,
@@ -2266,9 +2267,10 @@ def _vesma_code_tool(*, api_reference: str) -> Tool:
 
     Wave-1 MVP (spec §5): the description carries the sandbox
     contract and the docstring API reference (the "package.json-like"
-    digest). The execution stage stays OFF this wave (A-8 (b)):
-    calls fail closed with the fallback envelope until the A/B gate
-    flips the stage — the CODE is complete and battery-tested.
+    digest). The execution stage is per-agent policy-gated since the
+    enablement slice (owner directive 2026-12-03 — the A/B prep-reg
+    gate cancelled): non-admitted agents keep the fail-closed
+    fallback envelope; the CODE is complete and battery-tested.
     """
     from vesma.codemode import RUN_ERROR_REASONS
 
@@ -2394,11 +2396,21 @@ def _get_codemode_bridge() -> CodeModeBridge:
 async def _handle_vesma_code_text(args: dict[str, Any]) -> str:
     """The ``vesma_code`` handler — the envelope seam (§4.1 fallback).
 
-    NEVER raises: every failure is the structured envelope. While the
-    execution stage stays OFF (A-8 (b): the per-agent policy starts
-    disabled until the A/B gate) the refusal below is UNCONDITIONAL —
-    the bridge underneath is complete and battery-tested; the stage
-    flip is a separate ratified decision (spec §5 wave 1 scope).
+    NEVER raises: every failure is the structured envelope. The
+    execution stage is POLICY-gated (A-8 (b); owner directive
+    2026-12-03 — enablement on live traffic, the A/B prep-reg stage
+    cancelled): it executes only for an agent whose W3 request identity
+    (:func:`vesma.mcp_namespace.current_agent` — the same source the
+    identity gate publishes per ``/mcp`` request) satisfies the
+    acceptance matrix — ``codemode.enabled`` AND
+    ``codemode.execution_stage == "on"`` AND the agent_id listed in
+    ``codemode.enabled_agents``. Everyone else keeps the fallback as
+    their path: other agents, the identity-less planes (stdio/CLI/REST
+    never publish the contextvar), and the stage-off posture — the
+    fallback envelope + its cheap journal row, byte-identical to the
+    wave-1 refusal. All enforcement downstream of the policy (caps,
+    allowlist, secret scan, kill switch, journal) is the bridge's and
+    is NOT bypassed by the policy.
     """
     import uuid as _uuid
 
@@ -2419,7 +2431,11 @@ async def _handle_vesma_code_text(args: dict[str, Any]) -> str:
             "run_id": run_id,
             "detail": "codemode_disabled",
         }
-    elif cfg.execution_stage == "off":
+    elif not _execution_permitted(cfg):
+        # The per-agent policy refusal — same cheap fallback row the
+        # stage-off posture always wrote (the §4.1 seam classes are
+        # the journal's closed reason enum; the POLICY distinction
+        # lives in the config plane, not in a new meta key).
         mgr.record_codemode_event(
             kind="fallback", run_id=run_id, meta={"reason": "sandbox_missing"}
         )
@@ -2429,7 +2445,7 @@ async def _handle_vesma_code_text(args: dict[str, Any]) -> str:
             "run_id": run_id,
             "detail": "execution_stage_off",
         }
-    else:  # pragma: no cover — unreachable while the literal stays "off"
+    else:
         timeout = args.get("timeout_sec")
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 30:
             timeout = None
@@ -2464,6 +2480,21 @@ async def _handle_vesma_code_text(args: dict[str, Any]) -> str:
     if output is not None:
         envelope["output"] = output
     return json.dumps(envelope, default=str, ensure_ascii=False)
+
+
+def _execution_permitted(cfg: Any) -> bool:
+    """The per-agent stage policy — the ONE permission decision.
+
+    True ⟺ the caller's W3 request identity (``current_agent()``) is a
+    known agent listed in ``cfg.enabled_agents`` AND the master switch
+    ``cfg.execution_stage`` is ``"on"``. ``codemode.enabled`` is checked
+    by the caller BEFORE this (the observability kill switch governs
+    the whole plane, policy included). Fail-closed by construction:
+    ``None``/empty identity (stdio, CLI, any non-gated plane) never
+    matches the allowlist — the fallback stays the universal default.
+    """
+    agent = current_agent()
+    return bool(agent) and cfg.execution_stage == "on" and agent in cfg.enabled_agents
 
 
 # ── Tool call handler ──────────────────────────────────────────────────────────
