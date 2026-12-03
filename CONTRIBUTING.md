@@ -120,3 +120,14 @@ issue tracker is public).
 Release automation (image build, multi-channel publishing, version stamps) is an internal
 operations pipeline — see [docs/en/dev/release-pipeline.md](docs/en/dev/release-pipeline.md).
 Contributors do not need it: releases are cut from `main` by the maintainers.
+
+### Zcode plugin (marketplace channel)
+
+The zcode plugin (marketplace `korrnals-community`, repo `Korrnals/zcode-plugins`) is a release-surface
+channel of the same family as PyPI/npm/ghcr: when `integrations/skills/` changed in the train, publish
+with `scripts/publish-plugin.sh --publish` — it syncs the skills into `plugins/vesma/`, bumps the
+version in BOTH locations (`marketplace.json` and `plugins/vesma/.zcode-plugin/plugin.json`), commits
+as `Korrnals` and verifies the push. Run `scripts/publish-plugin.sh --check` first — the read-only
+pre-flight drift gate against the live marketplace clone. The version-bump decision (minor for new
+skills, patch otherwise) and the push belong to the release role — the same GWS monopoly as every
+other channel; the script itself never handles credentials.

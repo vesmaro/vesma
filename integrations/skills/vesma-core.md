@@ -31,19 +31,27 @@ context should survive compaction, hand-off, or session restart.
 3. **After the model answered** (when the assemble step yielded a
    metrics_id) — invoke `vesma_usage_report` with the opaque
    `block_ids_touched` ordinals; an empty list is legitimate — report it.
-4. **Before a non-trivial task** — invoke `vesma-recall` with a narrow tag
+4. **On the one-time `vesma server updated: X → Y` line in a tool
+   response** — tell the owner the Vesma server version changed and the
+   installed zcode vesma plugin may lag behind the server. Suggest
+   updating the plugin via ZCode Settings → Plugin Management →
+   vesma → update, and restarting the session afterwards (skills load
+   from the plugin cache at session start). Do NOT update anything
+   automatically — there is no such mechanism, and self-modifying
+   plugin state is out of bounds.
+5. **Before a non-trivial task** — invoke `vesma-recall` with a narrow tag
    query, then broaden if no hits.
-5. **On a learning, decision, bug-pattern, refactor, or gotcha** — invoke
+6. **On a learning, decision, bug-pattern, refactor, or gotcha** — invoke
    `vesma-write`. Use the tag contract from `vesma-tag-contract`.
-6. **After a phase, before a long step, on direction change, or when the
+7. **After a phase, before a long step, on direction change, or when the
    summary marker appears** — invoke `vesma-checkpoint`.
-7. **On compaction signals** (sudden loss of references to earlier turns,
+8. **On compaction signals** (sudden loss of references to earlier turns,
    summary banner, sharp shrinkage of toolset history) — invoke
    `compaction-resilience` and re-run `vesma-recall`.
-8. **Before reading a large file or forwarding a large tool output** —
+9. **Before reading a large file or forwarding a large tool output** —
    invoke `context-compression` to extract only the relevant lines and
    keep the context window lean.
-9. **Before delegating to a subagent** — compress the prompt
+10. **Before delegating to a subagent** — compress the prompt
    (`context-compression` pattern 5: structured-summary) and checkpoint
    (`vesma-checkpoint` trigger 5) so the subagent's work survives a
    parent crash.
