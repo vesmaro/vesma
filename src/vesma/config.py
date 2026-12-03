@@ -1522,27 +1522,68 @@ class CodeModeConfig(BaseModel):
       observes, never modifies). Setting ``false`` stops the shadow
       collection entirely (no events, no coverage rows) — the kill
       switch for the observability plane;
-    * ``execution_stage`` — the EXECUTION stage policy. Wave 0 pins
-      the literal to ``"off"`` ONLY: the stage does not exist yet, and
-      a config that pretends otherwise would be a silent lie. Wave 1
-      WIDENS this literal (per-agent policy map, A/B gating) — until
-      that wave, any other value is a config LOADING error (fail at
-      the boundary, never a half-enabled stage).
+    * ``execution_stage`` — the EXECUTION stage MASTER switch. Wave 0
+      pinned the literal to ``"off"``; the enablement slice widens it
+      to ``"off" | "on"`` (owner directive 2026-12-03: enable on live
+      traffic and decide keep/fix/fail on the metrics — the A/B
+      prep-reg stage before enablement is cancelled; the A-7
+      savings-print rule remains a REPORTING constraint). The default
+      stays ``"off"`` — fail-closed: the stage executes for NOBODY
+      until an operator flips the master switch. Any other value is a
+      config LOADING error (fail at the boundary, never a half-armed
+      stage).
+    * ``enabled_agents`` — the per-agent allowlist: ``agent_id``
+      values of the W3 identity namespace (:mod:`vesma.mcp_namespace`).
+      The stage executes for agent X ⟺ ``enabled`` is true AND
+      ``execution_stage == "on"`` AND X ∈ ``enabled_agents`` (the
+      acceptance matrix of the enablement slice — the list gates even
+      with the master switch on, so every other agent keeps the
+      fallback as its path). The identity comes from the per-request
+      contextvar: an unknown/absent identity never executes
+      (fail-closed). Bad entries (empty, whitespace, duplicates) are a
+      config LOADING error, not a silent no-match.
 
-    Read-only posture of wave 0: enabling shadow requires nothing else
-    (spec §8: enabling shadow requires nothing — read-only) and no
-    config-guard pair is needed — there is no side-effecting write the
-    flag could unlock (the CCR-pair precedent applies to stages that
-    WRITE; the shadow plane writes telemetry only).
+    Read-only posture of the shadow plane: enabling shadow requires
+    nothing else (spec §8) and no config-guard pair is needed — there
+    is no side-effecting write the flag could unlock (the CCR-pair
+    precedent applies to stages that WRITE; the shadow plane writes
+    telemetry only). The EXECUTION unlock above is deliberately
+    narrower: the enforcement (caps, allowlist default-DENY, secret
+    scan, kill switch, journal) lives in the bridge, not the config —
+    the policy only chooses WHO enters the enforcement path.
     """
 
     # A-8 (a): ON = shadow always. Canonical env override:
     # VESMA_CODEMODE__ENABLED=false.
     enabled: bool = True
-    # A-8 (b): the per-agent execution policy — wave-0 stub, OFF only.
-    # Canonical env override: none (the literal accepts exactly "off";
-    # wave 1 introduces the policy values together with the mechanics).
-    execution_stage: Literal["off"] = "off"
+    # A-8 (b): the execution stage master switch — "on" ARMS the stage;
+    # the per-agent allowlist below still gates WHO executes.
+    # Canonical env override: VESMA_CODEMODE__EXECUTION_STAGE=on.
+    execution_stage: Literal["off", "on"] = "off"
+    # The per-agent execution allowlist (W3 identity agent_ids). Exact
+    # string match against the request identity — no normalization: a
+    # config typo must DENY (fallback envelope), never broaden the
+    # policy. Canonical env override: a JSON array, e.g.
+    # VESMA_CODEMODE__ENABLED_AGENTS='["zcode"]'.
+    enabled_agents: list[str] = Field(default_factory=list)
+
+    @field_validator("enabled_agents")
+    @classmethod
+    def _enabled_agents_are_clean_identities(cls, value: list[str]) -> list[str]:
+        """Boundary hygiene for the allowlist (fail at load, fail loud).
+
+        Entries are identity slugs: non-empty, no surrounding or inner
+        whitespace, unique. A dirtier value would silently never match
+        the exact-match policy — that class of config bug must be a
+        LOADING error, not a mysterious per-agent fallback.
+        """
+        for entry in value:
+            if not entry or entry != entry.strip() or any(ch.isspace() for ch in entry):
+                raise ValueError(f"enabled_agents entries must be bare agent slugs, got {entry!r}")
+        if len(set(value)) != len(value):
+            raise ValueError("enabled_agents entries must be unique")
+        return value
+
     # ── wave 1 (vesma_code MVP): sandbox runtime + caps. The deno
     # binary is NOT in the wheel (spec §4.1) — its absolute path comes
     # from config/env (VESMA_CODEMODE__SANDBOX_DENO_PATH); empty = the
