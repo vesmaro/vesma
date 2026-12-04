@@ -1,0 +1,171 @@
+# Рантбук: подключение харнеса zcode к CodeMode
+
+**🌐 Language / Язык:** [English](../../../en/admin/runbooks/zcode-codemode-wiring.md) · Русский
+
+Архитектура: [ADR-0053](../../../project/adr/0053-codemode-trust-boundary-output-interception.md)
+(направление B, волна B1/B2) · Токен-канал: [ADR-0052](../../../project/adr/0052-seamless-harness-mcp-token-injector.md) ·
+Серверная сторона: `POST /signals/turn-usage` (`src/vesma/api/main.py`), `POST /hooks/post_tool_call`
+(`src/vesma/hooks.py`) · Ассеты: `contrib/zcode-hooks/`
+
+## Что это
+
+Два hook-скрипта на чистом stdlib, соединяющие харнес zcode с CodeMode-плоскостью
+vesma. Это РЕПО-АССЕТЫ: волна кладёт их в `contrib/zcode-hooks/`; в прод-конфиг
+харнеса волна ничего не вносит — сниппет ниже применяет владелец (предварительно
+скопировав скрипты на стабильный путь).
+
+| Скрипт | Событие zcode | Вызов | Эффект |
+|---|---|---|---|
+| `vesma-turn-usage-sender.py` | `Stop` | `POST /signals/turn-usage` | Money-строки per-turn + shadow-coverage (плоскость B2: в проде начинает кормиться `codemode-shadow-v1`) |
+| `vesma-posttooluse-ccr.py` | `PostToolUse` | `POST /hooks/post_tool_call` | Секрет-скан + CCR-сжатие сырого вывода тулзы; `compressed_text` с маркером возвращается в контекст как `additionalContext` (плоскость B1) |
+
+Оба скрипта **fail-open по контракту** (контролы §B ADR-0053): любая ошибка —
+пустой payload, нечитаемый роллаут, мёртвое ядро, таймаут — тихий выход 0
+(обвязка печатает пустой успешный ответ хука). Ход агента телеметрией не
+роняется. Пропуски остаются ГРОМКИМИ на сервере: типизированные skip-события и
+сверка полноты канала (n↔m) живут в ядре, не в хуках.
+
+## Контракт (на чём стоят скрипты)
+
+- **Форма батча** — `TurnUsageSignalIn` (`src/vesma/api/main.py`):
+  `harness_id` (`"zcode"`), `session`, опциональные `project`/`agent`,
+  `turns` 1..500; каждый turn: `turn_id` (≤128), `ts` (эпоха, СЕКУНДЫ),
+  `model`, `status` (`completed`), просуммированные `input`/`cached_read`/
+  `cached_write`/`output`, `reasoning=0`, `requests` (число model-запросов
+  в ходе). Сендер группирует запросы роллаута сессии по `turnId`.
+- **Дедуп money-плоскости серверный** — уникальный индекс
+  `(harness_id, session, turn_id)` поглощает повторы: тело 202 —
+  `{"accepted": N, "deduped": M}`. **Дедуп coverage НЕ серверный** —
+  `record_codemode_coverage` это слепой INSERT: повтор сигнала дублировал бы
+  coverage-строки. Поэтому сендер ведёт ЛОКАЛЬНЫЙ LEDGER отправленных turn id
+  (tmpfs: `$XDG_RUNTIME_DIR/vesma-turn-usage/`, фолбэк `/dev/shm/`) и шлёт
+  только отсутствующие в нём ходы. Потеря ledger переживаема (money-плоскость
+  дедупит); цена — одна дубль-строка coverage.
+- **CCR-конверт** — обвязка берёт `compressed_text` из ответа хука и печатает
+  один HookJSONOutput: `{"hookSpecificOutput": {"hookEventName":
+  "PostToolUse", "additionalContext": <compressed_text>}}`. Вердикт спайка B0:
+  вывод хука APPEND-ONLY (нативная подмена вывода — предмет более позднего
+  дизайна волны B1); >10K символов харнес сам уводит в artifact-store.
+- **Дедлайн** — обвязка держит собственный дедлайн 10 с (перекрывается env);
+  таймаут = ПУСТОЙ успешный ответ, никогда не зависший ход.
+
+## Auth-канал
+
+- Дефолтный локальный деплой (`api.auth_enabled=false`, loopback): REST-эндпоинты
+  без креденшелов; заголовок `Authorization`, если послан, игнорируется.
+- Оба скрипта несут `Authorization: Bearer <токен>` из канонического
+  ADR-0052-файла (`~/.secrets/vesma_zcode_agent_token`, 0600), если файл
+  существует. Токен никогда не логируется, не выводится и не сохраняется
+  скриптами.
+- Честная оговорка: агент-токен — креденшел плоскости `/mcp`. При
+  `api.auth_enabled=true` (multi-principal) REST-плоскость впускает API-токены
+  `mnk_` (direct-bearer путь ADR-0014) — при такой постуре направьте
+  `VESMA_AGENT_TOKEN_FILE` на файл с `mnk_`-токеном.
+
+## Активация
+
+```sh
+# 0. Ядро живо: vesma serve (REST 127.0.0.1:8787), vitals.enabled=true,
+#    codemode.enabled=true (прод-дефолт — shadow-гейт).
+# 1. Скопируйте ассеты ИЗ чекаута на стабильный путь
+#    (ворктри-пути репо переезжают при каждом обновлении; чекаут-пути в конфиг не шить):
+install -m 755 contrib/zcode-hooks/vesma-turn-usage-sender.py \
+  contrib/zcode-hooks/vesma-posttooluse-ccr.py ~/.local/share/vesma/zcode-hooks/
+# 2. Влейте hooks-фрагмент в ~/.zcode/cli/config.json (ниже).
+# 3. ЗАПУСТИТЕ НОВУЮ zcode-СЕССИЮ — конфиг читается на старте сессии;
+#    живая сессия хуки не подхватывает (hot-reload на ключ hooks не действует).
+```
+
+Фрагмент (влить в существующий ключ `hooks`; `events.PostToolUse` — СПИСОК:
+добавьте элемент рядом с существующими, не заменяя их):
+
+```json
+{
+  "hooks": {
+    "enabled": true,
+    "events": {
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/home/USER/.local/share/vesma/zcode-hooks/vesma-turn-usage-sender.py",
+              "timeout": 15
+            }
+          ]
+        }
+      ],
+      "PostToolUse": [
+        {
+          "matcher": "*",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/home/USER/.local/share/vesma/zcode-hooks/vesma-posttooluse-ccr.py",
+              "timeout": 12
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+Подставьте реальный домашний путь в оба `command`. `timeout` — бюджет
+раннера харнеса: держите его ВЫШЕ собственного дедлайна каждого скрипта
+(10 с у обвязки; 5 с HTTP у сендера), чтобы fail-open-ответ скрипта всегда
+побеждал в этой гонке.
+
+## Сверка канала
+
+```sh
+# 1. Ядро живо (на дефолтном loopback-бинде без auth):
+curl -s http://127.0.0.1:8787/health
+# 2. После одного живого хода в подключённой сессии — money-строки легли:
+#    строки turn_usage с harness_id='zcode' (sidecar metrics.sqlite)
+#    и строки codemode_coverage с теми же turn_id (плоскость B2 накормлена).
+# 3. Обвязка: после крупных выводов тулзов в контексте виден текст
+#    маркера [compressed: hash, N→M]; оригиналы — в CCR-сторе.
+# 4. Пропуски сендера видны (опционально): задайте VESMA_TURN_USAGE_LOG —
+#    отказы пишут туда безликие однострочники (без содержимого).
+```
+
+## Откат
+
+1. Уберите элементы `Stop` и `PostToolUse` из hooks-фрагмента (соседние
+   существующие элементы сохраните) и запустите новую сессию.
+2. Больше ничего не persists: ledger — runtime-состояние в tmpfs, удаляется
+   или просто исчезает при ребуте; другого состояния у скриптов нет.
+
+## Env-ручки (оба скрипта)
+
+| Переменная | Дефолт | Смысл |
+|---|---|---|
+| `VESMA_API_URL` | `http://127.0.0.1:8787` | База REST ядра |
+| `VESMA_AGENT_TOKEN_FILE` | `~/.secrets/vesma_zcode_agent_token` | Источник Bearer (паттерн ADR-0052) |
+| `VESMA_ZCODE_ROLLOUT_DIR` | `~/.zcode/cli/rollout` | Корень model-I/O JSONL (сендер) |
+| `VESMA_TURN_USAGE_LEDGER_DIR` | `$XDG_RUNTIME_DIR/vesma-turn-usage`, фолбэк `/dev/shm/...` | Дедуп-ledger сендера |
+| `VESMA_TURN_USAGE_LOG` | не задан = без файла лога | Только отказы, без содержимого (кап 200 строк) |
+| `VESMA_TURN_USAGE_HTTP_TIMEOUT_S` | `5` | HTTP-таймаут сендера |
+| `VESMA_POSTTOOLUSE_TIMEOUT_S` | `10` | Дедлайн обвязки на весь хук |
+
+## Траблшутинг
+
+- **Coverage-строк нет после живого хода** — проверьте shadow-гейт
+  (`codemode.enabled`, прод-дефолт включён) и metrics-плоскость
+  (`vitals.enabled`; выключенная плоскость отвечает сендеру 503, тот
+  молча fail-open-ит), затем ledger сендера: turn id уже в ledger — повторной
+  посылки не будет (удалите файл ledger для форс-реплея; money-плоскость
+  дедупит, а coverage-INSERT задублируется — делайте это осознанно).
+- **422 от обвязки** — `output_text` сверх `hooks.max_output_chars`
+  (дефолт 1 МиБ): граница отказывает oversize-payload; по ADR-0053 over-cap
+  пропускает компрессию, НЕ скан — типизированный skip считает сверка канала.
+- **429** — сработал per-harness rate-кап (120 сигналов/мин); честный
+  Stop-каденс ниже его на порядки.
+- **Хуки не стреляют** — ключ hooks читается на старте сессии: запустите
+  НОВУЮ сессию; проверьте, что фрагмент влит в `hooks.events` (там списки;
+  замена существующего элемента теряет соседний хук).
+- **Сессии субагентов** — Stop-события с сессионными id субагентов
+  обрабатываются так же (роллауты существуют per session); отсутствие файла
+  роллаута — тихий no-op.
