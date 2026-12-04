@@ -189,7 +189,7 @@ One local server — and a connected agent harness gets the full memory stack.
 | **Flexible memory** | Hybrid search (full-text + vector, rank fusion) over the bundled offline model `vesma-embed-v1`, [tag contract](docs/en/user/tag-contract.md), per-agent / per-project memory, [context-filter](docs/en/user/context-filter.md) profiles, CCR compression — 70–90% token savings, originals kept |
 | **Context assembly** | `assemble_context`: search → compress → filter → secret scan → cache align → token budget, per-block provenance |
 | **Context bridge** | `on_context_rewrite` — when the harness compacts history, the lossless original stays available on demand |
-| **Lifecycle hooks** | `pre_llm_call` context injection, `on_session_start`, `post_tool_call` auto-compression of tool outputs |
+| **Lifecycle hooks** | `pre_llm_call` context injection, `on_session_start`, `post_tool_call` auto-compression of tool outputs — 300 ms sync budget, typed skip events, `unscanned` mark on raw passthrough (ADR-0053) |
 | **Publication v3.0.0** | Entries visible immediately after save, background refinement with seamless swap, quarantine with neutral retraction |
 | **Self-protection** | Injection / secret detectors on input and publication, every output scanned, full per-entry audit |
 | **Auto-pipeline** | Background processor: clustering, deduplication, quality gate, publication. Entries awaiting refinement sit at `pipeline_state=pending` until the processor runs — in CLI-only deployments (no daemon) start it with `vesma processor start`; `vesma doctor` reports the pending-queue depth |

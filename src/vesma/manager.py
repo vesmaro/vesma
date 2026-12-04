@@ -10,6 +10,7 @@ Backed by:
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -131,6 +132,13 @@ logger = logging.getLogger(__name__)
 # Hard cap on redirect hops for per-hop SSRF re-validation (v2 posture).
 # Each hop is validated by _validate_url before the next request is issued.
 _MAX_REDIRECTS: int = 5
+
+#: ADR-0053 B1.2 — the process-local monotonic sequence stamped onto every
+#: typed skip event (:meth:`MemoryManager.record_codemode_skip_event`).
+#: ``itertools.count`` is atomic under the GIL; the ledger row id orders
+#: rows globally, ``seq`` orders SKIP rows within one process without
+#: touching the clock.
+_CODEMODE_SKIP_SEQ: Iterator[int] = itertools.count()
 
 
 def _derive_feedback_event_id(
@@ -7146,6 +7154,38 @@ class MemoryManager:
             logger.warning("vitals: codemode event record failed (non-fatal)", exc_info=True)
             return None
 
+    def record_codemode_skip_event(
+        self,
+        *,
+        skip_reason: str,
+        verb: str | None = None,
+        scan_redactions: int | None = None,
+    ) -> None:
+        """Record one ADR-0053 B1.2 typed skip event (non-fatal).
+
+        The single landing place for the output-interception boundary's
+        skip journal (ADR-0053 §Контролы B п.1 — «молчаливый fail-open
+        не акцептируем»): ``kind='fallback'`` (no new ledger kind — the
+        born-final ``codemode_events`` CHECK is never widened, the
+        D-0002 discipline), ``meta={'skip_reason': <enum>, 'seq':
+        <process-local monotonic int>}`` through the C5 allowlist gate
+        (``CODEMODE_SKIP_REASONS`` / int-only ``seq``). Writers: the
+        ``post_tool_call`` hook boundary (``over_cap`` / ``compress_off``
+        / ``timeout``) and the CCR issuance path (``scan_masked``).
+        ``transport_error`` is reserved for the B1.3 channel
+        reconciliation job — never emitted here.
+
+        Everything is swallowed non-fatally (the guest contract): a
+        missing sidecar or a refused meta degrades to a loud warning —
+        the caller's response contract is untouched.
+        """
+        self.record_codemode_event(
+            kind="fallback",
+            verb=verb,
+            scan_redactions=scan_redactions,
+            meta={"skip_reason": skip_reason, "seq": next(_CODEMODE_SKIP_SEQ)},
+        )
+
     # ── CodeMode wave 0 shadow plane (spec 2026-12-01 §5; A-6/A-8) ────────
 
     def record_post_tool_output_shadow(self, *, tool_name: str, output_text: str) -> None:
@@ -8169,6 +8209,14 @@ class MemoryManager:
                     redactions,
                     pattern_counts,
                 )
+                # ADR-0053 B1.2: the issuance went out MASKED — a typed
+                # skip event (the B1 reconciliation denominator), the
+                # per-pattern names stay in the response/log only.
+                self.record_codemode_skip_event(
+                    skip_reason="scan_masked",
+                    verb="vesma_retrieve",
+                    scan_redactions=redactions,
+                )
             return result
 
         # ── Full-original path: scan + redact the returned copy ─────────
@@ -8207,6 +8255,14 @@ class MemoryManager:
                 h,
                 scan.redactions,
                 scan.redacted_patterns,
+            )
+            # ADR-0053 B1.2: masked issuance — typed skip event (the B1
+            # reconciliation denominator); pattern names stay in the
+            # response/log only, the ledger row carries just the count.
+            self.record_codemode_skip_event(
+                skip_reason="scan_masked",
+                verb="vesma_retrieve",
+                scan_redactions=scan.redactions,
             )
         return result
 

@@ -274,8 +274,11 @@ class TestRetrieveJournaling:
         finally:
             mcp_mod._manager = None
         # The MCP shell journals the call even when the issuance is refused
-        # (the refusal is a typed result, not an exception).
-        assert ("mcp", "vesma_retrieve", "ok") in _verb_rows(refuse_manager)
+        # (the refusal is a typed result, not an exception). ADR-0053 B1.2
+        # (the B1.0 finding fix): a REFUSED issuance is withheld content —
+        # the verb row carries status='error', never a clean 'ok' (the
+        # born-final verb CHECK admits no 'refused' status).
+        assert ("mcp", "vesma_retrieve", "error") in _verb_rows(refuse_manager)
         # The refusal line is logged (ADR-0018 P0 issuance gate).
         assert any("CCR issuance refused" in r.message for r in caplog.records)
         # Direct issuance contract: refused, no content.

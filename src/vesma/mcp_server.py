@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import time
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -1555,6 +1556,15 @@ async def _canonical_tools() -> list[Tool]:
                             "post_tool_call only: optional filter profile hint for the compression."
                         ),
                     },
+                    "deadline_ms": {
+                        "type": "number",
+                        "description": (
+                            "post_tool_call only (ADR-0053 B1.2): the "
+                            "synchronous compression budget in ms — absent "
+                            "resolves to the hooks.post_tool_call_deadline_ms "
+                            "knob (default 300); 0 disables the timebox."
+                        ),
+                    },
                     "include_awareness": {
                         "type": "boolean",
                         "description": (
@@ -2502,6 +2512,18 @@ def _execution_permitted(cfg: Any) -> bool:
 
 _KNOWN_TOOLS_CACHE: frozenset[str] | None = None
 
+#: ADR-0053 B1.0 finding fix (slice B1.2) — set by the ``vesma_retrieve``
+#: dispatch branch when the manager returned a REFUSED issuance shape
+#: (``refused: true``: secret detected under ``ccr.retrieve_refuse_on_secret``,
+#: marker validation, scanner error). The ``call_tool`` verb shell reads it
+#: AFTER the dispatch: a refused issuance is withheld content, not a clean
+#: delivery — the verb row carries ``status='error'`` instead of 'ok'.
+#: ``verb_metrics.status`` is a born-final CHECK ``('ok','error')`` (the
+#: D-0002 discipline forbids widening a live sidecar's SQL CHECK), so the
+#: 'refused' nuance lives HERE: error-status + the response body's
+#: ``reason``. Task-context scoped: concurrent tool calls never bleed.
+_RETRIEVE_REFUSED: ContextVar[bool] = ContextVar("vesma_retrieve_refused", default=False)
+
 
 async def _known_tool_names() -> frozenset[str]:
     """Registered tool names — the verb cardinality allowlist (m2).
@@ -2537,6 +2559,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     import time as _time
 
     t0 = _time.monotonic()
+    # ADR-0053 B1.2: reset the refused flag for THIS call (a task's
+    # context is reused across sequential awaits — never inherit the
+    # previous call's verdict).
+    refused_token = _RETRIEVE_REFUSED.set(False)
     try:
         result = await _call_tool_dispatch(name, arguments)
     except Exception:
@@ -2548,11 +2574,21 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
                 latency_ms=(_time.monotonic() - t0) * 1000,
             )
         raise
+    finally:
+        retrieve_refused = _RETRIEVE_REFUSED.get()
+        _RETRIEVE_REFUSED.reset(refused_token)
     with contextlib.suppress(Exception):  # guest contract
         get_manager().record_verb_vitals(
             surface="mcp",
             verb=name if name in await _known_tool_names() else "unknown",
-            status="ok",
+            # ADR-0053 B1.0 finding fix (slice B1.2): a REFUSED
+            # issuance (withheld content — secret refuse, marker
+            # validation, scanner error) is an error-row call, never a
+            # clean 'ok'. The born-final verb CHECK admits no
+            # 'refused' status (live-sidecar CHECK widening is
+            # forbidden), so the nuance rides the error status; the
+            # response body's reason stays the human/audit surface.
+            status="error" if retrieve_refused else "ok",
             latency_ms=(_time.monotonic() - t0) * 1000,
         )
     # W2a (ADR-0035): native awareness heartbeat — the single injection
@@ -3750,7 +3786,7 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
                     f"redeeming another harness's CCR entries is refused "
                     f"(ADR-0050 §4/§5)"
                 )
-        return mgr.retrieve_content(
+        rt_result = mgr.retrieve_content(
             args["hash"],
             query=args.get("query"),
             snippet_count=args.get("snippet_count"),
@@ -3760,6 +3796,15 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
             agent=rt_agent,
             session=rt_session,
         )
+        # ADR-0053 B1.0 finding fix (slice B1.2): a REFUSED issuance
+        # (secret detected under ccr.retrieve_refuse_on_secret, marker
+        # validation, scanner error — every ``refused: true`` shape) is
+        # not a clean 'ok' in the verb ledger: the flag routes the
+        # ``call_tool`` shell onto the 'error' status. Task-context
+        # scoped — concurrent MCP calls never see each other's flag.
+        if isinstance(rt_result, dict) and rt_result.get("refused"):
+            _RETRIEVE_REFUSED.set(True)
+        return rt_result
     # ── vesma_filter (M10) ─────────────────────────────────────────────────
     if name == "vesma_filter":
         memory_id = args["memory_id"]
@@ -4145,6 +4190,16 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
         hk_auto = args.get("auto_compress")
         if hk_auto is not None and not isinstance(hk_auto, bool):
             return {"error": "auto_compress must be a boolean when provided"}
+        # ADR-0053 B1.2: the per-call compression budget (post_tool_call
+        # only). No bool() coercion — a truthy string/bool is a boundary
+        # error, same discipline as auto_compress.
+        hk_deadline = args.get("deadline_ms")
+        if hk_deadline is not None and (
+            isinstance(hk_deadline, bool)
+            or not isinstance(hk_deadline, (int, float))
+            or hk_deadline < 0
+        ):
+            return {"error": "deadline_ms must be a non-negative number when provided"}
         # ADR-0035 W1: absent (None) resolves to the mode-linked default
         # inside the awareness-capable hooks (canary/on → compose);
         # an explicit boolean always wins. No bool() coercion — a truthy
@@ -4177,6 +4232,7 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
                 auto_compress=hk_auto,
                 profile=args.get("profile"),
                 include_awareness=hk_awareness,
+                deadline_ms=hk_deadline,
             )
         except ValueError as exc:
             # Boundary + per-hook validation — clean error dict.

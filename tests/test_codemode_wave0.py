@@ -509,9 +509,12 @@ class TestM10RawContextDiagnostics:
                 output_text=out,
             )
             assert resp["compressed"] is False
+            # ADR-0053 B1.2: the same ledger now also carries the skip
+            # journal (kind='fallback') — filter THIS plane's rows.
             rows = _fetch_all(
                 _db(tmp_path),
-                "SELECT kind, verb, output_chars_post_cap, meta_json, run_id FROM codemode_events",
+                "SELECT kind, verb, output_chars_post_cap, meta_json, run_id"
+                " FROM codemode_events WHERE kind='tool_call'",
             )
             assert len(rows) == 1
             kind, verb, chars, meta_json, run_id = rows[0]
@@ -536,7 +539,10 @@ class TestM10RawContextDiagnostics:
                     auto_compress=auto,
                 )
             rows = _fetch_all(
-                _db(tmp_path), "SELECT verb, output_chars_post_cap FROM codemode_events"
+                _db(tmp_path),
+                # ADR-0053 B1.2: the off leg now also writes a fallback
+                # skip row — filter to the M10b plane.
+                "SELECT verb, output_chars_post_cap FROM codemode_events WHERE kind='tool_call'",
             )
             assert rows == [("vesma_stats", 7), ("vesma_stats", 7)]
         finally:
@@ -553,7 +559,24 @@ class TestM10RawContextDiagnostics:
                 tool_name="vesma_search",
                 output_text="abc",
             )
-            assert _rows_or_empty(_db(tmp_path), "SELECT * FROM codemode_events") == []
+            # A-8: the M10b SHADOW plane is silent when the flag is off —
+            # no tool_call diagnostics row. ADR-0053 B1.2: the skip
+            # journal is a DIFFERENT plane and deliberately NOT
+            # flag-gated (the mcp_server fallback-row precedent: an
+            # interception boundary's skip ledger must stay provable
+            # regardless of the sandbox master switch), so the
+            # compress_off skip still lands.
+            assert (
+                _rows_or_empty(
+                    _db(tmp_path), "SELECT * FROM codemode_events WHERE kind='tool_call'"
+                )
+                == []
+            )
+            fallback = _rows_or_empty(
+                _db(tmp_path), "SELECT kind, meta_json FROM codemode_events WHERE kind='fallback'"
+            )
+            assert len(fallback) == 1
+            assert json.loads(fallback[0][1])["skip_reason"] == "compress_off"
         finally:
             mgr.close()
 

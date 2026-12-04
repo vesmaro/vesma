@@ -51,11 +51,25 @@ re-implemented:
   threaded identity.
 
 Configuration (``hooks.`` section, :class:`vesma.config.HooksConfig`):
-minimal by design — two knobs: ``hooks.auto_compress`` (default False;
-the per-call ``auto_compress`` argument overrides it per invocation) and
+minimal by design — three knobs: ``hooks.auto_compress`` (default False;
+the per-call ``auto_compress`` argument overrides it per invocation),
 ``hooks.max_output_chars`` (default 1,048,576 chars — the post_tool_call
-size cap, W3 review F3). The read-only hooks need no enablement: they
-add no capability the server surfaces do not already expose.
+size cap, W3 review F3) and ``hooks.post_tool_call_deadline_ms``
+(default 300 — the ADR-0053 synchronous compression budget; 0 disables;
+the per-call ``deadline_ms`` argument overrides it per invocation). The
+read-only hooks need no enablement: they add no capability the server
+surfaces do not already expose.
+
+ADR-0053 B1.2 — the typed skip journal + the unscanned mark. Every
+``post_tool_call`` skip of the output-interception channel is a TYPED
+ledger event (``codemode_events``, ``kind='fallback'``,
+``meta.skip_reason`` from the born-final ``CODEMODE_SKIP_REASONS`` —
+``over_cap`` / ``compress_off`` / ``timeout`` here; ``scan_masked`` is
+written by the CCR issuance path in the manager; ``transport_error`` is
+reserved for the B1.3 reconciliation job) AND, when the raw output
+reaches the caller unscanned, the response carries ``unscanned: true``
+(§Контролы B п.1: «молчаливый fail-open не акцептируем» — a raw
+passthrough with neither the mark nor the event is forbidden).
 
 Surfaces: one grouped MCP tool ``vesma_hooks`` with
 ``action: enum [pre_llm_call, on_session_start, post_tool_call]``
@@ -85,6 +99,8 @@ from __future__ import annotations
 
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as CompressTimeout
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
@@ -349,6 +365,7 @@ def post_tool_call(
     output_text: str,
     auto_compress: bool | None = None,
     profile: str | None = None,
+    deadline_ms: float | None = None,
 ) -> dict[str, Any]:
     """The ADR-0018 autocompression entry point.
 
@@ -379,12 +396,33 @@ def post_tool_call(
     before the mode is even consulted (a 10 MB output is rejected on an
     off-hook call too, so the harness learns the contract early). 0
     disables.
+
+    Synchronous budget + typed skips (ADR-0053 B1.2): the compress call
+    runs under ``deadline_ms`` (per-call argument, else the
+    ``hooks.post_tool_call_deadline_ms`` knob, default 300 ms; 0
+    disables the timebox) on a worker thread — an over-budget compress
+    NEVER stalls the caller and never fails the call: the hook returns
+    the RAW output with ``unscanned: true`` (the §Контролы B mark — the
+    output passed un-intercepted and NOT secret-scanned) and the typed
+    ``{skip_reason: 'timeout'}`` ledger event; the abandoned compress
+    may still land in the background. Every other skip of the channel
+    is equally typed and loud: ``over_cap`` (before the boundary
+    rejection) and ``compress_off`` (raw unscanned passthrough carries
+    ``unscanned: true`` too). A raw passthrough with neither the mark
+    nor the event is forbidden — the fail-closed ledger semantics of
+    the ADR's «молчаливый fail-open не акцептируем».
     """
     _require_identity(session, project, agent)
     if not isinstance(tool_name, str) or not tool_name.strip():
         raise ValueError("tool_name is required and must be a non-empty string")
     if not isinstance(output_text, str):
         raise ValueError("output_text is required and must be a string")
+    if deadline_ms is not None and (
+        isinstance(deadline_ms, bool)
+        or not isinstance(deadline_ms, (int, float))
+        or deadline_ms < 0
+    ):
+        raise ValueError("deadline_ms must be a non-negative number of milliseconds")
     max_chars = mgr.settings.hooks.max_output_chars
     if max_chars and len(output_text) > max_chars:
         logger.warning(
@@ -397,6 +435,11 @@ def post_tool_call(
             agent,
             tool_name,
         )
+        # ADR-0053 B1.2: the typed skip BEFORE the boundary rejection —
+        # the ledger must prove WHY nothing was intercepted (a skipped
+        # channel entry without its event is the forbidden silent
+        # fail-open).
+        mgr.record_codemode_skip_event(skip_reason="over_cap", verb=tool_name)
         raise ValueError(
             f"output_text exceeds hooks.max_output_chars ({len(output_text)} > {max_chars})"
         )
@@ -419,6 +462,10 @@ def post_tool_call(
             agent,
             tool_name,
         )
+        # ADR-0053 B1.2: the raw passthrough is LOUD — typed skip event
+        # + the unscanned mark on the response (the B1.1 harness wiring
+        # reads compressed_text only; the extra keys are additive).
+        mgr.record_codemode_skip_event(skip_reason="compress_off", verb=tool_name)
         return {
             "hook": "post_tool_call",
             "session": session,
@@ -427,19 +474,74 @@ def post_tool_call(
             "tool_name": tool_name,
             "auto_compress": False,
             "compressed": False,
+            "unscanned": True,
+            "skip_reason": "compress_off",
             "note": (
                 "autocompression off (pass auto_compress=true or set "
-                "hooks.auto_compress); output_text unchanged"
+                "hooks.auto_compress); output_text unchanged — passed raw, "
+                "NOT scanned (ADR-0053 unscanned mark)"
             ),
         }
 
-    ccr = mgr.compress_content(
-        output_text,
-        profile=profile,
-        project=project,
-        agent=agent,
-        session=session,
+    # ADR-0053 B1.2: the synchronous budget. The compress runs on a
+    # worker thread so an over-budget compress cannot stall the agent
+    # turn (the decision_jev privacy-scan timebox pattern; CPython
+    # cannot kill the abandoned worker — it is joined at interpreter
+    # exit, and a late CCR row landing in the background is the ADR's
+    # accepted fail-open window, documented by the timeout event).
+    resolved_deadline_ms = (
+        mgr.settings.hooks.post_tool_call_deadline_ms if deadline_ms is None else deadline_ms
     )
+    if resolved_deadline_ms and resolved_deadline_ms > 0:
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hooks-posttool-compress")
+        try:
+            future = executor.submit(
+                mgr.compress_content,
+                output_text,
+                profile=profile,
+                project=project,
+                agent=agent,
+                session=session,
+            )
+            ccr = future.result(timeout=resolved_deadline_ms / 1000.0)
+        except CompressTimeout:
+            logger.warning(
+                "hooks.post_tool_call: compress over budget (%gms) — raw unscanned "
+                "passthrough; session=%s project=%s agent=%s tool=%s",
+                resolved_deadline_ms,
+                session,
+                project,
+                agent,
+                tool_name,
+            )
+            mgr.record_codemode_skip_event(skip_reason="timeout", verb=tool_name)
+            return {
+                "hook": "post_tool_call",
+                "session": session,
+                "project": project,
+                "agent": agent,
+                "tool_name": tool_name,
+                "auto_compress": True,
+                "compressed": False,
+                "unscanned": True,
+                "skip_reason": "timeout",
+                "note": (
+                    f"compression did not complete within {resolved_deadline_ms:g}ms "
+                    "(hooks.post_tool_call_deadline_ms / deadline_ms); output returned "
+                    "raw, NOT scanned (ADR-0053 unscanned mark); the compress may "
+                    "still complete in the background"
+                ),
+            }
+        finally:
+            executor.shutdown(wait=False)
+    else:
+        ccr = mgr.compress_content(
+            output_text,
+            profile=profile,
+            project=project,
+            agent=agent,
+            session=session,
+        )
     logger.info(
         "hooks.post_tool_call: session=%s project=%s agent=%s tool=%s "
         "auto_compress=on cached=%s reduction_pct=%s dropped_items=%d",
@@ -488,6 +590,7 @@ def dispatch_hook(
     auto_compress: bool | None = None,
     profile: str | None = None,
     include_awareness: bool | None = None,
+    deadline_ms: float | None = None,
 ) -> dict[str, Any]:
     """Route one ``vesma_hooks`` action to its hook function.
 
@@ -496,8 +599,10 @@ def dispatch_hook(
     (``ValueError`` → MCP ``{"error": …}`` / REST 422 at the callers).
     ``task`` (ADR-0027 Phase 0) is a ``pre_llm_call``-only argument —
     irrelevant fields for the requested action are simply ignored.
-    ``include_awareness=None`` (absent) resolves to the ADR-0035 W1
-    mode-linked default inside each awareness-capable hook.
+    ``deadline_ms`` (ADR-0053 B1.2) is a ``post_tool_call``-only
+    argument, same discipline. ``include_awareness=None`` (absent)
+    resolves to the ADR-0035 W1 mode-linked default inside each
+    awareness-capable hook.
     """
     if action == "pre_llm_call":
         return pre_llm_call(
@@ -532,6 +637,7 @@ def dispatch_hook(
             output_text=output_text,
             auto_compress=auto_compress,
             profile=profile,
+            deadline_ms=deadline_ms,
         )
     valid = ", ".join(HOOK_ACTIONS)
     raise ValueError(f"unknown hook action {action!r}; valid actions: {valid}")

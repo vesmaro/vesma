@@ -386,6 +386,11 @@ CODEMODE_EVENT_KINDS: tuple[str, ...] = (
 #: partiality taxonomy) and ``stop_reason`` (the GRANULAR stop slug
 #: alongside the coarse envelope-class ``reason``: which mechanism exactly
 #: stopped the run — the wave-2 security-review minor (b)).
+#: B1.2 addition (ADR-0053 §Контролы B): ``skip_reason`` (the typed B1
+#: transport skip enum — :data:`CODEMODE_SKIP_REASONS`; the skip journal
+#: the channel reconciliation job counts) and ``seq`` (a process-local
+#: monotonic int ordering the skip rows within one ledger — the
+#: ``tokens_est`` int-only precedent).
 CODEMODE_META_ALLOWLIST: frozenset[str] = frozenset(
     {
         "tokens_est",  # int, same tokenizer as the render (honest ledger)
@@ -393,6 +398,8 @@ CODEMODE_META_ALLOWLIST: frozenset[str] = frozenset(
         "cached",  # bool — the answer came from the idempotency cache
         "late",  # bool — a mutation whose dispatch outlived its run
         "stop_reason",  # granular stop slug (CODEMODE_STOP_REASONS)
+        "skip_reason",  # B1 transport skip enum (CODEMODE_SKIP_REASONS)
+        "seq",  # int — process-local monotonic skip sequence
     }
 )
 
@@ -423,8 +430,25 @@ CODEMODE_STOP_REASONS: tuple[str, ...] = (
     "m6_stage_stop",
 )
 
-#: ``tokens_est`` is an integer-by-definition key (strings refused).
-_CODEMODE_INT_ONLY_KEYS = frozenset({"tokens_est"})
+#: The B1 transport skip reasons (ADR-0053 §Контролы B п.1, slice B1.2) —
+#: the born-final ``skip_reason`` meta domain on ``kind='fallback'`` rows
+#: written at the output-interception boundary. WHY each exists: the ADR
+#: buys the B1 channel with a window of RAW passthrough, and every entry
+#: into that window must be a TYPED, countable event («молчаливый
+#: fail-open не акцептируем»). ``transport_error`` is RESERVED here for
+#: the channel reconciliation job (wave B1.3) — the hooks/manager
+#: writers of this wave never emit it themselves.
+CODEMODE_SKIP_REASONS: tuple[str, ...] = (
+    "transport_error",
+    "timeout",
+    "over_cap",
+    "scan_masked",
+    "compress_off",
+)
+
+#: ``tokens_est`` / ``seq`` are integer-by-definition keys (strings
+#: refused); ``seq`` is the B1.2 process-local monotonic skip sequence.
+_CODEMODE_INT_ONLY_KEYS = frozenset({"tokens_est", "seq"})
 
 #: Boolean-by-definition meta keys (the wave-2 markers) — a truthy int or
 #: string is refused (the same strictness as ``tokens_est``).
@@ -457,6 +481,10 @@ def validate_codemode_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None
             clean[key] = value
         elif key == "stop_reason":
             if value not in CODEMODE_STOP_REASONS:
+                return None
+            clean[key] = value
+        elif key == "skip_reason":
+            if value not in CODEMODE_SKIP_REASONS:
                 return None
             clean[key] = value
         elif key in _CODEMODE_BOOL_ONLY_KEYS:
@@ -709,6 +737,7 @@ __all__ = [
     "CODEMODE_META_ALLOWLIST",
     "CODEMODE_RULE_NAMES",
     "CODEMODE_RUN_REASONS",
+    "CODEMODE_SKIP_REASONS",
     "CODEMODE_STOP_REASONS",
     "META_ALLOWLIST",
     "RETENTION_DAYS",

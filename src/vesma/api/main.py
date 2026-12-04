@@ -1565,6 +1565,10 @@ class HooksRequest(BaseModel):
     output_text: str | None = None
     auto_compress: bool | None = None
     profile: str | None = None
+    # post_tool_call (ADR-0053 B1.2): the per-call synchronous compression
+    # budget in ms (absent = the hooks.post_tool_call_deadline_ms knob,
+    # default 300; 0 disables the timebox).
+    deadline_ms: float | None = Field(default=None, ge=0)
     # pre_llm_call / on_session_start (vesma #254 awareness composition).
     # ADR-0035 W1: None (field absent) resolves to the mode-linked
     # default inside the awareness-capable hooks — canary/on compose by
@@ -1607,6 +1611,7 @@ async def run_hook(action: str, req: HooksRequest) -> dict[str, Any]:
             auto_compress=req.auto_compress,
             profile=req.profile,
             include_awareness=req.include_awareness,
+            deadline_ms=req.deadline_ms,
         )
     except ValueError as exc:
         # Per-hook boundary validation (identity, per-action args).

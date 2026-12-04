@@ -609,6 +609,15 @@ class HooksConfig(BaseModel):
     # ``vesma.context_rewrite_max_content_chars`` caps convention
     # (1 MiB in chars). 0 disables the cap.
     max_output_chars: int = Field(default=1_048_576, ge=0, le=100_000_000)
+    # ADR-0053 B1.2 — the synchronous compression budget for
+    # ``post_tool_call`` (the ADR's "синхронный бюджет ≤200-300 мс").
+    # When the CCR compress does not finish within the budget, the hook
+    # returns the RAW output with ``unscanned: true`` plus the typed
+    # ``{skip_reason: 'timeout'}`` ledger event — never raises, never
+    # stalls the agent turn (fail-open, but LOUD). 0 disables the
+    # timebox. The per-call ``deadline_ms`` argument overrides per
+    # invocation.
+    post_tool_call_deadline_ms: int = Field(default=300, ge=0, le=60_000)
 
 
 class LanesConfig(BaseModel):
