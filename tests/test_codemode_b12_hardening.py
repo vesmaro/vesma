@@ -254,27 +254,92 @@ class TestHookSkipEvents:
         assert "skip_reason" not in result
         assert _fallback_rows(manager) == []
 
-    def test_over_cap_event_before_rejection(self, manager: MemoryManager) -> None:
+    def test_over_cap_event_skips_compression_not_scan(self, manager: MemoryManager) -> None:
         manager.settings.hooks.max_output_chars = 100
-        with pytest.raises(ValueError, match=r"hooks\.max_output_chars"):
-            dispatch_hook(
-                manager,
-                action="post_tool_call",
-                session=SESSION,
-                project=PROJECT,
-                agent=AGENT,
-                tool_name="bash",
-                output_text=TOOL_OUTPUT + "overflow",
-                auto_compress=True,
-            )
+        result = dispatch_hook(
+            manager,
+            action="post_tool_call",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            tool_name="bash",
+            output_text=TOOL_OUTPUT + "overflow",
+            auto_compress=True,
+        )
+        # ADR-0053 §Контролы B п.2: the call does NOT fail — compression
+        # is skipped, the scan runs, the typed event is written.
+        assert result["skip_reason"] == "over_cap"
+        assert result["compressed"] is False
+        assert "unscanned" not in result, "the over-cap output WAS scanned"
+        assert result["output_text"] == TOOL_OUTPUT + "overflow"
         rows = _fallback_rows(manager)
         assert len(rows) == 1
         assert rows[0]["meta"]["skip_reason"] == "over_cap"
-        # nothing reached the cache (the existing W3 F3 contract holds)
+        # nothing reached the cache (the surviving W3 F3 store protection)
         cached = (
             manager.sqlite._get_conn().execute("SELECT COUNT(*) AS n FROM ccr_cache").fetchone()
         )
         assert cached["n"] == 0
+
+    def test_over_cap_scan_catches_secret_masks_and_journals(self, manager: MemoryManager) -> None:
+        """The ADR's over-cap leg: a big output carrying a secret is
+        MASKED (never rejected, never issued raw), and BOTH typed events
+        land — over_cap (compression skipped) + scan_masked (the masked
+        issuance)."""
+        manager.settings.hooks.max_output_chars = 100
+        oversized_secret = (_secret_log() + " tail padding ") * 6
+        assert len(oversized_secret) > 100
+        result = dispatch_hook(
+            manager,
+            action="post_tool_call",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            tool_name="bash",
+            output_text=oversized_secret,
+            auto_compress=True,
+        )
+        assert result["compressed"] is False
+        assert result["skip_reason"] == "over_cap"
+        assert "unscanned" not in result
+        assert FAKE_AWS_KEY not in result["output_text"], "the raw secret must not be issued"
+        assert result["output_text"] != oversized_secret, "the masked copy is issued"
+        assert result["redactions"] >= 1
+        assert "aws-key" in result["redacted_patterns"]
+        slugs = [r["meta"]["skip_reason"] for r in _fallback_rows(manager)]
+        assert slugs == ["over_cap", "scan_masked"]
+        masked_row = next(
+            r for r in _fallback_rows(manager) if r["meta"]["skip_reason"] == "scan_masked"
+        )
+        assert masked_row["verb"] == "bash"
+        assert masked_row["scan_redactions"] == result["redactions"]
+        cached = (
+            manager.sqlite._get_conn().execute("SELECT COUNT(*) AS n FROM ccr_cache").fetchone()
+        )
+        assert cached["n"] == 0
+
+    def test_over_cap_scan_refusal_issues_no_content(self, refuse_manager: MemoryManager) -> None:
+        """Refuse mode + over-cap: fail-closed — the refused shape with NO
+        content, no scan_masked event (nothing was issued); the over_cap
+        event still proves the compression skip."""
+        refuse_manager.settings.hooks.max_output_chars = 100
+        oversized_secret = (_secret_log() + " tail padding ") * 6
+        result = dispatch_hook(
+            refuse_manager,
+            action="post_tool_call",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            tool_name="bash",
+            output_text=oversized_secret,
+            auto_compress=True,
+        )
+        assert result["refused"] is True
+        assert result["skip_reason"] == "over_cap"
+        assert "output_text" not in result
+        assert result["redactions"] >= 1
+        slugs = [r["meta"]["skip_reason"] for r in _fallback_rows(refuse_manager)]
+        assert slugs == ["over_cap"]
 
     def test_timeout_returns_raw_unscanned_never_raises(
         self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
@@ -339,17 +404,17 @@ class TestHookSkipEvents:
 
     def test_skip_events_carry_monotonic_seq_across_slugs(self, manager: MemoryManager) -> None:
         manager.settings.hooks.max_output_chars = 100
-        with pytest.raises(ValueError):
-            dispatch_hook(
-                manager,
-                action="post_tool_call",
-                session=SESSION,
-                project=PROJECT,
-                agent=AGENT,
-                tool_name="bash",
-                output_text=TOOL_OUTPUT,
-                auto_compress=True,
-            )
+        over = dispatch_hook(
+            manager,
+            action="post_tool_call",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            tool_name="bash",
+            output_text=TOOL_OUTPUT,
+            auto_compress=True,
+        )
+        assert over["skip_reason"] == "over_cap"
         manager.settings.hooks.max_output_chars = 1_048_576
         result = dispatch_hook(
             manager,

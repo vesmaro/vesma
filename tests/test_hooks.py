@@ -395,41 +395,53 @@ class TestPostToolCall:
                 auto_compress=True,
             )
 
-    def test_over_cap_output_rejected_no_write(self, manager: MemoryManager) -> None:
-        """F3 (W3 review): hooks.max_output_chars rejects an oversized
-        output_text at the boundary BEFORE any write — even on an
-        auto_compress=off call (the harness learns the contract early)."""
+    def test_over_cap_output_skips_compression_not_scan(self, manager: MemoryManager) -> None:
+        """F3 (W3 review), re-ratified by ADR-0053 §Контролы B п.2
+        (challenge SE↔Sec): hooks.max_output_chars is a COMPRESSION cap —
+        an oversized output_text skips the compression (nothing reaches
+        ccr_store/FTS) but STILL takes the secret scan; the scanned text
+        returns in the response and the call does NOT fail."""
         manager.settings.hooks.max_output_chars = 500
         oversized = TOOL_OUTPUT + "x" * 5_000
 
-        with pytest.raises(ValueError, match=r"hooks\.max_output_chars"):
-            dispatch_hook(
-                manager,
-                action="post_tool_call",
-                session=SESSION,
-                project=PROJECT,
-                agent=AGENT,
-                tool_name="bash",
-                output_text=oversized,
-                auto_compress=True,
-            )
-        # The same payload is rejected with autocompression OFF too.
-        with pytest.raises(ValueError, match=r"hooks\.max_output_chars"):
-            dispatch_hook(
-                manager,
-                action="post_tool_call",
-                session=SESSION,
-                project=PROJECT,
-                agent=AGENT,
-                tool_name="bash",
-                output_text=oversized,
-            )
+        result = dispatch_hook(
+            manager,
+            action="post_tool_call",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            tool_name="bash",
+            output_text=oversized,
+            auto_compress=True,
+        )
+        assert result["compressed"] is False
+        assert result["skip_reason"] == "over_cap"
+        assert result["auto_compress"] is True
+        # the output WAS scanned — the unscanned mark is deliberately absent
+        assert "unscanned" not in result
+        assert "refused" not in result
+        # clean text: the scan echoes it unchanged
+        assert result["output_text"] == oversized
         cached = (
             manager.sqlite._get_conn()
             .execute("SELECT COUNT(*) AS n FROM ccr_cache")
             .fetchone()["n"]
         )
         assert cached == 0, "over-cap output must never reach the cache/FTS"
+
+        # The off-hook leg never consults the cap: compression is already
+        # off, the ratified raw passthrough envelope applies.
+        off = dispatch_hook(
+            manager,
+            action="post_tool_call",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            tool_name="bash",
+            output_text=oversized,
+        )
+        assert off["skip_reason"] == "compress_off"
+        assert off["unscanned"] is True
 
     def test_default_cap_allows_normal_output(self, manager: MemoryManager) -> None:
         """The default cap (1,048,576) does not trip on realistic output."""
@@ -586,11 +598,12 @@ class TestRestHooksRoute:
         assert resp.status_code == 422
         assert "tool_name" in resp.json()["detail"]
 
-    def test_over_cap_output_is_422_no_write(
+    def test_over_cap_output_is_scanned_not_rejected(
         self, rest_client: TestClient, manager: MemoryManager
     ) -> None:
-        """F3: the cap maps to 422 at the REST surface (context_rewrite
-        caps convention) and nothing is written."""
+        """F3 re-ratified (ADR-0053 §Контролы B п.2): the cap no longer
+        maps to 422 at the REST surface — the oversized payload is
+        scanned and answered (compression skipped), nothing is written."""
         manager.settings.hooks.max_output_chars = 500
         resp = rest_client.post(
             "/hooks/post_tool_call",
@@ -603,8 +616,11 @@ class TestRestHooksRoute:
                 "auto_compress": True,
             },
         )
-        assert resp.status_code == 422
-        assert "hooks.max_output_chars" in resp.json()["detail"]
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["skip_reason"] == "over_cap"
+        assert body["compressed"] is False
+        assert "unscanned" not in body
         cached = (
             manager.sqlite._get_conn()
             .execute("SELECT COUNT(*) AS n FROM ccr_cache")

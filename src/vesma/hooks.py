@@ -54,7 +54,8 @@ Configuration (``hooks.`` section, :class:`vesma.config.HooksConfig`):
 minimal by design — three knobs: ``hooks.auto_compress`` (default False;
 the per-call ``auto_compress`` argument overrides it per invocation),
 ``hooks.max_output_chars`` (default 1,048,576 chars — the post_tool_call
-size cap, W3 review F3) and ``hooks.post_tool_call_deadline_ms``
+COMPRESSION cap, W3 review F3 as re-ratified by ADR-0053: over-cap skips
+the compression, never the scan) and ``hooks.post_tool_call_deadline_ms``
 (default 300 — the ADR-0053 synchronous compression budget; 0 disables;
 the per-call ``deadline_ms`` argument overrides it per invocation). The
 read-only hooks need no enablement: they add no capability the server
@@ -387,15 +388,17 @@ def post_tool_call(
     ``VesmaSDK.remember`` call is strictly more controllable than an
     implicit write on every tool result. Flagged for ratification.
 
-    Size cap (W3 review F3): ``hooks.max_output_chars`` (default
-    1,048,576 chars — the context_rewrite caps convention) rejects an
-    oversized ``output_text`` at the hook boundary BEFORE any write
-    (``ValueError`` → 422 / MCP error dict); nothing reaches
-    ``ccr_store`` / FTS. The cap applies REGARDLESS of the
-    ``auto_compress`` resolution — the boundary rejects the payload
-    before the mode is even consulted (a 10 MB output is rejected on an
-    off-hook call too, so the harness learns the contract early). 0
-    disables.
+    Size cap (W3 review F3, as re-ratified by ADR-0053 §Контролы B п.2 —
+    the challenge SE↔Sec round): ``hooks.max_output_chars`` (default
+    1,048,576 chars — the context_rewrite caps convention) is a
+    COMPRESSION cap: an oversized ``output_text`` SKIPS the compression
+    (nothing reaches ``ccr_store`` / FTS) but STILL takes the secret
+    scan — the scanned (masked on a hit) text returns in ``output_text``
+    with ``skip_reason: 'over_cap'`` and the typed ledger events; a scan
+    refusal (refuse mode / scanner error) returns the refused shape with
+    NO content (fail-closed). The hook never rejects an oversized
+    payload; the cap is consulted only on the compression path (the
+    off-hook raw passthrough is unchanged). 0 disables.
 
     Synchronous budget + typed skips (ADR-0053 B1.2): the compress call
     runs under ``deadline_ms`` (per-call argument, else the
@@ -406,11 +409,13 @@ def post_tool_call(
     output passed un-intercepted and NOT secret-scanned) and the typed
     ``{skip_reason: 'timeout'}`` ledger event; the abandoned compress
     may still land in the background. Every other skip of the channel
-    is equally typed and loud: ``over_cap`` (before the boundary
-    rejection) and ``compress_off`` (raw unscanned passthrough carries
-    ``unscanned: true`` too). A raw passthrough with neither the mark
-    nor the event is forbidden — the fail-closed ledger semantics of
-    the ADR's «молчаливый fail-open не акцептируем».
+    is equally typed and loud: ``over_cap`` (compression skipped by the
+    size cap — the scan still runs, a masked issuance also writes
+    ``scan_masked``, a scan refusal issues no content) and
+    ``compress_off`` (raw unscanned passthrough carries ``unscanned:
+    true`` too). A raw passthrough with neither the mark nor the event
+    is forbidden — the fail-closed ledger semantics of the ADR's
+    «молчаливый fail-open не акцептируем».
     """
     _require_identity(session, project, agent)
     if not isinstance(tool_name, str) or not tool_name.strip():
@@ -423,33 +428,14 @@ def post_tool_call(
         or deadline_ms < 0
     ):
         raise ValueError("deadline_ms must be a non-negative number of milliseconds")
-    max_chars = mgr.settings.hooks.max_output_chars
-    if max_chars and len(output_text) > max_chars:
-        logger.warning(
-            "hooks.post_tool_call: output_text over cap (%d > %d) — rejected, "
-            "no write; session=%s project=%s agent=%s tool=%s",
-            len(output_text),
-            max_chars,
-            session,
-            project,
-            agent,
-            tool_name,
-        )
-        # ADR-0053 B1.2: the typed skip BEFORE the boundary rejection —
-        # the ledger must prove WHY nothing was intercepted (a skipped
-        # channel entry without its event is the forbidden silent
-        # fail-open).
-        mgr.record_codemode_skip_event(skip_reason="over_cap", verb=tool_name)
-        raise ValueError(
-            f"output_text exceeds hooks.max_output_chars ({len(output_text)} > {max_chars})"
-        )
-
-    # CodeMode wave 0 (M10b, A-6): pre-CCR output-size diagnostic — written
-    # AFTER the cap accepted the payload, BEFORE any compression decision,
-    # from THIS hooks boundary (the spec's пocadoчhoe mecto). Shadow-only:
-    # guarded by codemode.enabled inside the manager, fully non-fatal, and
-    # the returned envelope below is untouched (A-6: shadow never modifies
-    # answers).
+    # CodeMode wave 0 (M10b, A-6): pre-CCR output-size diagnostic — from
+    # THIS hooks boundary (the spec's пocadoчhoe mecto), BEFORE any
+    # compression decision. ADR-0053 B1.2-fix (challenge SE↔Sec): the
+    # cap no longer rejects — over-cap skips compression, never the
+    # scan — so EVERY payload crossing the boundary gets its size
+    # diagnostic. Shadow-only: guarded by codemode.enabled inside the
+    # manager, fully non-fatal, and the returned envelope below is
+    # untouched (A-6: shadow never modifies answers).
     mgr.record_post_tool_output_shadow(tool_name=tool_name, output_text=output_text)
 
     enabled = mgr.settings.hooks.auto_compress if auto_compress is None else auto_compress
@@ -482,6 +468,99 @@ def post_tool_call(
                 "NOT scanned (ADR-0053 unscanned mark)"
             ),
         }
+
+    # ADR-0053 (challenge SE↔Sec round 2, §Контролы B п.2, ratified):
+    # over-cap skips ONLY the compression, NEVER the scan. The cap is a
+    # COMPRESSION cap from here on: an oversized payload takes the secret
+    # scan and returns scanned text instead of being rejected (W3 F3's
+    # store protection survives — nothing reaches ccr_store/FTS; the
+    # ValueError rejection is gone). The off-hook path above never
+    # consults the cap: with compression off there is nothing for the
+    # cap to gate, and that path's ratified raw passthrough keeps its
+    # unscanned mark.
+    max_chars = mgr.settings.hooks.max_output_chars
+    if max_chars and len(output_text) > max_chars:
+        logger.warning(
+            "hooks.post_tool_call: output_text over cap (%d > %d) — compression "
+            "skipped, scan follows; session=%s project=%s agent=%s tool=%s",
+            len(output_text),
+            max_chars,
+            session,
+            project,
+            agent,
+            tool_name,
+        )
+        # The typed skip: compression was skipped because of the size —
+        # the ledger proves WHY (the forbidden thing is the SILENT skip).
+        mgr.record_codemode_skip_event(skip_reason="over_cap", verb=tool_name)
+        # The scan the ADR forbids skipping — the SAME issuance machinery
+        # every content-echoing channel uses: mask-and-continue on a hit,
+        # the refused shape (no content) on refuse mode / scanner error —
+        # fail-closed by construction (P1-b m5 lives inside scan_issuance).
+        scan = mgr.scan_issuance(output_text, context="hooks:post-tool-call-over-cap")
+        if scan.refused:
+            logger.warning(
+                "hooks.post_tool_call: over-cap output REFUSED by the secret scan "
+                "(%s) — no content issued; session=%s project=%s agent=%s tool=%s",
+                scan.reason,
+                session,
+                project,
+                agent,
+                tool_name,
+            )
+            return {
+                "hook": "post_tool_call",
+                "session": session,
+                "project": project,
+                "agent": agent,
+                "tool_name": tool_name,
+                "auto_compress": True,
+                "compressed": False,
+                "skip_reason": "over_cap",
+                "refused": True,
+                "reason": (
+                    "secret detected in tool output"
+                    if scan.reason == "secret detected"
+                    else scan.reason
+                ),
+                "redactions": scan.redactions,
+                "redacted_patterns": scan.redacted_patterns,
+                "note": (
+                    f"output_text over hooks.max_output_chars ({len(output_text)} > {max_chars})"
+                    " — compression skipped (ADR-0053: over-cap skips compression, never "
+                    "the scan); the secret scan REFUSED the output — no content issued "
+                    "(fail-closed)"
+                ),
+            }
+        if scan.redactions:
+            # mask-and-continue: the masked issuance journaled like every
+            # other masked issuance (the B1 reconciliation denominator).
+            mgr.record_codemode_skip_event(
+                skip_reason="scan_masked", verb=tool_name, scan_redactions=scan.redactions
+            )
+        scanned: dict[str, Any] = {
+            "hook": "post_tool_call",
+            "session": session,
+            "project": project,
+            "agent": agent,
+            "tool_name": tool_name,
+            "auto_compress": True,
+            "compressed": False,
+            "skip_reason": "over_cap",
+            # The SCANNED text is what may enter the window (masked on a
+            # hit). `unscanned` is deliberately NOT set — the output WAS
+            # scanned; the compression skip is carried by skip_reason.
+            "output_text": scan.text,
+            "note": (
+                f"output_text over hooks.max_output_chars ({len(output_text)} > {max_chars})"
+                " — compression skipped, NOT the scan (ADR-0053); scanned text returned "
+                "in output_text; no CCR row written"
+            ),
+        }
+        if scan.redactions:
+            scanned["redactions"] = scan.redactions
+            scanned["redacted_patterns"] = scan.redacted_patterns
+        return scanned
 
     # ADR-0053 B1.2: the synchronous budget. The compress runs on a
     # worker thread so an over-budget compress cannot stall the agent
