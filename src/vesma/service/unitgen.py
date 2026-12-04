@@ -191,9 +191,15 @@ def generate(
         ("ProtectHome", "read-only"),
         ("PrivateTmp", "yes"),
         ("PrivateDevices", "yes"),
-        ("ProtectKernelTunables", "yes"),
+        # ProtectKernelTunables / ProtectKernelLogs are deliberately ABSENT:
+        # either overmounts /proc and breaks the CodeMode sandbox's
+        # unprivileged bwrap procfs mount (kernel EPERM "too revealing";
+        # prod incident 2026-12-04, child_eof). Compensating controls: the
+        # unit is non-root with an empty CapabilityBoundingSet (writing
+        # /proc/sys/* or reading /proc/kmsg needs capabilities it lacks)
+        # and PrivateDevices (removes /dev/kmsg); tracked for the specs
+        # service-lifecycle canon.
         ("ProtectKernelModules", "yes"),
-        ("ProtectKernelLogs", "yes"),
         ("ProtectControlGroups", "yes"),
         ("RestrictSUIDSGID", "yes"),
         ("LockPersonality", "yes"),
@@ -369,9 +375,15 @@ def generate_system_unit(
         ("ProtectHome", "read-only"),
         ("PrivateTmp", "yes"),
         ("PrivateDevices", "yes"),
-        ("ProtectKernelTunables", "yes"),
+        # ProtectKernelTunables / ProtectKernelLogs are deliberately ABSENT:
+        # either overmounts /proc and breaks the CodeMode sandbox's
+        # unprivileged bwrap procfs mount (kernel EPERM "too revealing";
+        # prod incident 2026-12-04, child_eof). Compensating controls: the
+        # unit is non-root with an empty CapabilityBoundingSet (writing
+        # /proc/sys/* or reading /proc/kmsg needs capabilities it lacks)
+        # and PrivateDevices (removes /dev/kmsg); tracked for the specs
+        # service-lifecycle canon.
         ("ProtectKernelModules", "yes"),
-        ("ProtectKernelLogs", "yes"),
         ("ProtectControlGroups", "yes"),
         ("RestrictSUIDSGID", "yes"),
         ("LockPersonality", "yes"),
@@ -496,9 +508,15 @@ def generate_template_unit(
         ("ProtectHome", "read-only"),
         ("PrivateTmp", "yes"),
         ("PrivateDevices", "yes"),
-        ("ProtectKernelTunables", "yes"),
+        # ProtectKernelTunables / ProtectKernelLogs are deliberately ABSENT:
+        # either overmounts /proc and breaks the CodeMode sandbox's
+        # unprivileged bwrap procfs mount (kernel EPERM "too revealing";
+        # prod incident 2026-12-04, child_eof). Compensating controls: the
+        # unit is non-root with an empty CapabilityBoundingSet (writing
+        # /proc/sys/* or reading /proc/kmsg needs capabilities it lacks)
+        # and PrivateDevices (removes /dev/kmsg); tracked for the specs
+        # service-lifecycle canon.
         ("ProtectKernelModules", "yes"),
-        ("ProtectKernelLogs", "yes"),
         ("ProtectControlGroups", "yes"),
         ("RestrictSUIDSGID", "yes"),
         ("LockPersonality", "yes"),
