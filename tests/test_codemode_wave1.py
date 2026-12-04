@@ -42,6 +42,7 @@ from vesma.codemode_sandbox import (
     build_argv,
     build_scratch,
     classify_exit,
+    mask_mount_points,
     verify_runtime,
 )
 from vesma.codemode_stubs import (
@@ -254,6 +255,33 @@ class TestSandbox:
         )
         with pytest.raises(SandboxUnavailableError, match="bwrap_missing"):
             launch.resolved_bwrap()
+
+    def test_mask_mount_points_symlink_collapses_to_realpath(self, tmp_path: Path) -> None:
+        # Ostree layouts (the 2026-12-04 prod incident): /home is a symlink
+        # to /var/home, and bwrap REFUSES a tmpfs mount on a symlink
+        # destination ("Can't mount on symlink destination") — the naive
+        # two-candidate list killed the child before handshake. The symlink
+        # candidate must mount at its realpath target and collapse with the
+        # twin candidate into ONE tmpfs; missing candidates stay skipped.
+        real_home = tmp_path / "var_home"
+        real_home.mkdir()
+        home_link = tmp_path / "home"
+        home_link.symlink_to(real_home)
+        other = tmp_path / "var_tmp"
+        other.mkdir()
+        mounts = mask_mount_points(
+            (str(home_link), str(real_home), str(other), str(tmp_path / "missing"))
+        )
+        assert mounts == [str(real_home), str(other)]
+
+    def test_mask_mount_points_real_dirs_keep_order(self, tmp_path: Path) -> None:
+        # No symlinks: every existing candidate mounts itself, in order —
+        # the pre-incident behavior on plain (non-ostree) layouts.
+        first = tmp_path / "aaa"
+        first.mkdir()
+        second = tmp_path / "bbb"
+        second.mkdir()
+        assert mask_mount_points((str(first), str(second))) == [str(first), str(second)]
 
     def test_argv_construction(self, tmp_path: Path) -> None:
         scratch = build_scratch(None, "return 1;")
