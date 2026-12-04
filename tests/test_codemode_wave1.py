@@ -320,6 +320,12 @@ class TestSandbox:
             assert argv[argv.index("--tmpfs") + 1] in ("/tmp", "/var/tmp", "/home", "/var/home")
             # the runtime dir re-bound read-only after its prefix mask
             assert argv.count("--ro-bind") == 2
+            # positional invariant: runtime re-bind AFTER ALL tmpfs masks
+            # (last-occurrence comparison; list has no .rindex)
+            reversed_argv = argv[::-1]
+            last_tmpfs_mask = len(argv) - 1 - reversed_argv.index("--tmpfs")
+            last_ro_bind = len(argv) - 1 - reversed_argv.index("--ro-bind")
+            assert last_tmpfs_mask < last_ro_bind
             # the scratch is the ONLY rw bind
             assert argv.count("--bind") == 1
             # v8 memory cap
