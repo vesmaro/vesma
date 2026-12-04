@@ -515,6 +515,12 @@ main() {
         BUMP="${1#--}"; BUMP_SET=1 ;;
       --vesma-version)
         [[ $# -ge 2 ]] || die_usage "--vesma-version requires a x.y.z value"
+        # Format is validated AT PARSE TIME: a bad user-supplied value is a
+        # usage error (exit 2), not a late runtime failure. (vesma_source_
+        # version keeps its own check as defense-in-depth — that path also
+        # covers the pyproject-derived value, which is not user input.)
+        [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || \
+          die_usage "--vesma-version expects a x.y.z version (e.g. 6.16.0), got: '$2'"
         VESMA_VERSION_ARG="$2"; shift ;;
       --help|-h) usage; exit 0 ;;
       *) usage >&2; die_usage "unknown argument: $1" ;;
