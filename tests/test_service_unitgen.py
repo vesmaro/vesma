@@ -140,9 +140,11 @@ _HARDENING = {
     "ProtectHome": "read-only",
     "PrivateTmp": "yes",
     "PrivateDevices": "yes",
-    "ProtectKernelTunables": "yes",
+    # ProtectKernelTunables / ProtectKernelLogs deliberately ABSENT (the
+    # 2026-12-04 prod incident: either /proc overmount breaks the CodeMode
+    # sandbox's unprivileged bwrap procfs mount) — pinned by
+    # TestProcMaskersIncident below.
     "ProtectKernelModules": "yes",
-    "ProtectKernelLogs": "yes",
     "ProtectControlGroups": "yes",
     "RestrictSUIDSGID": "yes",
     "LockPersonality": "yes",
@@ -191,6 +193,83 @@ class TestHardening:
 
 
 # ── Path quoting for systemd parsing (paths with spaces) ─────────────
+# ── Prod incident 2026-12-04: the /proc-maskers vs the CodeMode sandbox ─
+
+
+def _generate_system() -> str:
+    return unitgen.generate_system_unit(
+        ENGINE_VENV,
+        RW_PATHS,
+        RO_PATHS,
+        config_path=Path("/etc/vesma/config.yaml"),
+        working_directory=Path("/var/lib/vesma"),
+    )
+
+
+def _generate_template() -> str:
+    return unitgen.generate_template_unit(
+        home=HOME,
+        engine_venv=ENGINE_VENV,
+        read_write_paths=RW_PATHS,
+        read_only_paths=RO_PATHS,
+    )
+
+
+class TestProcMaskersIncident:
+    """Prod incident 2026-12-04 (CodeMode sandbox child_eof): unprivileged
+    bwrap's procfs mount fails with EPERM when ANY /proc overmount exists
+    in the ancestor namespace — ProtectKernelTunables (ro-overmounts
+    /proc/sys) and ProtectKernelLogs (masks /proc/kmsg) both trip it, and
+    the kernel refuses the mount (not fixable at the bwrap level). Every
+    ENGINE-RUNNING unit therefore carries NEITHER directive; the
+    compensating posture stays pinned so the trim cannot grow silent
+    (writing /proc/sys/* or reading /proc/kmsg needs capabilities the
+    non-root unit with an empty CapabilityBoundingSet lacks; PrivateDevices
+    already removes /dev/kmsg). The MCP injector unit never runs the
+    engine and keeps its own ratified hardening block untouched.
+    """
+
+    @pytest.mark.parametrize(
+        ("what", "text"),
+        [
+            ("user supervisor", _generate()),
+            ("system supervisor", _generate_system()),
+            ("instance template", _generate_template()),
+        ],
+    )
+    def test_engine_units_never_mask_proc(self, what: str, text: str) -> None:
+        # Neither an active NOR a commented-out directive line — prose
+        # mentions inside the loud-absence explanation stay allowed (the
+        # MemoryDenyWriteExecute precedent above).
+        assert not re.search(r"^#?\s*ProtectKernelTunables\s*=", text, re.M), what
+        assert not re.search(r"^#?\s*ProtectKernelLogs\s*=", text, re.M), what
+        # The absence is loud, not accidental.
+        assert "deliberately ABSENT" in text, what
+
+    @pytest.mark.parametrize(
+        ("what", "text"),
+        [
+            ("user supervisor", _generate()),
+            ("system supervisor", _generate_system()),
+            ("instance template", _generate_template()),
+        ],
+    )
+    def test_engine_units_keep_the_compensating_block(self, what: str, text: str) -> None:
+        """No over-trimming: the rest of the hardening block survives."""
+        active, _ = unitgen.parse_unit(text)
+        for directive in (
+            "ProtectKernelModules",
+            "ProtectControlGroups",
+            "CapabilityBoundingSet",
+            "PrivateDevices",
+            "NoNewPrivileges",
+        ):
+            assert directive in active, f"{what}: {directive}"
+
+    def test_system_unit_is_non_root(self) -> None:
+        active, _ = unitgen.parse_unit(_generate_system())
+        assert active.get("User") == unitgen.SYSTEM_USER
+        assert active.get("Group") == unitgen.SYSTEM_GROUP
 
 
 class TestPathQuoting:
@@ -269,9 +348,18 @@ class TestSpecsExampleParity:
         # Same *kind* of commented markers (Tier B filter, no ExecStop).
         assert "SystemCallFilter" in example_commented
         assert "SystemCallFilter" in ours_commented
-        assert set(example_active) == set(ours_active) | {"Documentation"} or set(
-            example_active
-        ) == set(ours_active)
+        # Directive-set parity. TEMPORARY exception (specs canon sync
+        # pending): the example side may still carry ProtectKernelTunables/
+        # ProtectKernelLogs — the generator deliberately dropped both (prod
+        # incident 2026-12-04: either /proc overmount breaks the CodeMode
+        # sandbox's unprivileged bwrap procfs mount). No other delta, and
+        # NO extra directive on OUR side, is allowed.
+        assert set(ours_active) - set(example_active) == set()
+        assert set(example_active) - set(ours_active) <= {
+            "Documentation",
+            "ProtectKernelTunables",
+            "ProtectKernelLogs",
+        }
         # Section structure identical.
         for section in ("[Unit]", "[Service]", "[Install]"):
             assert section in example_text and section in _generate()
