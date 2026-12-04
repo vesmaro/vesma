@@ -22,8 +22,8 @@
 #   --check (default)  read-only drift report against an existing clone
 #                      (--marketplace-clone <path>; ZCode's live clone is
 #                      fine — read-only use). Writes nothing outside a temp
-#                      build dir under $HOME. ALWAYS exits 0 with an
-#                      explicit "IN SYNC" or "DRIFT: ..." summary.
+#                      build dir under $HOME. A completed drift report exits 0
+#                      (IN SYNC or DRIFT); build/verification failures exit 1.
 #   --publish          full sync + version bump + commit + push + push
 #                      verification. The marketplace repo is cloned FRESH
 #                      into a throwaway dir under $HOME — ZCode's own live
@@ -79,9 +79,10 @@ PUBLISH_TMPROOT=""
 # Small helpers
 # ---------------------------------------------------------------------------
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+die_usage() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 
 usage() {
-  sed -n '2,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,47p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 log_file_open() {
@@ -104,9 +105,9 @@ bump_version() {
   [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not a x.y.z version: '$ver'"
   IFS='.' read -r ma mi pa <<< "$ver"
   case "$mode" in
-    minor) printf '%s.%s.0' "$ma" "$((mi + 1))" ;;
-    patch) printf '%s.%s.%s' "$ma" "$mi" "$((pa + 1))" ;;
-    *) die "internal: bad bump mode '$mode'" ;;
+    minor) printf '%s.%s.0' "$ma" "$((10#$mi + 1))" ;;
+    patch) printf '%s.%s.%s' "$ma" "$mi" "$((10#$pa + 1))" ;;
+    *) die_usage "internal: bad bump mode '$mode'" ;;
   esac
 }
 
@@ -142,13 +143,20 @@ build_skills() {
   STEMS=()
   for f in "${files[@]}"; do
     stem="$(basename "$f" .md)"
+    # UMBRELLA-SHADOW GUARD: the market-owned umbrella connector skill
+    # skills/vesma/ has NO repo counterpart — a repo file whose stem equals
+    # the plugin name would pass the frontmatter collision gate and
+    # silently overwrite it on sync.
+    [[ "$stem" != "$PLUGIN_NAME" ]] || \
+      die "repo skill '${stem}.md' would shadow the market-owned umbrella skill 'skills/${PLUGIN_NAME}/' — rename it"
     mkdir -p "$BUILD_DIR/skills/$stem"
     cp "$f" "$BUILD_DIR/skills/$stem/SKILL.md"
 
     # PINNED INVARIANT: the YAML frontmatter delimiter must be the first
     # line — exactly "---". (Known bug pattern: integration stamps inserted
     # BEFORE the frontmatter break zcode skill parsing.)
-    IFS= read -r first < "$BUILD_DIR/skills/$stem/SKILL.md"
+    IFS= read -r first < "$BUILD_DIR/skills/$stem/SKILL.md" || \
+      die "empty built skill file: $stem"
     [[ "$first" == "---" ]] || \
       die "frontmatter invariant violated: $stem/SKILL.md does not start with '---' (first line: '$first')"
 
@@ -170,7 +178,7 @@ build_skills() {
 # bump can never reformat unrelated content).
 # ---------------------------------------------------------------------------
 market_plugin_version() { # $1 = clone root -> prints marketplace version
-  python3 - "$1/$MARKETPLACE_JSON" "$PLUGIN_NAME" <<'PY'
+  python3 -I - "$1/$MARKETPLACE_JSON" "$PLUGIN_NAME" <<'PY'
 import json, sys
 path, name = sys.argv[1], sys.argv[2]
 d = json.load(open(path, encoding="utf-8"))
@@ -186,7 +194,7 @@ PY
 }
 
 plugin_json_version() { # $1 = clone root -> prints plugin.json version
-  python3 - "$1/$PLUGIN_JSON" <<'PY'
+  python3 -I - "$1/$PLUGIN_JSON" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 v = d.get("version")
@@ -197,7 +205,7 @@ PY
 }
 
 set_plugin_versions() { # $1 = clone root, $2 = new version (writes BOTH files)
-  python3 - "$1" "$MARKETPLACE_JSON" "$PLUGIN_JSON" "$PLUGIN_NAME" "$2" <<'PY'
+  python3 -I - "$1" "$MARKETPLACE_JSON" "$PLUGIN_JSON" "$PLUGIN_NAME" "$2" <<'PY'
 import json, sys
 root, mj, pj, name, ver = sys.argv[1:6]
 
@@ -324,7 +332,7 @@ validate_clone() { # $1 = clone root
 # Modes
 # ---------------------------------------------------------------------------
 run_check() {
-  [[ -n "$CLONE_ARG" ]] || die "--check requires --marketplace-clone <path> (read-only use; ZCode's live clone is fine)"
+  [[ -n "$CLONE_ARG" ]] || die_usage "--check requires --marketplace-clone <path> (read-only use; ZCode's live clone is fine)"
   validate_clone "$CLONE_ARG"
 
   echo "== zcode plugin drift check (read-only) =="
@@ -339,7 +347,7 @@ run_check() {
 }
 
 run_publish() {
-  [[ -z "$CLONE_ARG" ]] || die "--marketplace-clone is only valid with --check; --publish ALWAYS clones the marketplace repo fresh (ZCode's live clone is never touched)"
+  [[ -z "$CLONE_ARG" ]] || die_usage "--marketplace-clone is only valid with --check; --publish ALWAYS clones the marketplace repo fresh (ZCode's live clone is never touched)"
 
   # DIRTY-TREE GUARD (TL gate): publish builds from the CURRENT worktree
   # state, so uncommitted changes under the skills source would publish
@@ -349,8 +357,19 @@ run_publish() {
   # legitimate.)
   git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1 || \
     die "publish requires a git checkout of the vesma repo ($REPO_ROOT is not a git worktree)"
-  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- "$SKILLS_SRC")" ]]; then
-    die "uncommitted changes under $SKILLS_SRC — publish from a clean, merged checkout (the published bytes must exist on main)"
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- "$SKILLS_SRC" "$PYPROJECT")" ]]; then
+    die "uncommitted changes under $SKILLS_SRC or in pyproject.toml — publish from a clean, merged checkout (the published bytes must exist on main; the commit message is stamped from pyproject.toml)"
+  fi
+
+  # Publish provenance: the exact vesma HEAD this build came from (echoed in
+  # the summary), and a NON-fatal warning when publishing off main (release
+  # canon says merged main; a feature-branch publish is possible but must be
+  # a conscious choice).
+  local vesma_head vesma_branch
+  vesma_head="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+  vesma_branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD)"
+  if [[ "$vesma_branch" != "main" ]]; then
+    echo "WARNING: publishing from branch '$vesma_branch' (not main) — release canon says merged main; continuing"
   fi
 
   # Fresh clone under $HOME — never /tmp, never ZCode's live clone.
@@ -378,11 +397,12 @@ run_publish() {
   new_ver="$(bump_version "$old_ver" "$BUMP")"
   src_ver="$(vesma_source_version)"
 
-  # Sync: copy ONLY the changed repo skills; market-owned dirs survive.
+  # Sync: copy ONLY the changed repo skills; market-owned dirs survive
+  # (--delete is scoped to the per-stem mirror, never the whole tree).
   local added=() changed=()
   for stem in "${SYNC_STEMS[@]}"; do
     mkdir -p "$clone/$SKILLS_IN_MARKET/$stem"
-    rsync -a "$BUILD_DIR/skills/$stem/" "$clone/$SKILLS_IN_MARKET/$stem/"
+    rsync -a --delete "$BUILD_DIR/skills/$stem/" "$clone/$SKILLS_IN_MARKET/$stem/"
     if [[ "${S_STATUS[$stem]}" == "missing" ]]; then added+=("$stem"); else changed+=("$stem"); fi
     echo "synced (${S_STATUS[$stem]}): $stem"
   done
@@ -421,6 +441,7 @@ run_publish() {
   [[ -n "$body" ]] || body="- skills: no content changes (version bump only)"$'\n'
   git -C "$clone" \
     -c user.name="$AUTHOR_NAME" -c user.email="$AUTHOR_EMAIL" \
+    -c core.hooksPath=/dev/null \
     commit --author="$AUTHOR_ID" \
     -m "chore(vesma): release plugin $new_ver — skills sync from vesma $src_ver" \
     -m "$body" >/dev/null
@@ -434,7 +455,28 @@ run_publish() {
   # Push: ONE attempt, no retry loop. Credentials are never printed/stored;
   # GIT_TERMINAL_PROMPT=0 forbids interactive credential prompts.
   if ! GIT_TERMINAL_PROMPT=0 git -C "$clone" push origin "$MARKET_BRANCH"; then
-    die "git push failed. If this is an authentication failure: publishing the marketplace repo belongs to the GWS (Git Workflow Specialist) release channel — hand the prepared commit over, do NOT retry ad hoc. This script stores no credentials."
+    # The EXIT trap would delete the fresh clone WITH the prepared commit —
+    # preserve it first so the GWS release channel can hand it over.
+    # mktemp -d + a fixed child name is unique BY CONSTRUCTION: a date-based
+    # name collides within one second, and mv into the existing dir would
+    # NEST the throwaway root inside the previous preserved dir (wrong path
+    # in the failure message).
+    local preserved_root kept_root
+    preserved_root="$(mktemp -d "$HOME/vesma-plugin-failed.XXXXXXXX")" || {
+      kept_root="$PUBLISH_TMPROOT"
+      PUBLISH_TMPROOT="" # the trap must delete NOTHING
+      die "git push failed AND creating the preservation dir failed — the prepared commit is KEPT (not auto-deleted) at the throwaway root $kept_root; hand it to the GWS (Git Workflow Specialist) release channel, then remove that directory manually. This script stores no credentials."
+    }
+    if mv "$PUBLISH_TMPROOT" "$preserved_root/clone"; then
+      PUBLISH_TMPROOT="" # the trap must delete NOTHING
+      die "git push failed. If this is an authentication failure: publishing the marketplace repo belongs to the GWS (Git Workflow Specialist) release channel — the prepared commit is PRESERVED at $preserved_root/clone (clone with commit; hand it over there), do NOT retry ad hoc. This script stores no credentials."
+    fi
+    kept_root="$PUBLISH_TMPROOT"
+    PUBLISH_TMPROOT="" # the trap must delete NOTHING
+    if ! rmdir "$preserved_root" 2>/dev/null; then
+      echo "WARNING: leftover empty preservation dir: $preserved_root (remove manually)"
+    fi
+    die "git push failed AND preserving the prepared clone failed — it is KEPT (not auto-deleted) at the throwaway root $kept_root; hand it to the GWS (Git Workflow Specialist) release channel, then remove that directory manually. This script stores no credentials."
   fi
 
   # VERIFY the push landed: origin/main sha must equal local HEAD sha.
@@ -450,6 +492,7 @@ run_publish() {
   echo "skills synced: ${#SYNC_STEMS[@]} (added: ${added[*]:-none}; changed: ${changed[*]:-none}; unchanged: $IDENTICALS)"
   echo "market-owned, kept: ${MARKET_OWNED[*]:-<none>}"
   echo "commit: $(git -C "$clone" rev-parse HEAD) ($AUTHOR_ID)"
+  echo "vesma HEAD: $vesma_head"
   echo "push: verified — origin/$MARKET_BRANCH == local HEAD"
   echo "note: ZCode clients pick up the new plugin version on their next marketplace refresh."
 }
@@ -463,18 +506,24 @@ main() {
       --check) MODE="check" ;;
       --publish) MODE="publish" ;;
       --marketplace-clone)
-        [[ $# -ge 2 ]] || die "--marketplace-clone requires a path"
+        [[ $# -ge 2 ]] || die_usage "--marketplace-clone requires a path"
         CLONE_ARG="$2"; shift ;;
       --minor|--patch)
         if [[ -n "${BUMP_SET:-}" && "$BUMP" != "${1#--}" ]]; then
-          die "--minor and --patch are mutually exclusive"
+          die_usage "--minor and --patch are mutually exclusive"
         fi
         BUMP="${1#--}"; BUMP_SET=1 ;;
       --vesma-version)
-        [[ $# -ge 2 ]] || die "--vesma-version requires a x.y.z value"
+        [[ $# -ge 2 ]] || die_usage "--vesma-version requires a x.y.z value"
+        # Format is validated AT PARSE TIME: a bad user-supplied value is a
+        # usage error (exit 2), not a late runtime failure. (vesma_source_
+        # version keeps its own check as defense-in-depth — that path also
+        # covers the pyproject-derived value, which is not user input.)
+        [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || \
+          die_usage "--vesma-version expects a x.y.z version (e.g. 6.16.0), got: '$2'"
         VESMA_VERSION_ARG="$2"; shift ;;
       --help|-h) usage; exit 0 ;;
-      *) usage >&2; die "unknown argument: $1" ;;
+      *) usage >&2; die_usage "unknown argument: $1" ;;
     esac
     shift
   done
@@ -482,6 +531,8 @@ main() {
 
   require_deps
   [[ -d "$SKILLS_SRC" ]] || die "skills source dir not found: $SKILLS_SRC"
+  # The log captures all git stderr — keep it private (0600 via tee + umask).
+  umask 077
   log_file_open
 
   echo "== publish-plugin: mode=$MODE bump=$BUMP =="
