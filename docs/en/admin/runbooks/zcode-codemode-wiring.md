@@ -1,0 +1,178 @@
+# Runbook: CodeMode harness wiring (zcode)
+
+**🌐 Language / Язык:** English · [Русский](../../../ru/admin/runbooks/zcode-codemode-wiring.md)
+
+Architecture: [ADR-0053](../../../project/adr/0053-codemode-trust-boundary-output-interception.md)
+(direction B, wave B1/B2) · Token channel: [ADR-0052](../../../project/adr/0052-seamless-harness-mcp-token-injector.md) ·
+Server side: `POST /signals/turn-usage` (`src/vesma/api/main.py`), `POST /hooks/post_tool_call`
+(`src/vesma/hooks.py`) · Assets: `contrib/zcode-hooks/`
+
+## What this is
+
+Two stdlib-only hook scripts that connect the zcode harness to the vesma
+CodeMode plane. They are REPO ASSETS: this wave ships them in
+`contrib/zcode-hooks/`; NOTHING in the prod harness config is changed by the
+repo wave — the owner applies the snippet below (and copies the scripts to a
+stable path first).
+
+| Script | zcode event | Calls | Effect |
+|---|---|---|---|
+| `vesma-turn-usage-sender.py` | `Stop` | `POST /signals/turn-usage` | Per-turn usage money rows + shadow coverage (B2 plane: `codemode-shadow-v1` gets fed in prod) |
+| `vesma-posttooluse-ccr.py` | `PostToolUse` | `POST /hooks/post_tool_call` | Secret-scan + CCR compression of raw tool output; the marker-headed `compressed_text` returns to the context as `additionalContext` (B1 plane) |
+
+Both scripts are **fail-open by contract** (ADR-0053 §B controls): any
+failure — missing payload, unreadable rollout, dead core, timeout — exits 0
+silently (the wrapper prints nothing, which the harness treats as an empty
+successful hook answer). The agent turn is never blocked or failed by
+telemetry. Skips stay loud SERVER-side: typed skip events + the channel
+reconciliation (n↔m) live in the core, not in the hooks.
+
+## The contract (what the scripts rely on)
+
+- **Batch shape** — `TurnUsageSignalIn` (`src/vesma/api/main.py`):
+  `harness_id` (`"zcode"`), `session`, optional `project`/`agent`, `turns`
+  1..500; each turn: `turn_id` (≤128), `ts` (epoch SECONDS), `model`,
+  `status` (`completed`), summed `input`/`cached_read`/`cached_write`/
+  `output`, `reasoning=0`, `requests` (the number of model requests in the
+  turn). The sender groups the session's rollout requests by `turnId`.
+- **Money dedup is server-side** — the unique index
+  `(harness_id, session, turn_id)` absorbs replays: the 202 body is
+  `{"accepted": N, "deduped": M}`. **Coverage dedup is NOT server-side** —
+  `record_codemode_coverage` is a plain INSERT, so a replayed signal would
+  duplicate coverage rows. The sender therefore keeps a per-session LEDGER
+  of already-sent turn ids (tmpfs: `$XDG_RUNTIME_DIR/vesma-turn-usage/`,
+  fallback `/dev/shm/`) and only POSTs turns missing from it. Ledger loss is
+  survivable (the money plane dedups); its only cost is one coverage dup.
+- **CCR envelope** — the wrapper takes `compressed_text` from the hook
+  response and prints one HookJSONOutput:
+  `{"hookSpecificOutput": {"hookEventName": "PostToolUse",
+  "additionalContext": <compressed_text>}}`. The B0 spike verdict: hook
+  output is APPEND-ONLY (native output substitution is a later B1 design
+  item); >10K symbols are moved to the artifact store by the harness itself.
+- **Deadline** — the wrapper enforces its own 10 s deadline (overridable);
+  a timeout returns an EMPTY successful answer, never a stalled turn.
+
+## Auth channel
+
+- Default local deployment (`api.auth_enabled=false`, loopback bind): the
+  REST endpoints need no credentials; the `Authorization` header, if sent,
+  is ignored.
+- Both scripts attach `Authorization: Bearer <token>` read from the
+  canonical ADR-0052 agent-token file (`~/.secrets/vesma_zcode_agent_token`,
+  0600) when that file exists. The token is never logged, never echoed, and
+  never stored by the scripts.
+- Honest note: the agent token is the `/mcp` plane credential. If
+  `api.auth_enabled=true` (multi-principal), the REST plane admits `mnk_`
+  API tokens (ADR-0014 direct-bearer path) — under that posture point
+  `VESMA_AGENT_TOKEN_FILE` at an `mnk_` token file for these hooks.
+
+## Activate
+
+```sh
+# 0. Core up: vesma serve (REST 127.0.0.1:8787), vitals.enabled=true,
+#    codemode.enabled=true (prod default — the shadow gate).
+# 1. Copy the assets OUT of the repo checkout to a stable path
+#    (repo worktrees move on every update; do not wire checkout paths):
+install -m 755 contrib/zcode-hooks/vesma-turn-usage-sender.py \
+  contrib/zcode-hooks/vesma-posttooluse-ccr.py ~/.local/share/vesma/zcode-hooks/
+# 2. Merge the hooks fragment into ~/.zcode/cli/config.json (below).
+# 3. START A NEW zcode SESSION — the config is read at session start;
+#    a live session does not pick the hooks up (hot-reload does not
+#    apply to the hooks key).
+```
+
+The fragment (merge into the existing `hooks` key; `events.PostToolUse` is a
+LIST — add this entry alongside any existing ones, do not replace them):
+
+```json
+{
+  "hooks": {
+    "enabled": true,
+    "events": {
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/home/USER/.local/share/vesma/zcode-hooks/vesma-turn-usage-sender.py",
+              "timeout": 15
+            }
+          ]
+        }
+      ],
+      "PostToolUse": [
+        {
+          "matcher": "*",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/home/USER/.local/share/vesma/zcode-hooks/vesma-posttooluse-ccr.py",
+              "timeout": 12
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+Substitute the real home path in both `command` values. `timeout` is the
+harness-side runner budget — keep it ABOVE each script's internal deadline
+(10 s for the wrapper; 5 s HTTP for the sender) so the script's own
+fail-open answer always wins the race.
+
+## Verify the channel
+
+```sh
+# 1. Core alive (no auth needed on the default loopback bind):
+curl -s http://127.0.0.1:8787/health
+# 2. After one live turn in a WIRED session — money rows landed:
+#    turn_usage rows with harness_id='zcode' (sidecar metrics.sqlite),
+#    and codemode_coverage rows for the same turn_ids (the B2 plane fed).
+# 3. The wrapper: context shows the [compressed: hash, N→M] marker text
+#    after big tool outputs; the CCR store holds the originals.
+# 4. Sender skips are visible (opt-in): set VESMA_TURN_USAGE_LOG to a
+#    writable path — failures append content-free one-liners there.
+```
+
+## Roll back
+
+1. Remove the `Stop` and `PostToolUse` entries from the hooks fragment
+   (keep any pre-existing entries) and start a new session.
+2. Nothing else persists: the ledger is runtime tmpfs state and can be
+   deleted or just left to vanish on reboot; the scripts hold no other
+   state.
+
+## Env knobs (both scripts)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VESMA_API_URL` | `http://127.0.0.1:8787` | Core REST base |
+| `VESMA_AGENT_TOKEN_FILE` | `~/.secrets/vesma_zcode_agent_token` | Bearer source (ADR-0052 pattern) |
+| `VESMA_ZCODE_ROLLOUT_DIR` | `~/.zcode/cli/rollout` | model-I/O JSONL root (sender) |
+| `VESMA_TURN_USAGE_LEDGER_DIR` | `$XDG_RUNTIME_DIR/vesma-turn-usage`, fallback `/dev/shm/...` | sender dedup ledger |
+| `VESMA_TURN_USAGE_LOG` | unset = no log file | failure-only, content-free lines (capped at 200) |
+| `VESMA_TURN_USAGE_HTTP_TIMEOUT_S` | `5` | sender HTTP timeout |
+| `VESMA_POSTTOOLUSE_TIMEOUT_S` | `10` | wrapper whole-hook deadline |
+
+## Troubleshooting
+
+- **No coverage rows after a live turn** — check the shadow gate
+  (`codemode.enabled`, prod default on) and the metrics plane
+  (`vitals.enabled`; a disabled plane answers 503 to the sender, which
+  fail-opens silently), then the sender's ledger: a turn id already in the
+  ledger is never re-POSTed (delete the ledger file to force a replay — the
+  money plane dedups, the coverage INSERT duplicates, so do it knowingly).
+- **422 from the wrapper** — `output_text` over `hooks.max_output_chars`
+  (default 1 MiB): the boundary refuses oversized payloads; per ADR-0053
+  over-cap skips compression, NOT the scan — that typed skip is the
+  server-side behavior the channel reconciliation counts.
+- **429** — the per-harness rate cap (120 signals/min) fired; a healthy
+  Stop cadence is orders of magnitude below it.
+- **Hooks never fire** — the hooks key is read at session start: start a
+  NEW session; verify the fragment merged into `hooks.events` (entries are
+  lists; a duplicate replace of an existing entry loses the neighbor hook).
+- **Subagent sessions** — Stop events for subagent session ids are handled
+  the same way (their rollouts exist per session); a missing rollout file
+  is a silent no-op.
