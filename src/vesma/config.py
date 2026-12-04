@@ -540,7 +540,8 @@ class CCRConfig(BaseModel):
 
     enabled: bool = True
     # Cache entries older than this are eligible for cleanup (days).
-    ttl_days: int = Field(default=7, ge=1, le=365)
+    # B1.0 (ADR-0053): default 30 — owner-ratified 2026-12-04 (was 7).
+    ttl_days: int = Field(default=30, ge=1, le=365)
     # LRU eviction kicks in when the entry count exceeds this.
     max_entries: int = Field(default=10000, ge=100, le=1_000_000)
     # Content shorter than this (chars) is returned as-is — not cached,

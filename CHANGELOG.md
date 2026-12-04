@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **B1.0 CCR retention + retrieve-journaling pin suite** (`tests/test_ccr_retention_b10.py`) — pins the retention contract around the ratified TTL change: the default `ttl_days` is 30 (config pin + `ccr_stats` wiring); TTL boundary legs — an entry aged 29 days survives a cleanup pass, an entry aged 31 days is swept by the background cleanup tick itself (`_maybe_run_ccr_cleanup` → `ccr_cleanup`), and the tick journals its `ccr.cleanup` verb row; marker byte-stability — the `[compressed: ...]` marker is a persisted byte-stable data format, so TTL cleanup deletes expired rows and never rewrites a surviving entry's stored original or minted marker bytes (markers carry no TTL field); retrieve journaling pinned as-is: every MCP `vesma_retrieve` call lands in `verb_metrics` (`surface='mcp'`), a refuse-on-secret issuance (`ccr.retrieve_refuse_on_secret`) still journals the call and logs the explicit `CCR issuance refused` line while issuing no content (output masking itself stays pinned by `tests/test_retrieve_scan.py`).
+
+### Changed
+
+- **CCR store default TTL 7 → 30 days** (`src/vesma/config.py` `CCRConfig.ttl_days`; docs `docs/en/architecture/overview.md`, `docs/ru/architecture/overview.md`, README) — owner-ratified 2026-12-04 (ADR-0053 wave B1/B2, slice B1.0): cached originals stay redeemable for 30 days by default; the cleanup tick cadence is unchanged (`ccr_cleanup_interval_sec` default 1200s) and `ttl_days` remains operator-overridable (1–365).
+
 ## [6.16.1] — 2026-12-04
 
 ### Fixed

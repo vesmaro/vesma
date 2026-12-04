@@ -211,7 +211,7 @@ control surfaces, and a storage layer you can read with your own eyes.
 | 🧠 | **Per-agent recall** | A focused recall surface scoped to each agent's project context |
 | ⚙️ | **Policy engine** | Schedule and trigger automation over the memory store |
 | 🧹 | **Context filter** | Five-stage noise stripper for logs / stdout before anything hits a model |
-| 🗜️ | **Reversible compression (CCR)** | Compress large content with zero data loss — originals cached in SQLite, retrievable via hash marker |
+| 🗜️ | **Reversible compression (CCR)** | Compress large content with zero data loss — originals cached in SQLite, retrievable via hash marker. CCR store TTL: 30 days (owner-ratified 2026-12-04), retrieve journaled via verb_metrics |
 | 🧷 | **CacheAligner** | Relocate dynamic content (timestamps, UUIDs, session ids, tokens) to the tail so provider KV caches (Anthropic `cache_control`, OpenAI prefix caching) hit across requests |
 | 🪶 | **Output token reduction** | Optional `verbosity` / `effort` params on `vesma_add` / `vesma_search` / `vesma_recall_context` (MCP tool names — unchanged wire contract) steer the caller's output style — backward compatible, defaults are a no-op |
 | 📂 | **Path-scoped rules** | Ingest project rules and apply them by file path |

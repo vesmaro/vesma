@@ -158,7 +158,7 @@ FTS5 is kept in sync via `AFTER INSERT/DELETE/UPDATE` triggers — no applicatio
 
 | Mechanism | Default | When it runs |
 |-----------|---------|--------------|
-| TTL expiry | 7 days | `ccr_cleanup()` — runs automatically from the background processor on its own interval (T3), or via the CLI |
+| TTL expiry | 30 days (owner-ratified 2026-12-04) | `ccr_cleanup()` — runs automatically from the background processor on its own interval (T3), or via the CLI |
 | LRU eviction | 10000 entries | Opportunistic, on every `compress` call |
 
 Since T3 (v2.9.0), `ccr_cleanup()` is invoked from `_processor_loop` on its own interval (`ccr_cleanup_interval_sec`, default 1200s = 20 min) — not on every processor cycle, to avoid scanning the cache table every `interval_sec`. It is guarded by `ccr.enabled` and wrapped in a try/except so a cleanup failure never crashes the processor loop.
@@ -168,7 +168,7 @@ Since T3 (v2.9.0), `ccr_cleanup()` is invoked from `_processor_loop` on its own 
 ```yaml
 ccr:
   enabled: true                    # master switch
-  ttl_days: 7                      # cache entry lifetime
+  ttl_days: 30                     # cache entry lifetime (owner-ratified 2026-12-04)
   max_entries: 10000               # LRU eviction threshold
   min_size_chars: 500              # below this, content is returned as-is
   snippet_count: 5                 # snippets returned by retrieve(query=...)
