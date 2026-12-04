@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **server-version drift hint in `vesma-core.md`** — the umbrella workflow skill now tells the agent what to do on the one-time `vesma server updated: X → Y` line in a tool response: report to the owner that the server version changed and the installed zcode plugin may lag behind it, and suggest updating the plugin via ZCode Settings → Plugin Management (vesma → update) with a session restart afterwards — no automatic updating, there is no such mechanism, and self-modifying plugin state is out of bounds.
 
+### Fixed
+
+- **CodeMode sandbox: mask candidates resolve to their realpath before the bwrap tmpfs mounts** — on ostree layouts (Fedora atomic images) `/home` is a symlink to `/var/home`, and bubblewrap refuses to mount on a symlink destination (`Can't mount on symlink destination /home`): the child died before the protocol handshake and every `vesma_code` run answered `sandbox_missing` with `child_eof`, while the pre-fix battery stayed green (its dev container has a real `/home` directory). `mask_mount_points` now mounts symlinked candidates at their realpath target and dedupes by realpath, so `/home` and `/var/home` collapse into one tmpfs that hides both paths; real-directory layouts keep the pre-fix behavior byte-for-byte (pin tests: symlink collapse + order preservation).
+
 ## [6.15.0] — 2026-12-03
 
 ### Added

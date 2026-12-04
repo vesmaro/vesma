@@ -41,12 +41,14 @@ and what recovery looks like per failure class.
 - **Anything needing network egress or filesystem access outside the
   sandbox** — the cage has zero network, a constructed empty
   environment, and a throwaway scratch tree; there are no
-  delete-class operations. Surfaces that cannot fit code mode
-  (`vesma_ingest_url`, `vesma_export` / `vesma_import`,
-  `vesma_watch_start` / `vesma_watch_stop`, `vesma_reprocess`,
-  `vesma_delete_graph_project`, the internal `vesma_hooks` /
-  `vesma_assemble_context` / `vesma_context_rewrite` contour) never
-  appear in the sandbox API at all — call them directly.
+  delete-class operations. The sandbox surface is exactly the 21
+  stubbed verbs of the sandbox API (14 read + 7 mutation) — anything
+  not listed there is direct-call only; surfaces that cannot fit
+  code mode, e.g. `vesma_ingest_url`, `vesma_export` /
+  `vesma_import`, `vesma_watch_start` / `vesma_watch_stop`,
+  `vesma_reprocess`, `vesma_delete_graph_project`, the internal
+  `vesma_hooks` / `vesma_assemble_context` / `vesma_context_rewrite`
+  contour, never appear in the sandbox API at all.
 - **Guidance that belongs to plain memory-ops** — the lifecycle rules
   (recall gates, tag contract, checkpoints) live in `vesma-core`;
   CodeMode changes the transport, not the discipline.
