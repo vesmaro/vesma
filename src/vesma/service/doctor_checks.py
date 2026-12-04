@@ -825,9 +825,12 @@ _HARDENING_DIRECTIVES = (
     "ProtectHome",
     "PrivateTmp",
     "PrivateDevices",
-    "ProtectKernelTunables",
+    # ProtectKernelTunables / ProtectKernelLogs are deliberately ABSENT:
+    # the generator stopped emitting them (they overmount /proc and break
+    # the CodeMode sandbox's unprivileged bwrap procfs mount — prod
+    # incident 2026-12-04, child_eof); compensating controls live in the
+    # unit itself (non-root, empty CapabilityBoundingSet, PrivateDevices).
     "ProtectKernelModules",
-    "ProtectKernelLogs",
     "ProtectControlGroups",
     "RestrictSUIDSGID",
     "LockPersonality",
