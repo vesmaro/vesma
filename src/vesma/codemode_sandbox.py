@@ -423,6 +423,7 @@ __all__ = [
     "file_sha256",
     "find_bwrap",
     "kill_tree",
+    "mask_mount_points",
     "start_sandbox",
     "verify_runtime",
 ]
