@@ -39,6 +39,7 @@ import os
 import shutil
 import tempfile
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -65,6 +66,32 @@ _MASK_CANDIDATES: Final[tuple[str, ...]] = (
 
 #: The bwrap binary candidates (PATH order, first hit wins).
 _BWRAP_CANDIDATES: Final[tuple[str, ...]] = ("/usr/bin/bwrap", "/bin/bwrap")
+
+
+def mask_mount_points(candidates: Iterable[str]) -> list[str]:
+    """Resolve mask candidates to bwrap ``--tmpfs`` mount points.
+
+    Symlinked candidates mount at their REALPATH target: bubblewrap
+    refuses to mount on a symlink destination ("Can't mount on symlink
+    destination") — ostree layouts make ``/home`` a symlink to
+    ``/var/home``, and the naive two-candidate mask list killed the
+    child before the protocol handshake (2026-12-04 prod incident,
+    ``child_eof`` on the host service). Deduping by realpath keeps
+    every real target masked exactly once, so a symlinked ``/home``
+    and its ``/var/home`` twin collapse into one tmpfs that hides both
+    paths. Non-existent candidates are skipped (pre-existing behavior).
+    """
+    mounts: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not os.path.isdir(candidate):
+            continue
+        target = os.path.realpath(candidate)
+        if target in seen:
+            continue
+        seen.add(target)
+        mounts.append(target)
+    return mounts
 
 
 class SandboxUnavailableError(Exception):
@@ -226,9 +253,8 @@ def build_argv(
     bwrap = launch.resolved_bwrap()
     runtime_dir = launch.runtime_path.parent
     masks: list[str] = []
-    for candidate in host_mask_candidates:
-        if os.path.isdir(candidate):
-            masks.extend(("--tmpfs", candidate))
+    for mount in mask_mount_points(host_mask_candidates):
+        masks.extend(("--tmpfs", mount))
     env = [
         "/usr/bin/env",
         "-i",
