@@ -332,7 +332,7 @@ validate_clone() { # $1 = clone root
 # Modes
 # ---------------------------------------------------------------------------
 run_check() {
-  [[ -n "$CLONE_ARG" ]] || die "--check requires --marketplace-clone <path> (read-only use; ZCode's live clone is fine)"
+  [[ -n "$CLONE_ARG" ]] || die_usage "--check requires --marketplace-clone <path> (read-only use; ZCode's live clone is fine)"
   validate_clone "$CLONE_ARG"
 
   echo "== zcode plugin drift check (read-only) =="
@@ -347,7 +347,7 @@ run_check() {
 }
 
 run_publish() {
-  [[ -z "$CLONE_ARG" ]] || die "--marketplace-clone is only valid with --check; --publish ALWAYS clones the marketplace repo fresh (ZCode's live clone is never touched)"
+  [[ -z "$CLONE_ARG" ]] || die_usage "--marketplace-clone is only valid with --check; --publish ALWAYS clones the marketplace repo fresh (ZCode's live clone is never touched)"
 
   # DIRTY-TREE GUARD (TL gate): publish builds from the CURRENT worktree
   # state, so uncommitted changes under the skills source would publish
@@ -456,13 +456,27 @@ run_publish() {
   # GIT_TERMINAL_PROMPT=0 forbids interactive credential prompts.
   if ! GIT_TERMINAL_PROMPT=0 git -C "$clone" push origin "$MARKET_BRANCH"; then
     # The EXIT trap would delete the fresh clone WITH the prepared commit —
-    # preserve it first so the GWS release channel can hand the commit over.
-    local preserved
-    preserved="$HOME/vesma-plugin-failed-$(date +%Y%m%d-%H%M%S)"
-    mv "$PUBLISH_TMPROOT" "$preserved" || \
-      die "git push failed AND preserving the prepared clone failed: $PUBLISH_TMPROOT is kept untracked — hand it to the GWS (Git Workflow Specialist) release channel. This script stores no credentials."
-    PUBLISH_TMPROOT=""
-    die "git push failed. If this is an authentication failure: publishing the marketplace repo belongs to the GWS (Git Workflow Specialist) release channel — the prepared commit is PRESERVED at $preserved (clone with commit; hand it over there), do NOT retry ad hoc. This script stores no credentials."
+    # preserve it first so the GWS release channel can hand it over.
+    # mktemp -d + a fixed child name is unique BY CONSTRUCTION: a date-based
+    # name collides within one second, and mv into the existing dir would
+    # NEST the throwaway root inside the previous preserved dir (wrong path
+    # in the failure message).
+    local preserved_root kept_root
+    preserved_root="$(mktemp -d "$HOME/vesma-plugin-failed.XXXXXXXX")" || {
+      kept_root="$PUBLISH_TMPROOT"
+      PUBLISH_TMPROOT="" # the trap must delete NOTHING
+      die "git push failed AND creating the preservation dir failed — the prepared commit is KEPT (not auto-deleted) at the throwaway root $kept_root; hand it to the GWS (Git Workflow Specialist) release channel, then remove that directory manually. This script stores no credentials."
+    }
+    if mv "$PUBLISH_TMPROOT" "$preserved_root/clone"; then
+      PUBLISH_TMPROOT="" # the trap must delete NOTHING
+      die "git push failed. If this is an authentication failure: publishing the marketplace repo belongs to the GWS (Git Workflow Specialist) release channel — the prepared commit is PRESERVED at $preserved_root/clone (clone with commit; hand it over there), do NOT retry ad hoc. This script stores no credentials."
+    fi
+    kept_root="$PUBLISH_TMPROOT"
+    PUBLISH_TMPROOT="" # the trap must delete NOTHING
+    if ! rmdir "$preserved_root" 2>/dev/null; then
+      echo "WARNING: leftover empty preservation dir: $preserved_root (remove manually)"
+    fi
+    die "git push failed AND preserving the prepared clone failed — it is KEPT (not auto-deleted) at the throwaway root $kept_root; hand it to the GWS (Git Workflow Specialist) release channel, then remove that directory manually. This script stores no credentials."
   fi
 
   # VERIFY the push landed: origin/main sha must equal local HEAD sha.
