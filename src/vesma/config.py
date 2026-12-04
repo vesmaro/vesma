@@ -1636,6 +1636,15 @@ class CodeModeConfig(BaseModel):
     m6_zombie_max_per_window: int = Field(default=10, ge=1, le=100_000)
     m6_cap_overrun_max_per_window: int = Field(default=20, ge=1, le=100_000)
     m6_window_sec: int = Field(default=300, ge=10, le=3600)
+    # ── B1.3 (ADR-0053 §Контролы B п.3): the n↔m channel-completeness
+    # reconciliation tick — how often the manager job sums the client
+    # n-signals vs the server-processed tool_call+fallback rows and
+    # writes the verdict row (drift > max(3, 5% of n) → WARNING; the
+    # kill switch itself stays MANUAL, the job never stops the hooks).
+    # The design window is 900-1200 s (the drift alarm must lag minutes,
+    # not seconds); canonical env override:
+    # VESMA_CODEMODE__CHANNEL_RECONCILE_INTERVAL_SEC=1200.
+    channel_reconcile_interval_sec: int = Field(default=900, ge=900, le=1200)
 
 
 class VitalsConfig(BaseModel):

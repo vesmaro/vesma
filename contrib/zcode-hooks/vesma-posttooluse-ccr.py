@@ -14,14 +14,27 @@ camelCase spellings occur in live payloads). The wrapper:
    response and prints ONE HookJSONOutput envelope — the harness appends
    it to the context as ``additionalContext`` (the B0 spike verdict:
    hook output is append-only; native output substitution is a later B1
-   design item).
+   design item);
+3. keeps the B1.3 n-side bookkeeping (ADR-0053 §Контролы B п.3): a
+   per-session counter of its own channel attempts (n) and transport
+   failures (POST failed / timed out / non-2xx — the client-side
+   ``transport_error``), persisted in a tmpfs ledger next to the
+   turn-usage sender's; when the window is big enough (≥20 calls or
+   ≥600 s old) it POSTs ONE ``POST /signals/tool-calls`` counter chunk
+   — the m-side ledger cannot see the calls that never arrived, so the
+   channel-completeness reconciliation (the B1.3 manager job) needs the
+   client to report its OWN counts.
 
 Fail-open contract (ADR-0053 §B controls): a DEADLINE of 10 s
 (overridable). On timeout, refused call, or any error the script prints
 NOTHING and exits 0 — an empty successful hook answer, so the agent turn
 never stalls or fails on telemetry. Skips are loud server-side, not
 client-side: the core logs the typed skip events and the channel
-reconciliation (n↔m) counts the drift (B1 gate).
+reconciliation (n↔m) counts the drift (B1 gate). The counter chunk is
+sent at the END of the hook, bounded by the SAME deadline budget, and a
+failed signal send never loses the counters — the window simply stays
+pending and the next trigger re-sends it (at-least-once, dedup-free by
+design; the drift threshold tolerates the rare replay).
 
 Secrets discipline: the agent token (if present) is read from the
 canonical file (ADR-0052 pattern, 0600) and only ever placed into the
@@ -34,10 +47,13 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from urllib import error as _urlerror
 from urllib import request as _urlrequest
 
 #: Core REST base (ApiConfig defaults: loopback bind, port 8787).
@@ -57,6 +73,18 @@ DEFAULT_DEADLINE_S = 10.0
 #: Floor for the derived HTTP timeout — too small to be useful → skip.
 MIN_HTTP_TIMEOUT_S = 0.5
 
+#: B1.3 signal cadence: send the counter chunk after this many channel
+#: attempts in the window, or when the window is this many seconds old.
+#: Overridable (VESMA_CODEMODE_SIGNAL_EVERY_CALLS / _EVERY_SEC); both
+#: floors keep the signal orders of magnitude below the server's 429
+#: rate cap (120 signals/min per harness).
+SIGNAL_EVERY_CALLS = 20
+SIGNAL_EVERY_SEC = 600.0
+
+#: Tmpfs ledger cap — the per-session state is a few integers; the cap
+#: exists only to bound a pathological reasons map.
+LEDGER_MAX_REASON_KEYS = 32
+
 
 def _deadline() -> float:
     raw = os.environ.get("VESMA_POSTTOOLUSE_TIMEOUT_S", "").strip()
@@ -65,6 +93,24 @@ def _deadline() -> float:
         return value if value > 0 else DEFAULT_DEADLINE_S
     except ValueError:
         return DEFAULT_DEADLINE_S
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = int(raw)
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw)
+        return value if value > 0 else default
+    except ValueError:
+        return default
 
 
 def pick(payload: dict[str, Any], *names: str) -> Any:
@@ -174,6 +220,213 @@ def build_context_envelope(compressed_text: str) -> dict[str, Any]:
     }
 
 
+# ── B1.3: the n-side channel bookkeeping ──────────────────────────────────────
+
+
+def classify_transport_error(exc: Exception) -> str:
+    """One client transport-failure class slug (the closed signal domain).
+
+    ``timeout`` — the HTTP budget or the socket read fired; ``http_4xx`` /
+    ``http_5xx`` — the core answered but refused/errored; ``connection_error``
+    — the request never reached the core (DNS/refused/reset); everything
+    else is the catch-all ``transport_error`` (the slug B1.2 reserved for
+    exactly this reconciliation semantics).
+    """
+    if isinstance(exc, _urlerror.HTTPError):
+        return "http_5xx" if exc.code >= 500 else "http_4xx"
+    reason = getattr(exc, "reason", None)
+    if isinstance(exc, (socket.timeout, TimeoutError)) or isinstance(
+        reason, (socket.timeout, TimeoutError)
+    ):
+        return "timeout"
+    if isinstance(exc, _urlerror.URLError) or isinstance(reason, OSError):
+        return "connection_error"
+    return "transport_error"
+
+
+def channel_ledger_path(session: str) -> Path:
+    """Per-session channel ledger — a NEIGHBOR file of the turn-usage
+    sender's tmpfs ledger (same directory default, env-overridable)."""
+    base = os.environ.get("VESMA_CODEMODE_CHANNEL_LEDGER_DIR") or os.path.join(
+        os.environ.get("XDG_RUNTIME_DIR") or "/dev/shm", "vesma-turn-usage"
+    )
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in session)[:128]
+    return Path(base) / f"channel-{safe}.json"
+
+
+def _fresh_window(now: float) -> dict[str, Any]:
+    return {"since_ts": now, "n": 0, "transport_errors": 0, "reasons": {}}
+
+
+def load_channel_ledger(path: Path) -> dict[str, Any]:
+    """Read (and normalize) the session's counter ledger; junk → fresh."""
+    ledger = {"v": 1, "signal_seq": 0, "window": _fresh_window(time.time())}
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ledger
+    if not isinstance(obj, dict):
+        return ledger
+    seq = obj.get("signal_seq")
+    ledger["signal_seq"] = (
+        seq if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 else 0
+    )
+    window = obj.get("window")
+    if isinstance(window, dict):
+        since = window.get("since_ts")
+        n = window.get("n")
+        te = window.get("transport_errors")
+        reasons = window.get("reasons")
+        if isinstance(since, (int, float)) and not isinstance(since, bool) and since > 0:
+            ledger["window"]["since_ts"] = float(since)
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            ledger["window"]["n"] = n
+        if isinstance(te, int) and not isinstance(te, bool) and te > 0:
+            ledger["window"]["transport_errors"] = te
+        if isinstance(reasons, dict):
+            clean = {
+                k: v
+                for k, v in list(reasons.items())[:LEDGER_MAX_REASON_KEYS]
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0
+            }
+            ledger["window"]["reasons"] = clean
+    return ledger
+
+
+def save_channel_ledger(path: Path, ledger: dict[str, Any]) -> None:
+    """Persist the ledger atomically (crash → either old or new, not partial).
+
+    Loss is survivable — the counters degrade to a smaller n and the
+    drift verdict stays honest about the channel (a lost window LOOKS
+    like transport losses, which is what it operationally was).
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(ledger, ensure_ascii=False)
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".channel-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, path)
+    except OSError:
+        pass
+
+
+def record_attempt(ledger: dict[str, Any], reason_slug: str | None) -> None:
+    """One channel attempt: n always; on failure the class + the counter."""
+    ledger["window"]["n"] = int(ledger["window"]["n"]) + 1
+    if reason_slug is None:
+        return
+    ledger["window"]["transport_errors"] = int(ledger["window"]["transport_errors"]) + 1
+    reasons = ledger["window"]["reasons"]
+    reasons[reason_slug] = int(reasons.get(reason_slug, 0)) + 1
+
+
+def should_send_signal(ledger: dict[str, Any], now: float) -> bool:
+    """The window is big (calls) or old (seconds) enough to report."""
+    window = ledger["window"]
+    every_calls = _env_int("VESMA_CODEMODE_SIGNAL_EVERY_CALLS", SIGNAL_EVERY_CALLS)
+    every_sec = _env_float("VESMA_CODEMODE_SIGNAL_EVERY_SEC", SIGNAL_EVERY_SEC)
+    if int(window["n"]) >= every_calls:
+        return True
+    since = float(window["since_ts"])
+    return since > 0 and (now - since) >= every_sec
+
+
+def build_signal_body(ledger: dict[str, Any], session: str) -> dict[str, Any]:
+    """The POST /signals/tool-calls body for the current window."""
+    window = ledger["window"]
+    return {
+        "harness_id": AGENT_ID,
+        "session": session,
+        "seq": int(ledger["signal_seq"]) + 1,
+        "since_ts": float(window["since_ts"]),
+        "n": int(window["n"]),
+        "transport_errors": int(window["transport_errors"]),
+        "reason_counts": dict(window["reasons"]),
+    }
+
+
+def post_signal(
+    url: str, body: dict[str, Any], token: str | None, timeout: float
+) -> tuple[int, str]:
+    """One POST /signals/tool-calls; returns (status, body) or raises."""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = _urlrequest.Request(
+        url + "/signals/tool-calls",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with _urlrequest.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read().decode("utf-8", errors="replace")
+
+
+def apply_signal_sent(ledger: dict[str, Any], now: float) -> None:
+    """Advance the signal seq and open a fresh window (only after a 202)."""
+    ledger["signal_seq"] = int(ledger["signal_seq"]) + 1
+    ledger["window"] = _fresh_window(now)
+
+
+def log_channel_failure(message: str) -> None:
+    """One content-free failure line; the log is optional, capped, never loud."""
+    path = os.environ.get("VESMA_CODEMODE_CHANNEL_LOG")
+    if not path:
+        return
+    try:
+        log_path = Path(path).expanduser()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {message}\n"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+        if len(lines) > 200:
+            log_path.write_text("\n".join(lines[-200:]) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def run_channel_bookkeeping(
+    session: str,
+    reason_slug: str | None,
+    remaining: float,
+    started: float,
+) -> None:
+    """Persist the attempt and, when the window triggers, send the signal.
+
+    Called at the END of the hook (after the envelope is out). The signal
+    POST is bounded by the SAME deadline budget — it never outlives the
+    hook's contract; anything it fails at is swallowed (fail-open).
+    """
+    try:
+        ledger_path = channel_ledger_path(session)
+        ledger = load_channel_ledger(ledger_path)
+        record_attempt(ledger, reason_slug)
+        save_channel_ledger(ledger_path, ledger)
+        if not should_send_signal(ledger, time.time()):
+            return
+        if remaining < MIN_HTTP_TIMEOUT_S:
+            return  # no budget left — the window stays pending, no error
+        body = build_signal_body(ledger, session)
+        budget = remaining - (time.monotonic() - started)
+        if budget < MIN_HTTP_TIMEOUT_S:
+            return  # the main call ate the deadline — window stays pending
+        api_url = os.environ.get("VESMA_API_URL") or DEFAULT_API_URL
+        try:
+            status, _raw = post_signal(api_url, body, read_token(), min(budget, 2.0))
+        except Exception as exc:
+            log_channel_failure(f"channel signal failed: {type(exc).__name__}")
+            return  # window kept — the next trigger retries
+        if status != 202:
+            log_channel_failure(f"channel signal unexpected status: {status}")
+            return
+        apply_signal_sent(ledger, time.time())
+        save_channel_ledger(ledger_path, ledger)
+    except Exception as exc:  # bookkeeping must never surface (fail-open)
+        log_channel_failure(f"channel bookkeeping error: {type(exc).__name__}")
+
+
 def main() -> int:
     """The hook entry point — ALWAYS exits 0; silence on any failure."""
     deadline = _deadline()
@@ -197,15 +450,26 @@ def main() -> int:
             "auto_compress": True,
         }
         token = read_token()
-        obj = post_hook(
-            os.environ.get("VESMA_API_URL") or DEFAULT_API_URL,
-            body,
-            token,
-            remaining,
-        )
+        reason_slug: str | None = None
+        obj: dict[str, Any] = {}
+        try:
+            obj = post_hook(
+                os.environ.get("VESMA_API_URL") or DEFAULT_API_URL,
+                body,
+                token,
+                remaining,
+            )
+        except Exception as exc:
+            # The attempt entered the channel but never landed — exactly
+            # the client-side transport_error the n-side must count.
+            reason_slug = classify_transport_error(exc)
         compressed = obj.get("compressed_text")
         if isinstance(compressed, str) and compressed:
             sys.stdout.write(json.dumps(build_context_envelope(compressed)) + "\n")
+            sys.stdout.flush()
+        # B1.3 bookkeeping LAST: the envelope is already out, the signal
+        # is bounded by the remaining budget, every failure is swallowed.
+        run_channel_bookkeeping(session, reason_slug, remaining, started)
     except Exception:
         pass
     return 0

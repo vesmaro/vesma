@@ -134,6 +134,13 @@ curl -s http://127.0.0.1:8787/health
 #    after big tool outputs; the CCR store holds the originals.
 # 4. Sender skips are visible (opt-in): set VESMA_TURN_USAGE_LOG to a
 #    writable path — failures append content-free one-liners there.
+# 5. Channel reconciliation (B1.3): after ≥20 wrapper calls or ≥600 s in
+#    a session, a codemode_channel signal row lands (sidecar); the core
+#    manager job (every codemode.channel_reconcile_interval_sec, 900 s
+#    default) writes a verdict row — check the newest kind='reconcile'
+#    row: verdict 'ok' means n≈m; 'drift' means the client counted more
+#    channel entries than the core processed (a WARNING is in the core
+#    log; the kill switch is MANUAL — hooks are never stopped).
 ```
 
 ## Roll back
@@ -155,6 +162,10 @@ curl -s http://127.0.0.1:8787/health
 | `VESMA_TURN_USAGE_LOG` | unset = no log file | failure-only, content-free lines (capped at 200) |
 | `VESMA_TURN_USAGE_HTTP_TIMEOUT_S` | `5` | sender HTTP timeout |
 | `VESMA_POSTTOOLUSE_TIMEOUT_S` | `10` | wrapper whole-hook deadline |
+| `VESMA_CODEMODE_CHANNEL_LEDGER_DIR` | same dir as the sender ledger (`$XDG_RUNTIME_DIR/vesma-turn-usage`, fallback `/dev/shm/...`) | wrapper n-counters ledger (B1.3), file `channel-<session>.json` |
+| `VESMA_CODEMODE_SIGNAL_EVERY_CALLS` | `20` | send the counter chunk after N wrapper calls |
+| `VESMA_CODEMODE_SIGNAL_EVERY_SEC` | `600` | ...or when the window is this old (seconds) |
+| `VESMA_CODEMODE_CHANNEL_LOG` | unset = no log file | wrapper channel-signal failures, content-free (capped at 200) |
 
 ## Troubleshooting
 

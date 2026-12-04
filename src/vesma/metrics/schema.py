@@ -53,6 +53,10 @@ RETENTION_DAYS: dict[str, int] = {
     #: the classification baseline (M2) reads weeks, not months.
     "codemode_events": 90,
     "codemode_coverage": 90,
+    #: CodeMode B1.3 (ADR-0053 §Контролы B п.3): the channel-completeness
+    #: ledger (client n-signals + the reconcile verdicts) rides the same
+    #: assemble-family horizon — drift triage reads weeks, not months.
+    "codemode_channel": 90,
 }
 
 
@@ -532,6 +536,99 @@ CODEMODE_COVERAGE = _table(
 #: Legal ``codemode_coverage.verdict`` values (the CHECK mirror).
 CODEMODE_COVERAGE_VERDICTS: tuple[str, ...] = ("modeable", "non_modeable")
 
+
+# ── CodeMode B1.3 (ADR-0053 §Контролы B п.3): the n↔m channel ledger ──────────
+# ── additive born-final table, the AWARENESS_EVENTS precedent (``CREATE       ──
+# ── TABLE IF NOT EXISTS`` in the connect script, so EXISTING sidecars gain    ──
+# ── it on their next open — no migration machinery, the D-0002 discipline).   ──
+#
+# One table, two row kinds:
+#   * ``signal`` — one row per HARNESS client signal (the B1.1 wrapper's
+#     per-session call counter chunk POSTed to ``POST /signals/tool-calls``):
+#     ``ts`` (server receive time), ``seq`` (the client's process-local
+#     monotonic signal number), ``count`` (n = client-attempted channel
+#     entries in the client window), ``transport_errors`` (how many of them
+#     never reached the core — POST failed/timed out/non-2xx), and
+#     ``reasons_json`` (the client transport-failure class counts).
+#     C3: NO identity columns — ``harness_id``/``session`` exist in the REST
+#     body for the rate gate only and are never persisted (the verb-ledger
+#     C3 posture).
+#   * ``reconcile`` — one row per reconciliation pass of the B1.3 manager
+#     job: the window ``(since_ts, ts]`` (``ts`` is the window END),
+#     ``seq`` = the highest client signal number consumed in the window
+#     (diagnostic watermark), ``n`` (sum of signal counts), ``m``
+#     (server-processed ``tool_call``+``fallback`` rows), ``drift = n - m``,
+#     ``reasons_json`` (the server-side ``skip_reason`` counts of the
+#     window — the drift triage data), and ``verdict`` ('ok' | 'drift';
+#     NULL on signal rows).
+CODEMODE_CHANNEL = _table(
+    "codemode_channel",
+    ("id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
+    ("ts", "REAL NOT NULL"),
+    (
+        "kind",
+        "TEXT NOT NULL CHECK (kind IN ('signal','reconcile'))",
+    ),
+    ("seq", "INTEGER"),
+    ("count", "INTEGER"),
+    ("transport_errors", "INTEGER"),
+    ("since_ts", "REAL"),
+    ("n", "INTEGER"),
+    ("m", "INTEGER"),
+    ("drift", "INTEGER"),
+    ("reasons_json", "TEXT"),
+    (
+        "verdict",
+        "TEXT CHECK (verdict IS NULL OR verdict IN ('ok','drift'))",
+    ),
+)
+
+#: Legal ``codemode_channel.kind`` values (mirrored from the born-final
+#: CHECK — the ``AWARENESS_EVENT_KINDS`` precedent: cheap refusal before
+#: the write).
+CODEMODE_CHANNEL_KINDS: tuple[str, ...] = ("signal", "reconcile")
+
+#: Legal ``codemode_channel.verdict`` values (the CHECK mirror).
+CODEMODE_CHANNEL_VERDICTS: tuple[str, ...] = ("ok", "drift")
+
+#: C5 twin for ``codemode_channel.reasons_json`` — the CLOSED key domain of
+#: a reasons counter map. Two families share the set: the server-side skip
+#: enum (:data:`CODEMODE_SKIP_REASONS` — the reconcile row's triage counts)
+#: and the CLIENT transport-failure classes the B1.1 wrapper may report
+#: (``timeout`` / ``connection_error`` / ``http_4xx`` / ``http_5xx``; the
+#: catch-all ``transport_error`` is shared with the skip enum, where B1.2
+#: reserves it for exactly this wave). Unknown key → the write is refused
+#: (fail-closed, never silently dropped) — the same discipline as
+#: :func:`validate_codemode_meta`.
+CODEMODE_CHANNEL_REASON_KEYS: frozenset[str] = frozenset(
+    {*CODEMODE_SKIP_REASONS, "connection_error", "http_4xx", "http_5xx"}
+)
+
+
+def validate_codemode_channel_reasons(reasons: dict[str, Any] | None) -> dict[str, int] | None:
+    """C5 gate for ``codemode_channel.reasons_json`` — counter-map form.
+
+    Returns the sanitised ``{slug: int}`` dict, or ``None`` when the map
+    must be REFUSED: not a dict, more than 32 entries, a key outside
+    :data:`CODEMODE_CHANNEL_REASON_KEYS`, or a value that is not an int in
+    ``[0, 10**9]`` (bools refused — the ``tokens_est`` strictness). An
+    empty/absent map is legal (``{}``).
+    """
+    if reasons is None:
+        return {}
+    if not isinstance(reasons, dict) or len(reasons) > 32:
+        return None
+    clean: dict[str, int] = {}
+    for key, value in reasons.items():
+        if not isinstance(key, str) or key not in CODEMODE_CHANNEL_REASON_KEYS:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 10**9:
+            return None
+        if value:
+            clean[key] = value
+    return clean
+
+
 #: Closed rule-name set for ``rules_json`` — the classifier v1 rules
 #: (mirrored in :mod:`vesma.codemode`; the sink refuses anything outside).
 CODEMODE_RULE_NAMES: tuple[str, ...] = (
@@ -568,6 +665,7 @@ TABLE_SCHEMAS: dict[str, TableSchema] = {
         SESSION_LABELS,
         CODEMODE_EVENTS,
         CODEMODE_COVERAGE,
+        CODEMODE_CHANNEL,
     )
 }
 TABLE_NAMES: tuple[str, ...] = tuple(TABLE_SCHEMAS)
@@ -587,6 +685,7 @@ INDEXES_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_turn_session_ts ON turn_usage(session, ts)",
     "CREATE INDEX IF NOT EXISTS idx_codemode_kind_ts ON codemode_events(kind, ts)",
     "CREATE INDEX IF NOT EXISTS idx_codemode_coverage_ts ON codemode_coverage(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_codemode_channel_kind_ts ON codemode_channel(kind, ts)",
 )
 
 #: C5 — ``meta_json`` allowlist, fail-closed. Unknown key → the write is

@@ -26,6 +26,7 @@ import io
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -333,6 +334,12 @@ def ccr_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VESMA_API_URL", raising=False)
     monkeypatch.delenv("VESMA_POSTTOOLUSE_TIMEOUT_S", raising=False)
     monkeypatch.setenv("ZCODE_SESSION_ID", "sess_test")
+    # B1.3 hermeticity: the wrapper's counter ledger + failure log live in
+    # tmp_path — the REAL $XDG_RUNTIME_DIR tmpfs is never touched by tests.
+    monkeypatch.setenv("VESMA_CODEMODE_CHANNEL_LEDGER_DIR", str(tmp_path / "channel-ledger"))
+    monkeypatch.setenv("VESMA_CODEMODE_CHANNEL_LOG", str(tmp_path / "channel.log"))
+    monkeypatch.delenv("VESMA_CODEMODE_SIGNAL_EVERY_CALLS", raising=False)
+    monkeypatch.delenv("VESMA_CODEMODE_SIGNAL_EVERY_SEC", raising=False)
     monkeypatch.setattr(
         "sys.stdin",
         _stdin(json.dumps({"tool_name": "Bash", "tool_response": "big output", "cwd": "/w/proj"})),
@@ -386,6 +393,156 @@ class TestWrapperMain:
             assert ccr.main() == 0  # remaining < MIN_HTTP_TIMEOUT_S → skip
             assert post.call_count == 0
             assert out.getvalue() == ""
+
+
+# ── wrapper: the B1.3 channel counters + the tool-calls signal ─────────────
+
+
+class TestWrapperTransportClassification:
+    def test_classes_map_to_the_closed_slug_domain(self) -> None:
+        from urllib import error as urlerror
+
+        class _HE(urlerror.HTTPError):
+            def __init__(self, code: int) -> None:
+                super().__init__("http://x", code, "msg", None, None)
+
+        assert ccr.classify_transport_error(_HE(503)) == "http_5xx"
+        assert ccr.classify_transport_error(_HE(422)) == "http_4xx"
+        assert ccr.classify_transport_error(TimeoutError()) == "timeout"
+        assert (
+            ccr.classify_transport_error(urlerror.URLError(reason=OSError(111, "x")))
+            == "connection_error"
+        )
+        assert ccr.classify_transport_error(ValueError("x")) == "transport_error"
+
+
+class TestWrapperChannelLedger:
+    def test_ledger_roundtrip_and_persistence(self, tmp_path: Path) -> None:
+        path = tmp_path / "channel-sess.json"
+        ledger = ccr.load_channel_ledger(path)  # missing → fresh
+        assert ledger["signal_seq"] == 0 and ledger["window"]["n"] == 0
+        ccr.record_attempt(ledger, None)
+        ccr.record_attempt(ledger, "timeout")
+        ccr.save_channel_ledger(path, ledger)
+        back = ccr.load_channel_ledger(path)
+        assert back["window"]["n"] == 2
+        assert back["window"]["transport_errors"] == 1
+        assert back["window"]["reasons"] == {"timeout": 1}
+
+    def test_new_session_starts_fresh_counters(self, tmp_path: Path) -> None:
+        # restart semantics: a NEW session id → a NEW ledger file → fresh n
+        first = ccr.channel_ledger_path("sess-a")
+        second = ccr.channel_ledger_path("sess-b")
+        assert first != second
+        ledger = ccr.load_channel_ledger(first)
+        ccr.record_attempt(ledger, None)
+        ccr.save_channel_ledger(first, ledger)
+        fresh = ccr.load_channel_ledger(second)
+        assert fresh["window"]["n"] == 0
+
+    def test_should_send_signal_calls_then_age(self, tmp_path: Path) -> None:
+        path = tmp_path / "channel-sess.json"
+        ledger = ccr.load_channel_ledger(path)
+        assert not ccr.should_send_signal(ledger, time.time())
+        for _ in range(ccr.SIGNAL_EVERY_CALLS):
+            ccr.record_attempt(ledger, None)
+        assert ccr.should_send_signal(ledger, time.time())
+        # the age leg: a single call in a stale window
+        ledger2 = ccr.load_channel_ledger(path)
+        ledger2["window"]["n"] = 1
+        ledger2["window"]["since_ts"] = time.time() - (ccr.SIGNAL_EVERY_SEC + 5)
+        assert ccr.should_send_signal(ledger2, time.time())
+
+
+class TestWrapperMainChannel:
+    def test_success_counts_n_and_persists(self, ccr_env: None) -> None:
+        with (
+            patch.object(ccr, "post_hook", return_value={"compressed_text": "[c] x"}),
+            patch.object(ccr.sys, "stdout", io.StringIO()),
+        ):
+            assert ccr.main() == 0
+        ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
+        assert ledger["window"]["n"] == 1
+        assert ledger["window"]["transport_errors"] == 0
+
+    def test_transport_error_counts_class_and_no_envelope(self, ccr_env: None) -> None:
+        with (
+            patch.object(ccr, "post_hook", side_effect=TimeoutError("deadline")),
+            patch.object(ccr.sys, "stdout", io.StringIO()) as out,
+        ):
+            assert ccr.main() == 0
+            assert out.getvalue() == ""  # fail-open: silence, exit 0
+        ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
+        assert ledger["window"]["n"] == 1
+        assert ledger["window"]["transport_errors"] == 1
+        assert ledger["window"]["reasons"] == {"timeout": 1}
+
+    def test_signal_sent_on_threshold_resets_window(
+        self, ccr_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VESMA_CODEMODE_SIGNAL_EVERY_CALLS", "1")
+        with (
+            patch.object(ccr, "post_hook", return_value={}),
+            patch.object(ccr, "post_signal", return_value=(202, '{"accepted": 1}')) as sig,
+            patch.object(ccr.sys, "stdout", io.StringIO()),
+        ):
+            assert ccr.main() == 0
+            assert sig.call_count == 1
+        body = sig.call_args.args[1]
+        assert body["harness_id"] == "zcode"
+        assert body["session"] == "sess_test"
+        assert body["seq"] == 1 and body["n"] == 1
+        ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
+        assert ledger["signal_seq"] == 1 and ledger["window"]["n"] == 0
+
+    def test_failed_signal_keeps_window_and_retries(
+        self, ccr_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VESMA_CODEMODE_SIGNAL_EVERY_CALLS", "1")
+        with (
+            patch.object(ccr, "post_hook", return_value={}),
+            patch.object(ccr, "post_signal", side_effect=OSError("core down")),
+        ):
+            assert ccr.main() == 0  # fail-open; the window is kept
+        ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
+        assert ledger["window"]["n"] == 1 and ledger["signal_seq"] == 0
+        with (
+            patch.object(ccr, "post_hook", return_value={}),
+            patch.object(ccr, "post_signal", return_value=(202, "{}")) as sig,
+        ):
+            assert ccr.main() == 0  # the retry rides the next call
+        assert sig.call_count == 1
+        ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
+        assert ledger["signal_seq"] == 1
+        log_text = Path(ccr.os.environ["VESMA_CODEMODE_CHANNEL_LOG"]).read_text(encoding="utf-8")
+        assert "channel signal failed" in log_text
+
+    def test_blown_deadline_records_nothing(
+        self, ccr_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VESMA_POSTTOOLUSE_TIMEOUT_S", "0.05")
+        with (
+            patch.object(ccr, "post_hook") as post,
+            patch.object(ccr.sys, "stdout", io.StringIO()),
+        ):
+            assert ccr.main() == 0
+            assert post.call_count == 0
+        # no attempt entered the channel → nothing counted (no false drift)
+        assert not ccr.channel_ledger_path("sess_test").exists()
+
+    def test_signal_body_shape_matches_rest_contract(self, ccr_env: None) -> None:
+        ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
+        ccr.record_attempt(ledger, "http_5xx")
+        body = ccr.build_signal_body(ledger, "sess_test")
+        assert body == {
+            "harness_id": "zcode",
+            "session": "sess_test",
+            "seq": 1,
+            "since_ts": ledger["window"]["since_ts"],
+            "n": 1,
+            "transport_errors": 1,
+            "reason_counts": {"http_5xx": 1},
+        }
 
 
 # ── full HTTP path: programmable dummy upstream (staging practice) ─────────

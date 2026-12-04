@@ -10,7 +10,23 @@ procedure.
 | File | zcode event | Calls |
 |---|---|---|
 | `vesma-turn-usage-sender.py` | `Stop` | `POST /signals/turn-usage` — turn-usage money rows + shadow coverage (B2) |
-| `vesma-posttooluse-ccr.py` | `PostToolUse` | `POST /hooks/post_tool_call` — CCR compression, returns `additionalContext` (B1) |
+| `vesma-posttooluse-ccr.py` | `PostToolUse` | `POST /hooks/post_tool_call` — CCR compression, returns `additionalContext` (B1); plus `POST /signals/tool-calls` — the n-side counter chunk of the channel reconciliation (B1.3) |
+
+**Channel reconciliation (B1.3, ADR-0053 §Контролы B п.3).** The wrapper
+counts its OWN channel attempts per session (n) and the transport failures
+among them (POST failed / timed out / non-2xx — the client-side
+`transport_error`), in a tmpfs ledger next to the sender's
+(`channel-<session>.json` in `$XDG_RUNTIME_DIR/vesma-turn-usage/`,
+fallback `/dev/shm`; `VESMA_CODEMODE_CHANNEL_LEDGER_DIR` overrides). When
+the window reaches 20 calls or ages past 600 s (both env-overridable), the
+wrapper POSTs one `POST /signals/tool-calls` counter chunk — bounded by
+the same 10 s deadline, sent AFTER the envelope is out, failed sends keep
+the window pending (the next trigger re-sends it). The core's manager job
+(`codemode.channel_reconcile_interval_sec`, 900 s default) reconciles the
+client n against the server-processed m rows and writes a
+`codemode_channel` verdict row; `drift > max(3, 5% of n)` → a `drift`
+verdict + a WARNING in the core log. The kill switch stays MANUAL — the
+job never stops the hooks.
 
 Wiring, contracts, auth channel, env knobs, troubleshooting:
 
@@ -28,5 +44,6 @@ Hard properties of both scripts (pinned by `tests/test_zcode_hook_assets.py`):
 - **idempotent** — the sender keeps a per-session tmpfs ledger of sent turn
   ids (server money-plane dedup is real, but the coverage INSERT is not —
   client-side dedup is what keeps `codemode_coverage` dup-free);
-- **bounded** — the wrapper enforces its own 10 s deadline and answers an
+- **bounded** — the wrapper enforces its own 10 s deadline (the channel
+  signal rides the same budget, never outlives it) and answers an
   empty success on timeout; the sender caps its HTTP budget at 5 s.

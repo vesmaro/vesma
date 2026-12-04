@@ -53,6 +53,8 @@ from typing import Any
 from vesma.metrics.ledger import VerbLedgerMixin
 from vesma.metrics.schema import (
     AWARENESS_EVENT_KINDS,
+    CODEMODE_CHANNEL_REASON_KEYS,
+    CODEMODE_CHANNEL_VERDICTS,
     CODEMODE_COVERAGE_VERDICTS,
     CODEMODE_EVENT_KINDS,
     CODEMODE_RULE_NAMES,
@@ -65,6 +67,9 @@ from vesma.metrics.schema import (
 )
 from vesma.metrics.schema import (
     validate_awareness_meta as validate_awareness_meta,  # re-export: sink contract
+)
+from vesma.metrics.schema import (
+    validate_codemode_channel_reasons as validate_codemode_channel_reasons,  # sink contract
 )
 from vesma.metrics.schema import (
     validate_codemode_meta as validate_codemode_meta,  # re-export: sink contract
@@ -1068,6 +1073,225 @@ class MetricsStore(VerbLedgerMixin):
         except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
             self._fail("codemode_last_turn_ts_before", exc)
             return None
+
+    # ── CodeMode B1.3: the n↔m channel ledger (ADR-0053 §Контролы B п.3) ──
+
+    def record_codemode_channel_signal(
+        self,
+        *,
+        seq: int,
+        count: int,
+        transport_errors: int = 0,
+        reasons: dict[str, int] | None = None,
+    ) -> int | None:
+        """Record one harness client signal into ``codemode_channel``.
+
+        The B1.3 n-side landing place: the wrapper's per-session call
+        counter chunk (n = client-attempted channel entries, of which
+        ``transport_errors`` never reached the core). C3: the REST body's
+        ``harness_id``/``session`` exist for the rate gate only — NO
+        identity parameters exist on this surface at all (the
+        ``codemode_events`` posture). ``reasons`` passes the fail-closed
+        counter-map gate
+        (:func:`vesma.metrics.schema.validate_codemode_channel_reasons`).
+
+        Failure semantics (the ``record_turn_usage_batch`` split): a
+        CONTRACT violation raises ``ValueError`` — this plane has a
+        synchronous REST caller that answers 4xx honestly; only
+        INFRASTRUCTURE failures (sidecar unavailable, sqlite error)
+        return ``None`` (the caller answers 503).
+        """
+        try:
+            for name, nval in (
+                ("seq", seq),
+                ("count", count),
+                ("transport_errors", transport_errors),
+            ):
+                if isinstance(nval, bool) or not isinstance(nval, int) or not 0 <= nval <= 10**12:
+                    raise ValueError(f"{name} must be an int >= 0, got {nval!r}")
+            clean_reasons = validate_codemode_channel_reasons(reasons)
+            if clean_reasons is None:
+                raise ValueError("reasons refused by the codemode channel allowlist")
+            conn = self._conn()
+            if conn is None:
+                return None
+            cur = conn.execute(
+                "INSERT INTO codemode_channel (ts, kind, seq, count, transport_errors,"
+                " reasons_json) VALUES (?,?,?,?,?,?)",
+                (
+                    datetime.now(UTC).timestamp(),
+                    "signal",
+                    seq,
+                    count,
+                    transport_errors,
+                    None if not clean_reasons else json.dumps(clean_reasons),
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+        except (
+            sqlite3.Error,
+            TypeError,
+            AttributeError,
+            OSError,
+            OverflowError,
+            ArithmeticError,
+        ) as exc:
+            # ValueError is DELIBERATELY absent: a contract refusal is
+            # re-raised to the REST caller (4xx), only infrastructure
+            # failures degrade to None (the record_turn_usage_batch split).
+            self._fail("record_codemode_channel_signal", exc)
+            conn = getattr(self._local, "conn", None)
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.rollback()
+            return None
+
+    def record_codemode_channel_reconcile(
+        self,
+        *,
+        since_ts: float,
+        since_seq: int | None,
+        n: int,
+        m: int,
+        drift: int,
+        reasons: dict[str, int] | None = None,
+        verdict: str,
+    ) -> int | None:
+        """Record one reconciliation pass row (``kind='reconcile'``).
+
+        The B1.3 job's verdict ledger: the window ``(since_ts, ts]``, the
+        consumed client-signal watermark ``since_seq`` (diagnostic),
+        ``n``/``m``/``drift = n - m``, the window's server-side
+        ``skip_reason`` counts and the verdict ('ok' | 'drift' — the
+        born-final CHECK; a drift verdict is the operator's alarm, the
+        job never stops the hooks itself — the M5 semantics stay MANUAL).
+
+        Failure semantics (the ``record_turn_usage_batch`` split): a
+        CONTRACT violation raises ``ValueError`` (the manager tick
+        swallows it loudly); only INFRASTRUCTURE failures return None.
+        """
+        try:
+            if verdict not in CODEMODE_CHANNEL_VERDICTS:
+                raise ValueError(f"reconcile verdict not allowed: {verdict!r}")
+            for name, nval in (("n", n), ("m", m)):
+                if isinstance(nval, bool) or not isinstance(nval, int) or not 0 <= nval <= 10**12:
+                    raise ValueError(f"{name} must be an int >= 0, got {nval!r}")
+            if isinstance(drift, bool) or not isinstance(drift, int) or abs(drift) > 10**12:
+                raise ValueError(f"drift must be an int, got {drift!r}")
+            if since_seq is not None and (
+                isinstance(since_seq, bool) or not isinstance(since_seq, int) or since_seq < 0
+            ):
+                raise ValueError(f"since_seq must be an int >= 0 or None, got {since_seq!r}")
+            if isinstance(since_ts, bool) or not isinstance(since_ts, (int, float)):
+                raise ValueError(f"since_ts must be a number, got {since_ts!r}")
+            clean_reasons = validate_codemode_channel_reasons(reasons)
+            if clean_reasons is None:
+                raise ValueError("reasons refused by the codemode channel allowlist")
+            conn = self._conn()
+            if conn is None:
+                return None
+            cur = conn.execute(
+                "INSERT INTO codemode_channel (ts, kind, seq, since_ts, n, m, drift,"
+                " reasons_json, verdict) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    datetime.now(UTC).timestamp(),
+                    "reconcile",
+                    since_seq,
+                    float(since_ts),
+                    n,
+                    m,
+                    drift,
+                    None if not clean_reasons else json.dumps(clean_reasons),
+                    verdict,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+        except (
+            sqlite3.Error,
+            TypeError,
+            AttributeError,
+            OSError,
+            OverflowError,
+            ArithmeticError,
+        ) as exc:
+            # ValueError is DELIBERATELY absent: a contract refusal is
+            # re-raised to the caller (the manager tick swallows it
+            # loudly); only infrastructure failures degrade to None.
+            self._fail("record_codemode_channel_reconcile", exc)
+            conn = getattr(self._local, "conn", None)
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.rollback()
+            return None
+
+    def channel_last_reconcile_ts(self) -> float | None:
+        """The last reconcile row's ``ts`` (the next window's start), or None.
+
+        Read-only; degrades to None — a None means the FIRST pass, whose
+        window opens at 0.0 (the full sidecar history as the baseline).
+        """
+        try:
+            conn = self._conn()
+            if conn is None:
+                return None
+            row = conn.execute(
+                "SELECT MAX(ts) FROM codemode_channel WHERE kind = 'reconcile'"
+            ).fetchone()
+            return float(row[0]) if row is not None and row[0] is not None else None
+        except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
+            self._fail("channel_last_reconcile_ts", exc)
+            return None
+
+    def channel_reconcile_window(self, *, since_ts: float) -> dict[str, Any]:
+        """Aggregate the n- and m-side streams over ``(since_ts, now]``.
+
+        Returns ``{"n", "transport_errors", "m", "max_seq", "reasons"}``:
+        ``n``/``transport_errors`` sum the window's client signals, ``m``
+        counts the server-processed ``tool_call``+``fallback`` rows, and
+        ``reasons`` maps each fallback row's ``skip_reason`` to its count
+        (the drift triage data). Read-only; every failure degrades to
+        zeroed window — the reconciliation must never break the tick
+        that hosts it.
+        """
+        reasons: dict[str, int] = {}
+        try:
+            conn = self._conn()
+            if conn is None:
+                return {"n": 0, "transport_errors": 0, "m": 0, "max_seq": None, "reasons": reasons}
+            start = float(since_ts)
+            sig = conn.execute(
+                "SELECT COALESCE(SUM(count), 0), COALESCE(SUM(transport_errors), 0),"
+                " MAX(seq) FROM codemode_channel WHERE kind = 'signal' AND ts > ?",
+                (start,),
+            ).fetchone()
+            m_row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(scan_redactions), 0) FROM codemode_events"
+                " WHERE kind IN ('tool_call','fallback') AND ts > ?",
+                (start,),
+            ).fetchone()
+            for row in conn.execute(
+                "SELECT meta_json FROM codemode_events WHERE kind = 'fallback' AND ts > ?",
+                (start,),
+            ).fetchall():
+                try:
+                    meta = json.loads(row[0]) if row[0] else {}
+                except ValueError:
+                    continue
+                skip = meta.get("skip_reason")
+                if isinstance(skip, str) and skip in CODEMODE_CHANNEL_REASON_KEYS:
+                    reasons[skip] = reasons.get(skip, 0) + 1
+            return {
+                "n": int(sig[0] or 0),
+                "transport_errors": int(sig[1] or 0),
+                "m": int(m_row[0] or 0),
+                "max_seq": int(sig[2]) if sig[2] is not None else None,
+                "reasons": reasons,
+            }
+        except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
+            self._fail("channel_reconcile_window", exc)
+            return {"n": 0, "transport_errors": 0, "m": 0, "max_seq": None, "reasons": reasons}
 
     # ── Retention (C4: nightly DELETE + VACUUM; refusal to run = alert) ──
 

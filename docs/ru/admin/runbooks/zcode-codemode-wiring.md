@@ -129,6 +129,13 @@ curl -s http://127.0.0.1:8787/health
 #    маркера [compressed: hash, N→M]; оригиналы — в CCR-сторе.
 # 4. Пропуски сендера видны (опционально): задайте VESMA_TURN_USAGE_LOG —
 #    отказы пишут туда безликие однострочники (без содержимого).
+# 5. Сверка полноты канала (B1.3): после ≥20 вызовов обвязки или ≥600 с
+#    сессии в sidecar ложится signal-строка codemode_channel; джоб ядра
+#    (раз в codemode.channel_reconcile_interval_sec, дефолт 900 с) пишет
+#    verdict-строку — смотрите свежую kind='reconcile': verdict 'ok'
+#    означает n≈m; 'drift' — клиент насчитал больше входов в канал, чем
+#    ядро обработало (WARNING в логе ядра; kill-switch РУЧНОЙ — хуки
+#    джоб не останавливает).
 ```
 
 ## Откат
@@ -149,6 +156,10 @@ curl -s http://127.0.0.1:8787/health
 | `VESMA_TURN_USAGE_LOG` | не задан = без файла лога | Только отказы, без содержимого (кап 200 строк) |
 | `VESMA_TURN_USAGE_HTTP_TIMEOUT_S` | `5` | HTTP-таймаут сендера |
 | `VESMA_POSTTOOLUSE_TIMEOUT_S` | `10` | Дедлайн обвязки на весь хук |
+| `VESMA_CODEMODE_CHANNEL_LEDGER_DIR` | та же папка, что ledger сендера (`$XDG_RUNTIME_DIR/vesma-turn-usage`, фолбэк `/dev/shm/...`) | ledger счётчиков n обвязки (B1.3), файл `channel-<session>.json` |
+| `VESMA_CODEMODE_SIGNAL_EVERY_CALLS` | `20` | слать chunk счётчиков после N вызовов обвязки |
+| `VESMA_CODEMODE_SIGNAL_EVERY_SEC` | `600` | …или когда окну столько секунд |
+| `VESMA_CODEMODE_CHANNEL_LOG` | не задан = без файла лога | отказы channel-сигнала обвязки, без содержимого (кап 200 строк) |
 
 ## Траблшутинг
 

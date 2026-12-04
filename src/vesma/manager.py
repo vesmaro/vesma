@@ -141,6 +141,17 @@ _MAX_REDIRECTS: int = 5
 _CODEMODE_SKIP_SEQ: Iterator[int] = itertools.count()
 
 
+def codemode_channel_drift_threshold(n: int) -> int:
+    """ADR-0053 B1.3 alarm threshold: ``drift > max(3, 5% of n)``.
+
+    The floor (3) keeps tiny windows from flapping on single-row jitter;
+    the 5% share scales the tolerance with honest traffic. A drift STRICTLY
+    above the returned value is a 'drift' verdict (the WARNING + the
+    reconcile row); at-or-below is 'ok'. Pure arithmetic — unit-pinned.
+    """
+    return max(3, int(n * 0.05))
+
+
 def _derive_feedback_event_id(
     event_id: str, memory_id: str, *, kind: str, project: str, agent: str
 ) -> str:
@@ -725,6 +736,10 @@ class MemoryManager:
             self._vitals_store = None
         self._vitals_retention_last_ts: float = 0.0
         self._vitals_rollup_last_ts: float = 0.0
+        # ADR-0053 B1.3 — the channel-completeness reconciliation tick's
+        # last-fire stamp (monotonic; the same cadence pattern as the
+        # CCR cleanup / vitals rollup ticks).
+        self._channel_reconcile_last_ts: float = 0.0
         # ADR-0017 D1 (#125) — bounded registry for assemble_context
         # mode="async" results (handle -> (ContextBlock dict, session)).
         # In-memory, single-tenant, capped by
@@ -6919,6 +6934,10 @@ class MemoryManager:
                 self._maybe_run_ccr_cleanup()
                 # Vitals rollup tick (A2) — hourly, BEFORE retention.
                 self._maybe_run_vitals_rollup()
+                # Channel n↔m reconciliation tick (ADR-0053 B1.3) — own
+                # interval (codemode.channel_reconcile_interval_sec, 900s
+                # default), BEFORE retention.
+                self._maybe_run_channel_reconcile()
                 # Vitals retention tick (C4) — nightly cadence, own interval.
                 self._maybe_run_vitals_retention()
             except Exception:
@@ -7185,6 +7204,93 @@ class MemoryManager:
             scan_redactions=scan_redactions,
             meta={"skip_reason": skip_reason, "seq": next(_CODEMODE_SKIP_SEQ)},
         )
+
+    # ── ADR-0053 B1.3: the n↔m channel-completeness reconciliation ────────
+
+    def run_channel_reconciliation(self) -> dict[str, Any] | None:
+        """One reconciliation pass over ``(last_reconcile_ts, now]``.
+
+        Sums the client n-signals (``codemode_channel`` kind='signal') vs
+        the server-processed m rows (``codemode_events``
+        ``kind IN ('tool_call','fallback')``), computes ``drift = n - m``
+        and writes the verdict row: drift STRICTLY above
+        :func:`codemode_channel_drift_threshold` (``max(3, 5% of n)``) is
+        a ``'drift'`` verdict + a WARNING log; anything else is ``'ok'``.
+        The first pass ever runs over the whole sidecar history (window
+        opens at 0.0) — the baseline.
+
+        Kill-switch semantics stay MANUAL (the M5 discipline): the job
+        writes the ledger verdict and logs loudly — it NEVER stops the
+        hooks or the channel. Returns the pass summary dict (or None
+        when the plane is unavailable); every failure is swallowed by
+        the caller tick.
+        """
+        store = self._vitals_store
+        if store is None:
+            return None
+        since = store.channel_last_reconcile_ts()
+        since_ts = float(since) if since is not None else 0.0
+        window = store.channel_reconcile_window(since_ts=since_ts)
+        n: int = window["n"]
+        m: int = window["m"]
+        drift: int = n - m
+        verdict = "drift" if drift > codemode_channel_drift_threshold(n) else "ok"
+        store.record_codemode_channel_reconcile(
+            since_ts=since_ts,
+            since_seq=window["max_seq"],
+            n=n,
+            m=m,
+            drift=drift,
+            reasons=window["reasons"],
+            verdict=verdict,
+        )
+        if verdict == "drift":
+            # The ADR-0053 §Контролы B п.3 alarm: loud, operator-facing,
+            # never self-remediating (the kill switch is a human act).
+            logger.warning(
+                "codemode channel drift: window since_ts=%.3f n=%d m=%d drift=%d"
+                " transport_errors=%d skip_reasons=%s",
+                since_ts,
+                n,
+                m,
+                drift,
+                window["transport_errors"],
+                window["reasons"] or "{}",
+            )
+        return {
+            "since_ts": since_ts,
+            "n": n,
+            "m": m,
+            "drift": drift,
+            "transport_errors": window["transport_errors"],
+            "reasons": window["reasons"],
+            "verdict": verdict,
+        }
+
+    def _maybe_run_channel_reconcile(self) -> None:
+        """Channel reconciliation tick (ADR-0053 B1.3) — own interval.
+
+        Same cadence pattern as the CCR cleanup / vitals rollup ticks;
+        guarded by ``codemode.enabled`` (the reconciliation is a CodeMode
+        wave gate — with the plane off there is no channel to reconcile).
+        Exceptions are caught and logged so the processor loop never
+        crashes on a reconciliation failure.
+        """
+        cfg = getattr(self.settings, "codemode", None)
+        if cfg is None or not cfg.enabled:
+            return
+        store = self._vitals_store
+        if store is None:
+            return
+        interval = cfg.channel_reconcile_interval_sec
+        now = time.monotonic()
+        if self._channel_reconcile_last_ts and (now - self._channel_reconcile_last_ts) < interval:
+            return
+        self._channel_reconcile_last_ts = now
+        try:
+            self.run_channel_reconciliation()
+        except Exception:
+            logger.warning("codemode: channel reconciliation failed (non-fatal)", exc_info=True)
 
     # ── CodeMode wave 0 shadow plane (spec 2026-12-01 §5; A-6/A-8) ────────
 

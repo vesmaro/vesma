@@ -1786,6 +1786,133 @@ async def post_turn_usage_signal(request: Request) -> dict[str, Any]:
 
 
 # ── end nhi-15 wave 1 turn-usage signal block ──────────────────────────────────
+# ── ADR-0053 B1.3: harness tool-call channel signals (the n-side of the ───────
+# ── n↔m reconciliation). SELF-CONTAINED slice block, the turn-usage    ────────
+# ── block's shape: the B1.1 wrapper periodically POSTs its per-session ────────
+# ── call counter chunk; the row lands in ``codemode_channel``          ────────
+# ── (kind='signal') through ``MetricsStore.record_codemode_channel_signal``.
+# ── C3: ``harness_id``/``session`` exist in the body for the RATE GATE ────────
+# ── only — no identity column is persisted anywhere (the verb-ledger   ────────
+# ── C3 posture). No dedup: a signal row is an append-only count chunk, ────────
+# ── the wrapper advances its window only after a 202 (a replay is a    ────────
+# ── rare crash-in-commit case and the drift threshold tolerates it).   ────────
+
+#: Body cap for one channel signal (the turn-usage precedent; a signal
+#: is a handful of integers — 1 MB is a generous DoS-bound ceiling).
+_CHANNEL_SIGNAL_MAX_BODY_BYTES = 1_000_000
+#: Fixed-window rate cap per harness_id (signals/minute). The wrapper
+#: fires at most one signal per PostToolUse call and only every ≥20
+#: calls / ≥600 s — 120/min is orders of magnitude above honest use.
+_CHANNEL_SIGNAL_RATE_LIMIT = 120
+_CHANNEL_SIGNAL_RATE_WINDOW_S = 60.0
+#: Bounded registry — never grows without bound across harnesses.
+_CHANNEL_RATE_MAX_KEYS = 1024
+_channel_signal_rate: dict[str, tuple[float, int]] = {}
+_channel_rate_lock = threading.Lock()
+
+
+class ToolCallSignalIn(BaseModel):
+    """Body of POST /signals/tool-calls — one client counter chunk (B1.3)."""
+
+    harness_id: str = Field(min_length=1, max_length=64)
+    session: str = Field(min_length=1, max_length=128)
+    # The client's process-local monotonic signal number (diagnostic
+    # watermark on the reconcile side; not an identity — C3).
+    seq: int = Field(ge=0, le=10**12)
+    # The client window's start (epoch seconds) — carried for operator
+    # diagnostics in the response log line; never persisted.
+    since_ts: float | None = None
+    # n: channel entries attempted in the client window.
+    n: int = Field(ge=0, le=10**12)
+    # How many of them never reached the core (POST failed/timed out/
+    # non-2xx) — the client-side transport_error count.
+    transport_errors: int = Field(default=0, ge=0, le=10**12)
+    # The transport-failure class counts (closed slug domain — the
+    # sink's fail-closed gate refuses anything outside).
+    reason_counts: dict[str, int] = Field(default_factory=dict)
+
+
+def _channel_rate_allow(harness_id: str, now: float) -> bool:
+    """Fixed-window per-harness rate gate (the turn-usage twin)."""
+    with _channel_rate_lock:
+        if len(_channel_signal_rate) > _CHANNEL_RATE_MAX_KEYS:
+            for key in [
+                k
+                for k, (window, _) in _channel_signal_rate.items()
+                if now - window >= _CHANNEL_SIGNAL_RATE_WINDOW_S
+            ]:
+                del _channel_signal_rate[key]
+            while len(_channel_signal_rate) > _CHANNEL_RATE_MAX_KEYS:
+                _channel_signal_rate.pop(next(iter(_channel_signal_rate)))
+        entry = _channel_signal_rate.get(harness_id)
+        if entry is None or now - entry[0] >= _CHANNEL_SIGNAL_RATE_WINDOW_S:
+            _channel_signal_rate[harness_id] = (now, 1)
+            return True
+        if entry[1] >= _CHANNEL_SIGNAL_RATE_LIMIT:
+            return False
+        _channel_signal_rate[harness_id] = (entry[0], entry[1] + 1)
+        return True
+
+
+@app.post("/signals/tool-calls", status_code=202)
+async def post_tool_calls_signal(request: Request) -> dict[str, Any]:
+    """Record one harness tool-call channel signal (ADR-0053 B1.3).
+
+    Fire-and-forget telemetry for the B1.1 wrapper: one per-session
+    counter chunk lands as a ``codemode_channel`` signal row; the B1.3
+    manager job reconciles the summed n against the server-processed m
+    rows. Returns ``202 {"accepted": 1}``. Oversized bodies → 413
+    (checked on the RAW body, BEFORE model parsing); a harness exceeding
+    the per-harness rate cap → 429; validation refusals (shape, the
+    closed reason-slug domain) → 422 with the contract message; a
+    disabled metrics plane → 503. No body content is ever logged.
+    """
+    _track_http_call()
+    # The size cap fires on the RAW body (the turn-usage precedent).
+    raw_len = request.headers.get("content-length", "")
+    if raw_len.isdigit() and int(raw_len) > _CHANNEL_SIGNAL_MAX_BODY_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"tool-calls signal exceeds {_CHANNEL_SIGNAL_MAX_BODY_BYTES} bytes",
+        )
+    body = await request.body()
+    if len(body) > _CHANNEL_SIGNAL_MAX_BODY_BYTES:  # chunked / missing header leg
+        raise HTTPException(
+            status_code=413,
+            detail=f"tool-calls signal exceeds {_CHANNEL_SIGNAL_MAX_BODY_BYTES} bytes",
+        )
+    try:
+        req = ToolCallSignalIn.model_validate_json(body)
+    except ValidationError as exc:
+        # The 422 contract is rendered by hand (body parsing bypassed above).
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not _channel_rate_allow(req.harness_id, time.time()):
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"tool-calls rate cap exceeded for harness {req.harness_id!r}"
+                f" (max {_CHANNEL_SIGNAL_RATE_LIMIT}/min)"
+            ),
+        )
+    store = getattr(get_manager(), "_vitals_store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="metrics plane unavailable (disabled)")
+    try:
+        row_id = store.record_codemode_channel_signal(
+            seq=req.seq,
+            count=req.n,
+            transport_errors=req.transport_errors,
+            reasons=req.reason_counts,
+        )
+    except ValueError as exc:
+        # Store-side contract refusal (reason-slug domain etc.) — 422.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if row_id is None:
+        raise HTTPException(status_code=503, detail="metrics plane write failed")
+    return {"accepted": 1}
+
+
+# ── end ADR-0053 B1.3 tool-calls signal block ──────────────────────────────────
 # ── Situation brief (nhi-9/nhi-14, NOTAM form) ────────────────────────────────
 # ── [ambient-brief slice] everything in THIS block belongs to nhi-9; other ───
 # ── lines own their own sections — do not edit across the marker. ─────────────
