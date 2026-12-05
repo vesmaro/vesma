@@ -65,7 +65,8 @@ ADR-0053 B1.2 — the typed skip journal + the unscanned mark. Every
 ``post_tool_call`` skip of the output-interception channel is a TYPED
 ledger event (``codemode_events``, ``kind='fallback'``,
 ``meta.skip_reason`` from the born-final ``CODEMODE_SKIP_REASONS`` —
-``over_cap`` / ``compress_off`` / ``timeout`` here; ``scan_masked`` is
+``over_cap`` / ``compress_off`` / ``timeout`` / ``no_gain`` here;
+``scan_masked`` is
 written by the CCR issuance path in the manager; ``transport_error`` is
 reserved for the B1.3 reconciliation job) AND, when the raw output
 reaches the caller unscanned, the response carries ``unscanned: true``
@@ -416,6 +417,31 @@ def post_tool_call(
     true`` too). A raw passthrough with neither the mark nor the event
     is forbidden — the fail-closed ledger semantics of the ADR's
     «молчаливый fail-open не акцептируем».
+
+    No-gain guard (B1.5, defect 1611406c): a compression that does not
+    EARN its window duplicate is skipped — the harness keeps its raw
+    output instead of appending a near-verbatim "compressed" copy (the
+    measured token-negative branch: ≈0% reduction on real MCP JSON /
+    file-read / bash outputs, ≈70K duplicate chars over 20 emissions).
+    Two legs, both typed ``skip_reason: 'no_gain'`` +
+    ``unscanned: true`` + the fallback event (the B1.2 discipline; the
+    row counts in the B1.3 reconcile's m-side and its reasons map, so
+    the drift semantics are unchanged):
+
+    * the LOWER BOUND — ``hooks.min_output_chars`` (default 2,048
+      chars, 0 disables): an output below the bound skips BEFORE any
+      compression attempt (no worker thread, no compress call — the
+      cheap pre-check); raw unscanned passthrough, compress_off
+      semantics.
+    * the GAIN THRESHOLD — ``hooks.min_reduction_pct`` (default 10%,
+      the ``reduction_pct`` field is already in the CCR envelope): the
+      compress runs (its cache row lands — the timeout path's accepted
+      background-landing pattern; a later identical output hits the
+      cache) but a below-threshold result has its
+      ``compressed_text``/``marker`` WITHHELD from the response — the
+      response carries no content at all. A NEGATIVE reduction (the
+      compressed body bigger than the input) skips under ANY
+      non-negative threshold; 0 keeps only that expansion guard.
     """
     _require_identity(session, project, agent)
     if not isinstance(tool_name, str) or not tool_name.strip():
@@ -562,6 +588,45 @@ def post_tool_call(
             scanned["redacted_patterns"] = scan.redacted_patterns
         return scanned
 
+    # B1.5 no-gain guard, LOWER BOUND leg (defect 1611406c): below the
+    # minimum output size the compression is not even attempted — a tiny
+    # output has nothing to squeeze, and the marker-headed envelope would
+    # only duplicate the window. The check is deliberately CHEAP and
+    # EARLY: no worker thread, no compress call, no scan (the
+    # compress_off semantics — the raw passthrough stays in the harness
+    # window with its unscanned mark, and the typed event keeps the skip
+    # loud and countable in the B1.3 reconcile).
+    min_chars = mgr.settings.hooks.min_output_chars
+    if min_chars and len(output_text) < min_chars:
+        logger.info(
+            "hooks.post_tool_call: output_text below the compression floor "
+            "(%d < %d chars) — no_gain skip, no compress attempt; session=%s "
+            "project=%s agent=%s tool=%s",
+            len(output_text),
+            min_chars,
+            session,
+            project,
+            agent,
+            tool_name,
+        )
+        mgr.record_codemode_skip_event(skip_reason="no_gain", verb=tool_name)
+        return {
+            "hook": "post_tool_call",
+            "session": session,
+            "project": project,
+            "agent": agent,
+            "tool_name": tool_name,
+            "auto_compress": True,
+            "compressed": False,
+            "unscanned": True,
+            "skip_reason": "no_gain",
+            "note": (
+                f"output_text below hooks.min_output_chars ({len(output_text)} < "
+                f"{min_chars}) — compression not attempted (B1.5 no-gain guard); "
+                "output stays raw in the window, NOT scanned (ADR-0053 unscanned mark)"
+            ),
+        }
+
     # ADR-0053 B1.2: the synchronous budget. The compress runs on a
     # worker thread so an over-budget compress cannot stall the agent
     # turn (the decision_jev privacy-scan timebox pattern; CPython
@@ -621,6 +686,54 @@ def post_tool_call(
             agent=agent,
             session=session,
         )
+    # B1.5 no-gain guard, GAIN THRESHOLD leg (defect 1611406c): the
+    # compress has RUN — below the gain threshold its result is withheld:
+    # the response carries NO compressed_text/marker/ccr at all, so the
+    # harness window keeps the raw output instead of appending a
+    # near-verbatim duplicate. The compress's own side effects stay (the
+    # timeout path's accepted background-landing pattern: the cache row
+    # is content-addressed and idempotent — a later identical output hits
+    # the cache and pays nothing). A NEGATIVE reduction (the compressed
+    # body larger than the input) skips under ANY non-negative threshold;
+    # min_reduction_pct=0 keeps only that expansion guard.
+    raw_reduction = ccr.get("reduction_pct")
+    reduction = (
+        float(raw_reduction)
+        if isinstance(raw_reduction, (int, float)) and not isinstance(raw_reduction, bool)
+        else 0.0
+    )
+    min_reduction_pct = mgr.settings.hooks.min_reduction_pct
+    if reduction < min_reduction_pct:
+        logger.info(
+            "hooks.post_tool_call: compression gain %g%% below hooks.min_reduction_pct "
+            "(%g%%) — no_gain skip, compressed_text withheld; session=%s project=%s "
+            "agent=%s tool=%s",
+            reduction,
+            min_reduction_pct,
+            session,
+            project,
+            agent,
+            tool_name,
+        )
+        mgr.record_codemode_skip_event(skip_reason="no_gain", verb=tool_name)
+        return {
+            "hook": "post_tool_call",
+            "session": session,
+            "project": project,
+            "agent": agent,
+            "tool_name": tool_name,
+            "auto_compress": True,
+            "compressed": False,
+            "unscanned": True,
+            "skip_reason": "no_gain",
+            "note": (
+                f"compression gain {reduction:g}% below hooks.min_reduction_pct "
+                f"({min_reduction_pct:g}%) — compressed_text withheld (B1.5 no-gain "
+                "guard); output stays raw in the window, NOT scanned (ADR-0053 "
+                "unscanned mark); the CCR row landed — future identical outputs "
+                "hit the cache"
+            ),
+        }
     logger.info(
         "hooks.post_tool_call: session=%s project=%s agent=%s tool=%s "
         "auto_compress=on cached=%s reduction_pct=%s dropped_items=%d",

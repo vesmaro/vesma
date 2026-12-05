@@ -73,7 +73,14 @@ def _settings(
     hooks: dict[str, Any] | None = None,
     **ccr: Any,
 ) -> Settings:
-    base_hooks: dict[str, Any] = {"auto_compress": False}
+    # The B1.2 suite pins the PRE-B1.5 contracts, so the no-gain guard
+    # knobs are disabled here (B1.5 pins its own defaults and legs in
+    # tests/test_codemode_b15_no_gain.py).
+    base_hooks: dict[str, Any] = {
+        "auto_compress": False,
+        "min_output_chars": 0,
+        "min_reduction_pct": 0.0,
+    }
     base_hooks.update(hooks or {})
     settings = Settings(
         vesma={
@@ -181,12 +188,15 @@ class TestC5SkipMetaGate:
         assert {"skip_reason", "seq"} <= CODEMODE_META_ALLOWLIST
 
     def test_skip_reason_enum_closed_set(self) -> None:
+        # B1.5 added ``no_gain`` (the compression gain below the hooks
+        # threshold/floor — the born-final enum grows once per wave).
         assert set(CODEMODE_SKIP_REASONS) == {
             "transport_error",
             "timeout",
             "over_cap",
             "scan_masked",
             "compress_off",
+            "no_gain",
         }
 
     def test_every_enum_slug_accepted(self) -> None:

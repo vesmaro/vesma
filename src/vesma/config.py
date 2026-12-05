@@ -620,6 +620,34 @@ class HooksConfig(BaseModel):
     # timebox. The per-call ``deadline_ms`` argument overrides per
     # invocation.
     post_tool_call_deadline_ms: int = Field(default=300, ge=0, le=60_000)
+    # B1.5 no-gain guard, lower bound (defect 1611406c): ``post_tool_call``
+    # outputs SMALLER than this many characters skip the compression
+    # entirely — the cheap pre-check runs BEFORE any compression attempt
+    # (no worker thread, no compress call): a tiny output has nothing to
+    # squeeze, and handing back a near-verbatim "compressed" body would
+    # only duplicate the window (the measured token-negative branch).
+    # The skip is the typed B1.2 ledger event ``skip_reason: 'no_gain'``
+    # and the raw passthrough carries ``unscanned: true`` (the
+    # compress_off semantics — nothing was scanned on this path). 0
+    # disables the lower bound. The unit suffix follows the
+    # ``max_output_chars`` chars convention.
+    min_output_chars: int = Field(default=2_048, ge=0)
+    # B1.5 no-gain guard, gain threshold (defect 1611406c): a finished
+    # compression whose ``reduction_pct`` (already in the CCR envelope)
+    # lands BELOW this percentage has its ``compressed_text``/``marker``
+    # WITHHELD from the hook response (``compressed: false``,
+    # ``skip_reason: 'no_gain'``, the raw output stays in the harness
+    # window) — appending a ≈0% "compressed" duplicate measured
+    # token-negative on real tool outputs (MCP JSON / file reads / bash).
+    # The compress itself has already run and its cache row landed (the
+    # timeout path's accepted background-landing pattern) — a later
+    # identical output hits the cache and pays nothing. A NEGATIVE
+    # reduction (the compressed body larger than the input) skips under
+    # ANY non-negative threshold — compression must never make the
+    # window bigger. 0 keeps only that expansion guard. The reconcile
+    # n↔m accounting is unchanged: the skip is the typed ``no_gain``
+    # fallback row (counts in m, attributed in the reasons map).
+    min_reduction_pct: float = Field(default=10.0, ge=0.0, le=100.0)
 
 
 class LanesConfig(BaseModel):

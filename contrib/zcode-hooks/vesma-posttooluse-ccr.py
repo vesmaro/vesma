@@ -14,7 +14,15 @@ camelCase spellings occur in live payloads). The wrapper:
    response and prints ONE HookJSONOutput envelope — the harness appends
    it to the context as ``additionalContext`` (the B0 spike verdict:
    hook output is append-only; native output substitution is a later B1
-   design item);
+   design item) — BUT only through the B1.5 no-gain guard: the envelope
+   is printed only when ``compressed_text`` is MEANINGFULLY shorter than
+   the raw output (an independent client-side ratio check —
+   defense-in-depth against a loosened server threshold) and the raw
+   output clears the minimum-size floor. A suppressed envelope is
+   counted locally in the channel window's reasons map under
+   ``no_gain`` (the slug the B1.5 enum addition admits on the signal
+   body) — an envelope-less attempt still counts in n (it happened),
+   but it is not silent.
 3. keeps the B1.3 n-side bookkeeping (ADR-0053 §Контролы B п.3): a
    per-session counter of its own channel attempts (n) and transport
    failures (POST failed / timed out / non-2xx — the client-side
@@ -28,9 +36,12 @@ camelCase spellings occur in live payloads). The wrapper:
 Fail-open contract (ADR-0053 §B controls): a DEADLINE of 10 s
 (overridable). On timeout, refused call, or any error the script prints
 NOTHING and exits 0 — an empty successful hook answer, so the agent turn
-never stalls or fails on telemetry. Skips are loud server-side, not
-client-side: the core logs the typed skip events and the channel
-reconciliation (n↔m) counts the drift (B1 gate). The counter chunk is
+never stalls or fails on telemetry. Skips are loud server-side (the
+core logs the typed skip events and the channel reconciliation (n↔m)
+counts the drift — the B1 gate), and the ONE client-side skip — the B1.5
+no-gain guard suppressing a near-verbatim envelope — is counted locally
+in the window's reasons map (``no_gain``), never silent. The counter
+chunk is
 sent at the END of the hook, bounded by the SAME deadline budget, and a
 failed signal send never loses the counters — the window simply stays
 pending and the next trigger re-sends it (at-least-once, dedup-free by
@@ -72,6 +83,22 @@ DEFAULT_DEADLINE_S = 10.0
 
 #: Floor for the derived HTTP timeout — too small to be useful → skip.
 MIN_HTTP_TIMEOUT_S = 0.5
+
+#: B1.5 no-gain guard (defect 1611406c), client-side defense-in-depth:
+#: the envelope goes out ONLY for a genuinely shorter compressed body.
+#: Two legs, both env-overridable (the existing knob style); the
+#: ``_env_int`` / ``_env_float`` helpers reject non-positive values, so
+#: the guard cannot be disabled from the environment — it is a floor,
+#: not a preference:
+#:   * ``VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS`` — outputs smaller than
+#:     this never get an envelope (default aligned with the server's
+#:     ``hooks.min_output_chars`` default of 2,048);
+#:   * ``VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO`` — the compressed body
+#:     must be at most this FRACTION of the raw output's length
+#:     (default 0.8, i.e. ≥20% shorter), independent of whatever the
+#:     server's own threshold decided.
+MIN_OUTPUT_CHARS = 2_048
+MAX_COMPRESSED_RATIO = 0.8
 
 #: B1.3 signal cadence: send the counter chunk after this many channel
 #: attempts in the window, or when the window is this many seconds old.
@@ -220,6 +247,23 @@ def build_context_envelope(compressed_text: str) -> dict[str, Any]:
     }
 
 
+def is_no_gain(output_text: str, compressed_text: str) -> bool:
+    """The B1.5 client-side no-gain guard (defense-in-depth).
+
+    True → the envelope must NOT be emitted: the raw output is below the
+    size floor, or the compressed body is not meaningfully shorter than
+    the raw output (the length ratio check is computed HERE, from the
+    bytes this wrapper itself sent — never from a server-declared
+    field). A duplicate in the ``additionalContext`` lane is
+    token-negative: the window pays for the raw output AND the copy.
+    """
+    min_chars = _env_int("VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS", MIN_OUTPUT_CHARS)
+    if len(output_text) < min_chars:
+        return True
+    max_ratio = _env_float("VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO", MAX_COMPRESSED_RATIO)
+    return len(compressed_text) > max_ratio * len(output_text)
+
+
 # ── B1.3: the n-side channel bookkeeping ──────────────────────────────────────
 
 
@@ -311,14 +355,28 @@ def save_channel_ledger(path: Path, ledger: dict[str, Any]) -> None:
         pass
 
 
-def record_attempt(ledger: dict[str, Any], reason_slug: str | None) -> None:
-    """One channel attempt: n always; on failure the class + the counter."""
+def record_attempt(
+    ledger: dict[str, Any],
+    reason_slug: str | None,
+    *,
+    skip_slug: str | None = None,
+) -> None:
+    """One channel attempt: n always; on failure the class + the counter.
+
+    ``skip_slug`` (B1.5) is a LOCAL skip attribution — an envelope
+    suppressed by the client-side no-gain guard counts under
+    ``no_gain`` in the window's reasons map WITHOUT touching
+    ``transport_errors`` (the attempt DID reach the core and was
+    answered; nothing transport-shaped failed).
+    """
     ledger["window"]["n"] = int(ledger["window"]["n"]) + 1
-    if reason_slug is None:
-        return
-    ledger["window"]["transport_errors"] = int(ledger["window"]["transport_errors"]) + 1
-    reasons = ledger["window"]["reasons"]
-    reasons[reason_slug] = int(reasons.get(reason_slug, 0)) + 1
+    if reason_slug is not None:
+        ledger["window"]["transport_errors"] = int(ledger["window"]["transport_errors"]) + 1
+        reasons = ledger["window"]["reasons"]
+        reasons[reason_slug] = int(reasons.get(reason_slug, 0)) + 1
+    if skip_slug is not None:
+        reasons = ledger["window"]["reasons"]
+        reasons[skip_slug] = int(reasons.get(skip_slug, 0)) + 1
 
 
 def should_send_signal(ledger: dict[str, Any], now: float) -> bool:
@@ -392,17 +450,21 @@ def run_channel_bookkeeping(
     reason_slug: str | None,
     remaining: float,
     started: float,
+    *,
+    skip_slug: str | None = None,
 ) -> None:
     """Persist the attempt and, when the window triggers, send the signal.
 
-    Called at the END of the hook (after the envelope is out). The signal
-    POST is bounded by the SAME deadline budget — it never outlives the
-    hook's contract; anything it fails at is swallowed (fail-open).
+    Called at the END of the hook (after the envelope decision is out).
+    ``skip_slug`` carries the B1.5 local no-gain attribution (see
+    :func:`record_attempt`). The signal POST is bounded by the SAME
+    deadline budget — it never outlives the hook's contract; anything
+    it fails at is swallowed (fail-open).
     """
     try:
         ledger_path = channel_ledger_path(session)
         ledger = load_channel_ledger(ledger_path)
-        record_attempt(ledger, reason_slug)
+        record_attempt(ledger, reason_slug, skip_slug=skip_slug)
         save_channel_ledger(ledger_path, ledger)
         if not should_send_signal(ledger, time.time()):
             return
@@ -464,12 +526,23 @@ def main() -> int:
             # the client-side transport_error the n-side must count.
             reason_slug = classify_transport_error(exc)
         compressed = obj.get("compressed_text")
+        skip_slug: str | None = None
         if isinstance(compressed, str) and compressed:
-            sys.stdout.write(json.dumps(build_context_envelope(compressed)) + "\n")
-            sys.stdout.flush()
-        # B1.3 bookkeeping LAST: the envelope is already out, the signal
-        # is bounded by the remaining budget, every failure is swallowed.
-        run_channel_bookkeeping(session, reason_slug, remaining, started)
+            # B1.5 no-gain guard: the envelope goes out only when the
+            # compressed body genuinely earns its window lane (the
+            # client's own ratio + floor check, independent of the
+            # server's threshold). A suppressed envelope is counted
+            # locally under ``no_gain`` — the attempt still counts in n,
+            # the skip is not silent.
+            if is_no_gain(output_text, compressed):
+                skip_slug = "no_gain"
+            else:
+                sys.stdout.write(json.dumps(build_context_envelope(compressed)) + "\n")
+                sys.stdout.flush()
+        # B1.3 bookkeeping LAST: the envelope decision is already out,
+        # the signal is bounded by the remaining budget, every failure
+        # is swallowed.
+        run_channel_bookkeeping(session, reason_slug, remaining, started, skip_slug=skip_slug)
     except Exception:
         pass
     return 0

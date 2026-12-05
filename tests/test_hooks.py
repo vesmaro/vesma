@@ -62,7 +62,14 @@ def _settings(
     hooks_max_output_chars: int | None = None,
     **ccr: Any,
 ) -> Settings:
-    hooks: dict[str, Any] = {"auto_compress": hooks_auto_compress}
+    # The no-gain guard knobs are disabled here: this suite pins the
+    # PRE-B1.5 post_tool_call contracts (B1.5 pins its own legs and
+    # defaults in tests/test_codemode_b15_no_gain.py).
+    hooks: dict[str, Any] = {
+        "auto_compress": hooks_auto_compress,
+        "min_output_chars": 0,
+        "min_reduction_pct": 0.0,
+    }
     if hooks_max_output_chars is not None:
         hooks["max_output_chars"] = hooks_max_output_chars
     settings = Settings(
