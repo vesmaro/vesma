@@ -442,12 +442,21 @@ CODEMODE_STOP_REASONS: tuple[str, ...] = (
 #: fail-open не акцептируем»). ``transport_error`` is RESERVED here for
 #: the channel reconciliation job (wave B1.3) — the hooks/manager
 #: writers of this wave never emit it themselves.
+#: B1.5 addition (defect 1611406c): ``no_gain`` — the compression gain
+#: does not justify the window duplicate: the output is below
+#: ``hooks.min_output_chars`` (compression never attempted — the cheap
+#: pre-check) or the achieved ``reduction_pct`` is below
+#: ``hooks.min_reduction_pct`` (the compress ran, its compressed_text is
+#: withheld). Same ledger discipline as every B1.2 slug: the fallback
+#: row counts in the B1.3 reconcile's m-side and lands in its reasons
+#: triage map (drift semantics unchanged).
 CODEMODE_SKIP_REASONS: tuple[str, ...] = (
     "transport_error",
     "timeout",
     "over_cap",
     "scan_masked",
     "compress_off",
+    "no_gain",
 )
 
 #: ``tokens_est`` / ``seq`` are integer-by-definition keys (strings

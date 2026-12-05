@@ -328,11 +328,58 @@ class TestWrapperUnit:
         }
 
 
+class TestNoGainGuard:
+    """The B1.5 client-side defense-in-depth (defect 1611406c): the
+    envelope goes out ONLY for a genuinely shorter compressed body over
+    the size floor — computed from the bytes THIS wrapper sent, never
+    from a server-declared field."""
+
+    def test_zero_compression_is_suppressed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS", raising=False)
+        monkeypatch.delenv("VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO", raising=False)
+        raw = "structured tool output " * 120  # 2,640 chars
+        assert ccr.is_no_gain(raw, raw) is True  # ≈0% compression
+        assert ccr.is_no_gain(raw, raw + "\n[compressed: h]") is True  # bigger than raw
+
+    def test_ninety_percent_compression_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS", raising=False)
+        monkeypatch.delenv("VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO", raising=False)
+        raw = "structured tool output " * 120  # 2,640 chars
+        compressed = "[compressed: h | 2640→264 chars]\n" + "x" * 235  # ~10% of raw
+        assert ccr.is_no_gain(raw, compressed) is False
+
+    def test_below_the_floor_suppresses_even_at_a_good_ratio(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS", raising=False)
+        monkeypatch.delenv("VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO", raising=False)
+        assert ccr.is_no_gain("tiny raw", "t") is True
+
+    def test_floor_env_knob_respected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS", "4")
+        monkeypatch.delenv("VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO", raising=False)
+        assert ccr.is_no_gain("tiny raw", "t") is False  # 9 chars ≥ 4, ratio 1/9
+
+    def test_ratio_env_knob_respected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        raw = "structured tool output " * 120
+        sixty = "x" * int(0.6 * len(raw))
+        thirty = "x" * int(0.3 * len(raw))
+        monkeypatch.delenv("VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS", raising=False)
+        monkeypatch.setenv("VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO", "0.5")
+        assert ccr.is_no_gain(raw, sixty) is True  # 60% of raw > 0.5
+        assert ccr.is_no_gain(raw, thirty) is False  # 30% of raw ≤ 0.5
+
+
 @pytest.fixture
 def ccr_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VESMA_AGENT_TOKEN_FILE", str(tmp_path / "no-such-token"))
     monkeypatch.delenv("VESMA_API_URL", raising=False)
     monkeypatch.delenv("VESMA_POSTTOOLUSE_TIMEOUT_S", raising=False)
+    # B1.5 hermeticity: the no-gain guard knobs resolve to their DEFAULTS
+    # (2,048 chars floor / 0.8 ratio) — envelope-flowing tests below use
+    # genuinely compressible payloads.
+    monkeypatch.delenv("VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS", raising=False)
+    monkeypatch.delenv("VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO", raising=False)
     monkeypatch.setenv("ZCODE_SESSION_ID", "sess_test")
     # B1.3 hermeticity: the wrapper's counter ledger + failure log live in
     # tmp_path — the REAL $XDG_RUNTIME_DIR tmpfs is never touched by tests.
@@ -347,7 +394,16 @@ def ccr_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestWrapperMain:
-    def test_success_prints_envelope_once(self, ccr_env: None) -> None:
+    def test_success_prints_envelope_once(
+        self, ccr_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B1.5: the payload clears the no-gain guard (a realistic
+        # over-the-floor output compressed to a marker-headed body).
+        big = "structured tool output " * 120  # 2,640 chars > 2,048
+        monkeypatch.setattr(
+            "sys.stdin",
+            _stdin(json.dumps({"tool_name": "Bash", "tool_response": big, "cwd": "/w/proj"})),
+        )
         with (
             patch.object(
                 ccr, "post_hook", return_value={"compressed_text": "[compressed: h] body"}
@@ -360,7 +416,7 @@ class TestWrapperMain:
             assert posted["project"] == "proj"
             assert posted["agent"] == "zcode"
             assert posted["tool_name"] == "Bash"
-            assert posted["output_text"] == "big output"
+            assert posted["output_text"] == big
             assert posted["auto_compress"] is True
             envelope = json.loads(out.getvalue())
         assert envelope["hookSpecificOutput"]["additionalContext"] == "[compressed: h] body"
@@ -455,7 +511,14 @@ class TestWrapperChannelLedger:
 
 
 class TestWrapperMainChannel:
-    def test_success_counts_n_and_persists(self, ccr_env: None) -> None:
+    def test_success_counts_n_and_persists(
+        self, ccr_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        big = "structured tool output " * 120  # clears the B1.5 floor
+        monkeypatch.setattr(
+            "sys.stdin",
+            _stdin(json.dumps({"tool_name": "Bash", "tool_response": big, "cwd": "/w/proj"})),
+        )
         with (
             patch.object(ccr, "post_hook", return_value={"compressed_text": "[c] x"}),
             patch.object(ccr.sys, "stdout", io.StringIO()),
@@ -464,6 +527,7 @@ class TestWrapperMainChannel:
         ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
         assert ledger["window"]["n"] == 1
         assert ledger["window"]["transport_errors"] == 0
+        assert ledger["window"]["reasons"] == {}
 
     def test_transport_error_counts_class_and_no_envelope(self, ccr_env: None) -> None:
         with (
@@ -476,6 +540,68 @@ class TestWrapperMainChannel:
         assert ledger["window"]["n"] == 1
         assert ledger["window"]["transport_errors"] == 1
         assert ledger["window"]["reasons"] == {"timeout": 1}
+
+
+class TestWrapperNoGainGuardMain:
+    """B1.5: the guard suppresses the envelope and the skip is counted
+    LOCALLY under ``no_gain`` (not silent, and NOT a transport error —
+    the attempt reached the core and was answered); n stays honest."""
+
+    def test_guard_failure_suppresses_envelope_and_counts_no_gain(self, ccr_env: None) -> None:
+        # default guard knobs: "big output" (11 chars) is below the
+        # 2,048 floor — the server "compressed" happily, the client
+        # refuses to duplicate it.
+        with (
+            patch.object(
+                ccr, "post_hook", return_value={"compressed_text": "[compressed: h] body"}
+            ) as post,
+            patch.object(ccr.sys, "stdout", io.StringIO()) as out,
+        ):
+            assert ccr.main() == 0
+            assert out.getvalue() == "", "a no-gain envelope must not be emitted"
+            assert post.call_count == 1, "the attempt happened — n counts it"
+        ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
+        assert ledger["window"]["n"] == 1, "honest n: the attempt still counts"
+        assert ledger["window"]["transport_errors"] == 0, "nothing transport-shaped failed"
+        assert ledger["window"]["reasons"] == {"no_gain": 1}
+
+    def test_server_skip_reason_response_emits_nothing(self, ccr_env: None) -> None:
+        """A server-side no_gain skip carries no compressed_text — the
+        wrapper emits nothing (the server owns that ledger row)."""
+        with (
+            patch.object(
+                ccr,
+                "post_hook",
+                return_value={"compressed": False, "skip_reason": "no_gain", "unscanned": True},
+            ),
+            patch.object(ccr.sys, "stdout", io.StringIO()) as out,
+        ):
+            assert ccr.main() == 0
+            assert out.getvalue() == ""
+        ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
+        assert ledger["window"]["n"] == 1
+        assert ledger["window"]["transport_errors"] == 0
+        assert ledger["window"]["reasons"] == {}, "no client-side double counting"
+
+    def test_guard_pass_emits_envelope_and_no_skip_reason(
+        self, ccr_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        big = "structured tool output " * 120
+        monkeypatch.setattr(
+            "sys.stdin",
+            _stdin(json.dumps({"tool_name": "Bash", "tool_response": big, "cwd": "/w/proj"})),
+        )
+        with (
+            patch.object(
+                ccr, "post_hook", return_value={"compressed_text": "[compressed: h] tiny"}
+            ),
+            patch.object(ccr.sys, "stdout", io.StringIO()) as out,
+        ):
+            assert ccr.main() == 0
+            assert "[compressed: h] tiny" in out.getvalue()
+        ledger = ccr.load_channel_ledger(ccr.channel_ledger_path("sess_test"))
+        assert ledger["window"]["n"] == 1
+        assert ledger["window"]["reasons"] == {}
 
     def test_signal_sent_on_threshold_resets_window(
         self, ccr_env: None, monkeypatch: pytest.MonkeyPatch
@@ -630,6 +756,13 @@ class TestFullHttpPath:
         token_file = tmp_path / "token"
         token_file.write_text("tok-456\n", encoding="utf-8")
         monkeypatch.setenv("VESMA_AGENT_TOKEN_FILE", str(token_file))
+        # B1.5: a realistic over-the-floor payload — the guard passes and
+        # the full HTTP path (token header, stub server) is exercised.
+        big = "structured tool output " * 120  # 2,640 chars > 2,048
+        monkeypatch.setattr(
+            "sys.stdin",
+            _stdin(json.dumps({"tool_name": "Bash", "tool_response": big, "cwd": "/w/proj"})),
+        )
         state = _StubState()
         state.status = 200
         state.response = {"compressed_text": "[compressed: k] short"}
@@ -657,6 +790,10 @@ def _settings(tmp: Path) -> Any:
             "db_name": "test.db",
         },
         vitals={"enabled": True},
+        # B1.5: the real-app integration tests pin the pre-B1.5 compress
+        # contracts (the guard legs live in tests/test_codemode_b15_no_gain.py),
+        # so the no-gain knobs are disabled in THIS harness.
+        hooks={"min_output_chars": 0, "min_reduction_pct": 0.0},
         code_graph={"enabled": True, "auto_index": False},
     )
     settings.resolve_paths()
