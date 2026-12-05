@@ -780,7 +780,9 @@ validation can later prove provenance.
 `on_session_start`, `tool_name`/`output_text`/`auto_compress`/`profile` for
 `post_tool_call`. `output_text` is capped at `hooks.max_output_chars`
 (default 1,048,576 chars, the context-rewrite caps convention; `0` disables)
-— an over-cap payload is rejected 422 BEFORE any write. The automation knob
+— an over-cap payload SKIPS the compression, never the scan: the scanned
+text returns with `skip_reason: 'over_cap'` (ADR-0053; the hook never
+rejects). The automation knob
 is a required PAIR at the config level: `hooks.auto_compress=true` is accepted
 only together with `ccr.validate_markers=true` in the same config (NHI-3
 secure defaults); the per-call `auto_compress` argument has no such
@@ -819,7 +821,19 @@ as `POST /context/assemble`, sync delivery pinned); `on_session_start` →
 `{checkpoints: [{id, content, created_at, redactions, …}], redactions}`
 (content issuance-scanned on this channel); `post_tool_call` → the CCR
 envelope with `compressed_text`/`marker` to substitute (or the off-envelope
-`{auto_compress: false, compressed: false}` when not enabled). With
+`{auto_compress: false, compressed: false}` when not enabled). A compression
+that does not happen returns `{compressed: false, skip_reason, …}` with a
+typed reason (ADR-0053 B1.2/B1.5): `compress_off` (autocompression off),
+`over_cap` (over `hooks.max_output_chars` — the secret scan still runs, the
+scanned text returns in `output_text`), `timeout` (over the synchronous
+budget — per-call `deadline_ms`, else `hooks.post_tool_call_deadline_ms`,
+default 300 ms), and `no_gain` (the B1.5 no-gain guard: the compression did
+not EARN its window duplicate — below `hooks.min_output_chars`, default
+2,048 chars, it is not attempted at all; below `hooks.min_reduction_pct`,
+default 10.0%, the compress runs and its cache row lands, but
+`compressed_text`/`marker` are withheld and the response carries no
+content). A raw passthrough always carries `unscanned: true`; every skip
+writes a typed ledger event. With
 `include_awareness=true`, `pre_llm_call` additionally returns an `awareness`
 meta key and the rendered awareness + operational-picture sections ride the
 `text` tail (see [`mcp-tools.md` → `vesma_awareness`](mcp-tools.md#vesma_awareness)).

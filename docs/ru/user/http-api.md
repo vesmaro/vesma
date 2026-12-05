@@ -782,7 +782,9 @@ curl -s -X POST http://127.0.0.1:8000/context/rewrite \
 `on_session_start`, `tool_name`/`output_text`/`auto_compress`/`profile` для
 `post_tool_call`. `output_text` ограничен капом `hooks.max_output_chars`
 (по умолчанию 1 048 576 символов, конвенция капов context-rewrite; `0`
-отключает) — превышение отклоняется с 422 ДО любой записи. Ручка
+отключает) — превышающий payload ПРОПУСКАЕТ сжатие, но не скан:
+отсканированный текст возвращается с `skip_reason: 'over_cap'` (ADR-0053;
+хук не отклоняет). Ручка
 автоматизации — обязательная ПАРА на уровне конфига: `hooks.auto_compress=true`
 принимается только вместе с `ccr.validate_markers=true` в том же конфиге
 (secure defaults NHI-3); точечный аргумент `auto_compress` этого не требует.
@@ -820,7 +822,20 @@ curl -s -X POST http://127.0.0.1:8000/hooks/post_tool_call \
 → `{checkpoints: [{id, content, created_at, redactions, …}], redactions}`
 (контент сканируется на выдаче в самом канале); `post_tool_call` → конверт CCR
 с `compressed_text`/`marker` для подстановки (или выключенный конверт
-`{auto_compress: false, compressed: false}`). С `include_awareness=true`
+`{auto_compress: false, compressed: false}`). Несостоявшееся сжатие
+возвращает `{compressed: false, skip_reason, …}` с типизированной причиной
+(ADR-0053 B1.2/B1.5): `compress_off` (автосжатие выключено), `over_cap`
+(сверх `hooks.max_output_chars` — секрет-скан всё равно выполняется,
+отсканированный текст возвращается в `output_text`), `timeout` (сжатие не
+уложилось в синхронный бюджет — аргумент вызова `deadline_ms`, иначе ручка
+`hooks.post_tool_call_deadline_ms`, по умолчанию 300 мс) и `no_gain`
+(no-gain guard B1.5: сжатие не ЗАСЛУЖИЛО дубль в окне — ниже
+`hooks.min_output_chars`, по умолчанию 2 048 символов, оно даже не
+запускается; ниже `hooks.min_reduction_pct`, по умолчанию 10.0%, compress
+выполняется и его строка кэша ложится, но `compressed_text`/`marker`
+придерживаются и ответ не несёт контента). Каждый сырой пропуск несёт
+`unscanned: true`; каждый пропуск пишет типизированное событие в ledger.
+С `include_awareness=true`
 `pre_llm_call` дополнительно возвращает ключ `awareness`, а отрендеренные
 секции awareness и операционной картины едут в хвосте `text`
 (см. [`mcp-tools.md` → `vesma_awareness`](mcp-tools.md#vesma_awareness)).

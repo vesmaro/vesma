@@ -18,7 +18,7 @@ stable path first).
 | Script | zcode event | Calls | Effect |
 |---|---|---|---|
 | `vesma-turn-usage-sender.py` | `Stop` | `POST /signals/turn-usage` | Per-turn usage money rows + shadow coverage (B2 plane: `codemode-shadow-v1` gets fed in prod) |
-| `vesma-posttooluse-ccr.py` | `PostToolUse` | `POST /hooks/post_tool_call` | Secret-scan + CCR compression of raw tool output; the marker-headed `compressed_text` returns to the context as `additionalContext` (B1 plane) |
+| `vesma-posttooluse-ccr.py` | `PostToolUse` | `POST /hooks/post_tool_call` | Secret-scan + CCR compression of raw tool output; the marker-headed `compressed_text` returns to the context as `additionalContext` (B1 plane) — but only when the compression meaningfully shortens the output (the B1.5 no-gain guard) |
 
 Both scripts are **fail-open by contract** (ADR-0053 §B controls): any
 failure — missing payload, unreadable rollout, dead core, timeout — exits 0
@@ -51,6 +51,37 @@ reconciliation (n↔m) live in the core, not in the hooks.
   item); >10K symbols are moved to the artifact store by the harness itself.
 - **Deadline** — the wrapper enforces its own 10 s deadline (overridable);
   a timeout returns an EMPTY successful answer, never a stalled turn.
+
+## The B1.5 no-gain guard
+
+A compression that does not EARN its context lane is suppressed instead of
+appending a near-verbatim duplicate: the append-only `additionalContext`
+lane makes the model window pay TWICE (raw output + copy) — a branch
+measured token-negative on real tool outputs (≈0% reduction on MCP JSON /
+file reads / bash output). Two server legs, both the typed
+`skip_reason: 'no_gain'`:
+`hooks.min_output_chars` (default 2,048 chars — below the floor the
+compression is not even attempted) and `hooks.min_reduction_pct` (default
+10.0% — the compress ran and its cache row landed, but a below-threshold
+`compressed_text` is withheld).
+
+The wrapper adds the client-side defense-in-depth: it re-checks the SAME
+two conditions from the bytes it itself sent —
+`VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS` (default 2,048, aligned with the
+server floor) and `VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO` (default 0.8:
+the envelope prints only when the compressed body is at most 80% of the raw
+length, i.e. ≥20% shorter) — and prints nothing otherwise. A suppressed
+envelope is counted LOCALLY in the window's reasons map under `no_gain`
+(the attempt still counts in n; nothing transport-shaped failed). Both env
+knobs are floors, not switches: a non-positive value falls back to the
+default — the guard cannot be disabled from the environment.
+
+**Version skew — update the pair.** The wrapper's local skips ride the
+`POST /signals/tool-calls` reasons map, whose slug domain is CLOSED on the
+core side; `no_gain` exists there only since B1.5. A NEW wrapper against an
+OLD core gets its signal chunks refused 422 (fail-closed — the whole row,
+not just the unknown slug), so the window never closes: update the wrapper
+and the core AS A PAIR.
 
 ## Auth channel
 
@@ -162,6 +193,8 @@ curl -s http://127.0.0.1:8787/health
 | `VESMA_TURN_USAGE_LOG` | unset = no log file | failure-only, content-free lines (capped at 200) |
 | `VESMA_TURN_USAGE_HTTP_TIMEOUT_S` | `5` | sender HTTP timeout |
 | `VESMA_POSTTOOLUSE_TIMEOUT_S` | `10` | wrapper whole-hook deadline |
+| `VESMA_POSTTOOLUSE_MIN_OUTPUT_CHARS` | `2048` | no-gain guard floor (B1.5): raw outputs smaller than this never get an envelope; aligned with the server's `hooks.min_output_chars`; non-positive → default (cannot disable) |
+| `VESMA_POSTTOOLUSE_MAX_COMPRESSED_RATIO` | `0.8` | no-gain guard ratio (B1.5): the envelope prints only when the compressed body is ≤ this fraction of the raw length (≥20% shorter); non-positive → default (cannot disable — defense-in-depth) |
 | `VESMA_CODEMODE_CHANNEL_LEDGER_DIR` | same dir as the sender ledger (`$XDG_RUNTIME_DIR/vesma-turn-usage`, fallback `/dev/shm/...`) | wrapper n-counters ledger (B1.3), file `channel-<session>.json` |
 | `VESMA_CODEMODE_SIGNAL_EVERY_CALLS` | `20` | send the counter chunk after N wrapper calls |
 | `VESMA_CODEMODE_SIGNAL_EVERY_SEC` | `600` | ...or when the window is this old (seconds) |
@@ -175,10 +208,13 @@ curl -s http://127.0.0.1:8787/health
   fail-opens silently), then the sender's ledger: a turn id already in the
   ledger is never re-POSTed (delete the ledger file to force a replay — the
   money plane dedups, the coverage INSERT duplicates, so do it knowingly).
-- **422 from the wrapper** — `output_text` over `hooks.max_output_chars`
-  (default 1 MiB): the boundary refuses oversized payloads; per ADR-0053
-  over-cap skips compression, NOT the scan — that typed skip is the
-  server-side behavior the channel reconciliation counts.
+- **422 (the window counts `http_4xx`)** — with a current core this is NOT
+  the over-cap path: per ADR-0053 over-cap skips compression, NOT the scan
+  (server-side `skip_reason: over_cap`, no error). A 422 on
+  `POST /signals/tool-calls` most often means the B1.5 pairing is violated —
+  a new wrapper reporting `no_gain` against an old core whose closed slug
+  domain predates it; update wrapper and core AS A PAIR (see the no-gain
+  guard section).
 - **429** — the per-harness rate cap (120 signals/min) fired; a healthy
   Stop cadence is orders of magnitude below it.
 - **Hooks never fire** — the hooks key is read at session start: start a
