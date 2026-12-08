@@ -46,8 +46,12 @@ targets:
   # Generic VS Code (editor-side "Local harness"). The editor mcp.json
   # (~/.config/Code/User/mcp.json) carries a top-level "servers" map — the
   # editor/Local-harness schema, upstream-DEPRECATED with removal announced
-  # for Feb 2027. We keep writing it for the transition period (format:
-  # vscode); the Copilot-harness target above is the primary registration.
+  # for Feb 2027. Single-carrier (owner-ratified 2026-12-08): the Copilot
+  # harness config (~/.copilot/mcp-config.json, managed by the copilot
+  # target) is the ONLY user-level carrier; the editor surface is not
+  # written anymore (VS Code's own Migrations flow moves editor entries
+  # into the harness config), and setup/update remove stale vesma entries
+  # left there by older releases.
   generic-copilot:
     detect:
       - path: "~/.config/Code/User/prompts"
@@ -56,8 +60,7 @@ targets:
     format: copy
     precedence: overlay+mirror
     mcp:
-      config: "~/.config/Code/User/mcp.json"
-      format: vscode
+      disabled: true
 
   # Cursor. The instructions pack copies into ~/.cursor/rules/ as stamped
   # reference documents; the PRIMARY wiring is the MCP registration below

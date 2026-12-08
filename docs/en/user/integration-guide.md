@@ -108,12 +108,16 @@ vesma integration setup --target all               # every detected target
 > the officially documented Copilot harness ("Agent Host") layout: user MCP
 > registers in `~/.copilot/mcp-config.json` (top-level `mcpServers`,
 > auto-discovery on by default), and skills deploy in the official folder
-> form `~/.copilot/skills/<name>/SKILL.md` instead of flat files. The
-> editor-side `~/.config/Code/User/mcp.json` (top-level `servers`) is
-> upstream-deprecated (removal announced for Feb 2027) and is kept only as
-> the transition surface (`--target generic-copilot`). Re-running
-> `vesma integration setup` removes old stamped flat skills automatically
-> (self-healing). Note: VS Code/Copilot also compat-reads
+> form `~/.copilot/skills/<name>/SKILL.md` instead of flat files.
+> **Single-carrier (owner-ratified 2026-12-08):** the harness config is the
+> ONLY user-level MCP carrier. The editor-side `~/.config/Code/User/mcp.json`
+> (top-level `servers`) is upstream-deprecated (removal announced for
+> Feb 2027) and is NOT written anymore — VS Code's own Migrations flow moves
+> editor entries into the harness config, and `vesma integration setup` /
+> `vesma integration update` remove a stale vesma entry left there by older
+> releases automatically (self-healing). Re-running
+> `vesma integration setup` also removes old stamped flat skills
+> automatically. Note: VS Code/Copilot also compat-reads
 > `~/.agents/skills/` — when both the `copilot` and `agents` targets are
 > deployed on one machine, skill listings duplicate across catalogs; scope
 > the deployment with `--target` to avoid it.
