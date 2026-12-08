@@ -1868,11 +1868,12 @@ class IntegrationManager:
         """Register the MCP server for a target (or the legacy VS Code path).
 
         Targets that declare ``mcp.config`` in targets.yaml (zcode, agents,
-        cursor, claude-code, windsurf) are registered by an in-place JSON
-        merge that preserves every other key in the file; the ``codex``
-        target goes through the dedicated TOML-merge engine. Targets
-        without one fall back to ``mcp-setup.sh`` (VS Code ``mcp.json``),
-        keeping the historical behaviour.
+        cursor, claude-code, windsurf, copilot, generic-copilot) are
+        registered by an in-place JSON merge that preserves every other key
+        in the file; the ``codex`` target goes through the dedicated
+        TOML-merge engine. Targets without one fall back to
+        ``mcp-setup.sh`` (the legacy editor ``mcp.json`` writer), keeping
+        the historical behaviour.
         """
         target = self.targets.get(target_name) if target_name else None
         if target is not None and target.mcp_format == "pi":
@@ -2097,6 +2098,13 @@ class IntegrationManager:
         ``env`` values (only missing keys are filled in). Only the
         ``vesma`` key is managed — an entry under any other name is
         foreign data, preserved untouched.
+
+        Server-map shapes by format: ``zcode`` nests under
+        ``mcp.servers``; ``opencode`` maps names directly under the
+        top-level ``mcp``; ``vscode`` (the VS Code editor "Local harness"
+        schema, upstream-deprecated — removal Feb 2027) uses a top-level
+        ``servers`` map; every other JSON format (``agents`` et al.) uses
+        the top-level ``mcpServers``.
         """
         cfg_path = target.mcp_config
         if cfg_path is None:  # register_mcp dispatch guarantees a path — fail closed
@@ -2114,6 +2122,12 @@ class IntegrationManager:
             # OpenCode: the "mcp" key maps server names DIRECTLY to entries
             # ({"type": "local", "command": [...]}) — no "servers" level.
             servers = data.setdefault("mcp", {})
+        elif target.mcp_format == "vscode":
+            # VS Code editor ("Local harness") schema: a top-level "servers"
+            # map — the shape scripts/mcp-setup.sh has always written. The
+            # editor surface is upstream-deprecated (removal Feb 2027); the
+            # merge stays additive per key (foreign servers preserved).
+            servers = data.setdefault("servers", {})
         else:
             servers = data.setdefault("mcpServers", {})
         if not isinstance(servers, dict):
@@ -2202,6 +2216,9 @@ class IntegrationManager:
             servers = mcp.get("servers") if isinstance(mcp, dict) else None
         elif target.mcp_format == "opencode":
             servers = data.get("mcp") if isinstance(data.get("mcp"), dict) else None
+        elif target.mcp_format == "vscode":
+            # VS Code editor ("Local harness") schema: top-level "servers".
+            servers = data.get("servers") if isinstance(data.get("servers"), dict) else None
         else:
             servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else None
         if servers is None:
@@ -2233,6 +2250,9 @@ class IntegrationManager:
         elif target.mcp_format == "opencode":
             if isinstance(data.get("mcp"), dict) and not data["mcp"]:
                 data.pop("mcp", None)
+        elif target.mcp_format == "vscode":
+            if isinstance(data.get("servers"), dict) and not data["servers"]:
+                data.pop("servers", None)
         else:
             if isinstance(data.get("mcpServers"), dict) and not data["mcpServers"]:
                 data.pop("mcpServers", None)
@@ -2350,8 +2370,23 @@ class IntegrationManager:
 
         This is the single entry point per owner request — ``vesma
         integration setup`` calls this for each detected target.
+
+        Self-healing (2026-12 vscode-structure-drift wave): after deploying,
+        the SAME stamped-orphan removal as ``update`` runs for the target
+        (:meth:`_remove_orphans`). ``setup`` is the documented (re-)entry
+        point — re-running it after a rename or a layout switch (e.g. the
+        copilot target's flat→nested skills move) must not accumulate
+        duplicates of files the pack no longer deploys. The safety contract
+        is the update() one: only files carrying the current-generation
+        ``vesma-integration`` stamp that are NOT destinations of the current
+        pack are removed (legacy mnemos-stamped and unstamped user files are
+        never touched; freshly deployed pack destinations are protected via
+        :meth:`_target_expected_dests`).
         """
         result = self.deploy(target_name, dry_run=dry_run)
+        # Self-heal: clear stamped orphans the pack no longer deploys
+        # (same engine as update() — deploy first, then clean).
+        self._remove_orphans(target_name, result, dry_run=dry_run)
 
         if register_mcp and not dry_run:
             ok, note = self.register_mcp(target_name=target_name, vesma_bin=vesma_bin)

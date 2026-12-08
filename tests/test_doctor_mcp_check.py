@@ -173,13 +173,71 @@ def test_check_is_report_only(fake_home: Path) -> None:
     assert list(fake_home.iterdir()) == [], "the check must never write anything"
 
 
-# ── Legacy well-known VS Code surface (wave W-B, #467) ────────────────────────
+# ── Legacy well-known VS Code editor surface (wave W-B, #467; 2026-12 relabel) ─
 
 
 @pytest.mark.parametrize("keygen", ["vesma", "mnemos"])
-def test_vscode_legacy_surface_is_seen(fake_home: Path, keygen: str) -> None:
-    """``~/.config/Code/User/mcp.json`` — the fix-path fallback — is checked."""
+def test_vscode_editor_surface_is_seen(fake_home: Path, keygen: str) -> None:
+    """``~/.config/Code/User/mcp.json`` — the editor "Local harness" surface.
+
+    The file carries a top-level ``servers`` map — the shape the legacy
+    ``mcp-setup.sh`` writes (the editor schema; the doctor reads it with
+    format ``vscode``, which ends the historical false "config without a
+    vesma entry" nag on a working setup).
+    """
     dest = fake_home / ".config" / "Code" / "User" / "mcp.json"
+    dest.parent.mkdir(parents=True)
+    servers: dict = {}
+    if keygen == "vesma":
+        servers["vesma"] = {"command": "vesma", "args": ["mcp-server"]}
+    else:
+        servers["mnemos"] = {"command": "vesma", "args": ["mcp-server"]}
+    dest.write_text(json.dumps({"servers": servers}), encoding="utf-8")
+
+    result = _check_mcp_server()
+    editor_label = "vscode-editor (Local harness; upstream removal Feb 2027)"
+    if keygen == "vesma":
+        assert result.status == CheckStatus.PASS
+        assert f"{editor_label}: vesma key" in result.detail
+    else:
+        assert result.status == CheckStatus.WARN
+        assert f"{editor_label}: stale legacy mnemos key" in result.detail
+
+
+def test_vscode_editor_foreign_only_config_is_reported(fake_home: Path) -> None:
+    """An editor config with only foreign MCP servers is an honest note, not a hit."""
+    dest = fake_home / ".config" / "Code" / "User" / "mcp.json"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(json.dumps({"servers": {"github": {"command": "gh"}}}), encoding="utf-8")
+
+    result = _check_mcp_server()
+    editor_label = "vscode-editor (Local harness; upstream removal Feb 2027)"
+    assert result.status == CheckStatus.WARN
+    assert f"{editor_label}: config without a vesma entry" in result.detail
+
+
+def test_vscode_editor_corrupt_config_does_not_crash(fake_home: Path) -> None:
+    dest = fake_home / ".config" / "Code" / "User" / "mcp.json"
+    dest.parent.mkdir(parents=True)
+    dest.write_text("{corrupt", encoding="utf-8")
+
+    result = _check_mcp_server()
+    editor_label = "vscode-editor (Local harness; upstream removal Feb 2027)"
+    assert result.status == CheckStatus.WARN
+    assert f"{editor_label}: config unreadable" in result.detail
+
+
+# ── First-class Copilot harness surface (2026-12 Agent Host shift) ────────────
+
+
+@pytest.mark.parametrize("keygen", ["vesma", "mnemos"])
+def test_copilot_harness_surface_is_seen(fake_home: Path, keygen: str) -> None:
+    """``~/.copilot/mcp-config.json`` — the Copilot harness user config.
+
+    Top-level ``mcpServers`` (format ``agents``, auto-discovery default-on)
+    — the PRIMARY registration location for the copilot target.
+    """
+    dest = fake_home / ".copilot" / "mcp-config.json"
     dest.parent.mkdir(parents=True)
     servers: dict = {}
     if keygen == "vesma":
@@ -191,31 +249,60 @@ def test_vscode_legacy_surface_is_seen(fake_home: Path, keygen: str) -> None:
     result = _check_mcp_server()
     if keygen == "vesma":
         assert result.status == CheckStatus.PASS
-        assert "vscode (legacy): vesma key" in result.detail
+        assert "copilot (harness): vesma key" in result.detail
     else:
         assert result.status == CheckStatus.WARN
-        assert "vscode (legacy): stale legacy mnemos key" in result.detail
+        assert "copilot (harness): stale legacy mnemos key" in result.detail
 
 
-def test_vscode_legacy_foreign_only_config_is_reported(fake_home: Path) -> None:
-    """A VS Code config with only foreign MCP servers is an honest note, not a hit."""
-    dest = fake_home / ".config" / "Code" / "User" / "mcp.json"
+def test_copilot_harness_foreign_only_config_is_reported(fake_home: Path) -> None:
+    """A harness config with only foreign MCP servers is an honest note, not a hit."""
+    dest = fake_home / ".copilot" / "mcp-config.json"
     dest.parent.mkdir(parents=True)
     dest.write_text(json.dumps({"mcpServers": {"github": {"command": "gh"}}}), encoding="utf-8")
 
     result = _check_mcp_server()
     assert result.status == CheckStatus.WARN
-    assert "vscode (legacy): config without a vesma entry" in result.detail
+    assert "copilot (harness): config without a vesma entry" in result.detail
 
 
-def test_vscode_legacy_corrupt_config_does_not_crash(fake_home: Path) -> None:
-    dest = fake_home / ".config" / "Code" / "User" / "mcp.json"
+def test_copilot_harness_corrupt_config_does_not_crash(fake_home: Path) -> None:
+    dest = fake_home / ".copilot" / "mcp-config.json"
     dest.parent.mkdir(parents=True)
     dest.write_text("{corrupt", encoding="utf-8")
 
     result = _check_mcp_server()
     assert result.status == CheckStatus.WARN
-    assert "vscode (legacy): config unreadable" in result.detail
+    assert "copilot (harness): config unreadable" in result.detail
+
+
+def test_registered_surfaces_produce_no_false_nag(fake_home: Path) -> None:
+    """Engine/script-registered files read correctly on BOTH surfaces.
+
+    The regression behind this wave: the editor file written by
+    ``mcp-setup.sh`` (top-level ``servers``) used to be read with the
+    ``mcpServers`` shape, so the doctor permanently nagged "config without
+    a vesma entry" on a working setup. A vesma key in either file (or both)
+    must never produce that note.
+    """
+    editor = fake_home / ".config" / "Code" / "User" / "mcp.json"
+    editor.parent.mkdir(parents=True)
+    editor.write_text(
+        json.dumps({"servers": {"vesma": {"command": "vesma", "args": ["mcp-server"]}}}),
+        encoding="utf-8",
+    )
+    harness = fake_home / ".copilot" / "mcp-config.json"
+    harness.parent.mkdir(parents=True)
+    harness.write_text(
+        json.dumps({"mcpServers": {"vesma": {"command": "vesma", "args": ["mcp-server"]}}}),
+        encoding="utf-8",
+    )
+
+    result = _check_mcp_server()
+    assert result.status == CheckStatus.PASS
+    assert "config without a vesma entry" not in result.detail
+    assert "vscode-editor (Local harness; upstream removal Feb 2027): vesma key" in result.detail
+    assert "copilot (harness): vesma key" in result.detail
 
 
 def test_registry_without_mcp_surfaces_is_not_applicable(
