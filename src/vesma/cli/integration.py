@@ -72,9 +72,11 @@ __all__ = [
     "DeployResult",
     "DeployStatus",
     "IntegrationManager",
+    "PluginCarrier",
     "Target",
     "TargetsConfig",
     "VerifyResult",
+    "find_plugin_carrier",
     "load_engine_manifest",
     "load_targets",
     "read_agents_md_version",
@@ -212,6 +214,99 @@ SCHEMAS_SOURCE_PIN = {
         "report.schema.json": ("084e03a3efb0ea7cf0fa9d6c5aa0474603030d72fbd05b2bb1e2225abe2297df"),
     },
 }
+
+# ── Plugin carrier (bootstrap-plugin design, owner-ratified 2026-12-08) ──────
+
+#: Root of VS Code agent-plugin installs. The published skills-only carrier
+#: lives under ``~/.vscode/agent-plugins/`` (today
+#: ``github.com/Korrnals/vscode-plugins/plugins/vesma/``, later the hub
+#: equivalent); when such a carrier is installed, it IS the MCP carrier and
+#: the CLI must not write a duplicate user-config entry.
+PLUGIN_CARRIER_ROOT = ".vscode/agent-plugins"
+
+#: A carrier directory is ANY directory with this name that carries a
+#: ``plugin.json`` manifest — the shape both the published layout and future
+#: hub layouts produce.
+PLUGIN_CARRIER_DIR_NAME = "vesma"
+PLUGIN_CARRIER_MANIFEST = "plugin.json"
+
+#: Maximum recursion depth (directories below the agent-plugins root) the
+#: carrier scan descends to. The known layout
+#: ``github.com/Korrnals/vscode-plugins/plugins/vesma`` sits exactly at
+#: depth 5; deeper trees are not traversed.
+PLUGIN_CARRIER_MAX_DEPTH = 5
+
+#: The Copilot harness user MCP config (``~/.copilot/mcp-config.json``) —
+#: the ONLY user-level carrier (single-carrier, owner-ratified 2026-12-08)
+#: and the write the plugin-carrier skip guards: when a vesma bootstrap
+#: plugin is installed under ``~/.vscode/agent-plugins/``, the CLI does not
+#: write a duplicate entry here (carrier = plugin when present, else user
+#: config).
+COPILOT_HARNESS_MCP_CONFIG = Path("~/.copilot/mcp-config.json")
+
+#: ``register_mcp`` note when the plugin carrier replaces the user-config
+#: write (the single-carrier shift: plugin when present, else user config).
+PLUGIN_CARRIER_MCP_NOTE = (
+    "MCP handled by plugin carrier (agent-plugins/vesma) — user config not duplicated"
+)
+
+
+@dataclass(frozen=True)
+class PluginCarrier:
+    """A detected vesma bootstrap-plugin carrier (2026-12-08 design).
+
+    ``version`` is parsed from the carrier's ``plugin.json`` when the
+    manifest is readable and carries a string ``version``; ``None``
+    otherwise (the carrier still counts — presence of the manifest is the
+    carrier signal, the version is display metadata).
+    """
+
+    root: Path
+    version: str | None
+
+
+def find_plugin_carrier(home: Path) -> PluginCarrier | None:
+    """Locate an installed vesma plugin carrier under this home.
+
+    Scans ``<home>/`` + :data:`PLUGIN_CARRIER_ROOT` recursively (bounded
+    depth, :data:`PLUGIN_CARRIER_MAX_DEPTH`) for a directory named
+    :data:`PLUGIN_CARRIER_DIR_NAME` containing a :data:`PLUGIN_CARRIER_MANIFEST`
+    manifest — covering both the published skills-only carrier layout and
+    any future agent-plugins hub layout. Cheap by contract: pure
+    filesystem, no network, early-exit on the first hit (deterministic
+    order). A ``vesma`` directory WITHOUT the manifest is not a carrier
+    and the scan keeps descending (a deeper carrier still counts); an
+    unreadable subtree is skipped, never fatal for a presence scan.
+    """
+    root = home / PLUGIN_CARRIER_ROOT
+    if not root.is_dir():
+        return None
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        directory, depth = stack.pop()
+        try:
+            children = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir():
+                continue
+            manifest = child / PLUGIN_CARRIER_MANIFEST
+            if child.name == PLUGIN_CARRIER_DIR_NAME and manifest.is_file():
+                return PluginCarrier(root=child, version=_read_plugin_version(manifest))
+            if depth + 1 < PLUGIN_CARRIER_MAX_DEPTH:
+                stack.append((child, depth + 1))
+    return None
+
+
+def _read_plugin_version(manifest: Path) -> str | None:
+    """Parse the carrier version from ``plugin.json`` (None when unusable)."""
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    version = data.get("version") if isinstance(data, dict) else None
+    return version if isinstance(version, str) and version else None
 
 
 class ArtefactKind(StrEnum):
@@ -1722,6 +1817,12 @@ class IntegrationManager:
         for stamped files and also unregisters the MCP server entry the
         pack registered (SEC-major #2, ArchCom 2026-10-01) — foreign MCP
         entries are never touched.
+
+        The plugin carrier (a bootstrap-plugin install under
+        ``~/.vscode/agent-plugins/``, owner-ratified 2026-12-08) is NOT
+        touched by uninstall — it belongs to the plugin manager, not to
+        this pack. Only the user-config MCP entry is cleaned here; a host
+        that keeps running through the carrier stays wired after uninstall.
         """
         target = self.targets.get(target_name)
         if target is None:
@@ -1926,12 +2027,30 @@ class IntegrationManager:
         call returns ``ok=True`` with the disabled note and never reaches
         the ``mcp-setup.sh`` fallback (the editor surface is upstream-
         deprecated and is cleaned, not written, by this pack).
+
+        Plugin-carrier shift (owner-ratified bootstrap-plugin design,
+        2026-12-08): when a vesma plugin carrier is installed under
+        ``~/.vscode/agent-plugins/``, the copilot target's harness config
+        write is SKIPPED — the plugin IS the MCP carrier, the CLI never
+        writes a duplicate user-config entry next to it (carrier = plugin
+        when present, else user config; installation order is irrelevant —
+        setup re-run after installing the carrier just stops writing).
         """
         target = self.targets.get(target_name) if target_name else None
         if target is not None and target.mcp_disabled:
             # Single-carrier: the harness config managed by another target is
             # the only carrier — never a failure, never the editor fallback.
             return True, "MCP registration disabled by registry (single-carrier)"
+        if (
+            target is not None
+            and target.mcp_config is not None
+            and target.mcp_config == _expand(str(COPILOT_HARNESS_MCP_CONFIG), self.home)
+            and self._plugin_carrier_present()
+        ):
+            # Plugin-carrier single-carrier shift: the installed bootstrap
+            # plugin is the MCP carrier for the Copilot harness — the user
+            # config entry would be a duplicate. Before the JSON merge write.
+            return True, PLUGIN_CARRIER_MCP_NOTE
         if target is not None and target.mcp_format == "pi":
             return self._register_mcp_pi(target)
         if target is not None and target.mcp_format == "codex":
@@ -1939,6 +2058,17 @@ class IntegrationManager:
         if target is not None and target.mcp_config is not None:
             return self._register_mcp_json(target, vesma_bin=vesma_bin)
         return self._register_mcp_script(vesma_bin=vesma_bin)
+
+    def _plugin_carrier_present(self) -> bool:
+        """Whether a vesma plugin carrier is installed for this home.
+
+        Scans ``<home>/.vscode/agent-plugins/`` via
+        :func:`find_plugin_carrier` (bounded depth, early-exit, no
+        network). A present carrier owns MCP registration for the Copilot
+        harness — the CLI must not write a duplicate user-config entry
+        (bootstrap-plugin design, owner-ratified 2026-12-08).
+        """
+        return find_plugin_carrier(self.home) is not None
 
     # ── MCP: Pi extension bridge ──────────────────────────────────────────────
 
@@ -2257,6 +2387,11 @@ class IntegrationManager:
         ``mcp.disabled: true`` has no carrier config of its own — its legacy
         editor surface (``~/.config/Code/User/mcp.json``) is cleaned of the
         stale vesma entry instead (:meth:`_remove_legacy_editor_mcp_entry`).
+
+        The plugin carrier (a bootstrap-plugin install under
+        ``~/.vscode/agent-plugins/``, owner-ratified 2026-12-08) is never
+        touched here either — it belongs to the plugin manager; only
+        pack-owned user-config entries are removed.
         """
         target = self.targets.get(target_name) if target_name else None
         if target is not None and target.mcp_format == "codex":

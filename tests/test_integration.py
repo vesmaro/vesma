@@ -24,6 +24,7 @@ import yaml
 from typer.testing import CliRunner
 
 from vesma.cli.integration import (
+    PLUGIN_CARRIER_MCP_NOTE,
     SCHEMAS_MANIFEST_NAME,
     SCHEMAS_SOURCE_PIN,
     DeployResult,
@@ -31,6 +32,7 @@ from vesma.cli.integration import (
     IntegrationManager,
     Target,
     TargetsConfig,
+    find_plugin_carrier,
     load_engine_manifest,
     load_targets,
     make_stamp,
@@ -5098,6 +5100,200 @@ class TestCopilotHarnessStructure:
             "legacy editor registration" not in (f.note or "") and f.note != "already clean"
             for f in result.files
         ), "enabled targets get no single-carrier cleanup row"
+
+
+class TestPluginCarrier:
+    """Plugin-carrier detection + the MCP skip (owner-ratified 2026-12-08).
+
+    When a vesma PLUGIN CARRIER is installed under
+    ``~/.vscode/agent-plugins/`` (the published skills-only carrier today,
+    the hub equivalent later), the CLI must NOT write a duplicate
+    user-MCP entry: carrier = plugin when present, else user config;
+    installation order is irrelevant (idempotent re-runs).
+    """
+
+    @pytest.fixture
+    def carrier_env(self, tmp_path: Path) -> tuple[IntegrationManager, Path]:
+        """Manager over the REAL shipped pack with a fake copilot home."""
+        home = tmp_path / "home"
+        (home / ".copilot" / "instructions").mkdir(parents=True)
+        cfg = load_targets(home=home)
+        mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
+        return mgr, home
+
+    @staticmethod
+    def _install_carrier(
+        home: Path, *, version: str | None = "1.2.3", depth: int = 5
+    ) -> Path | None:
+        """Install a carrier ``depth`` dirs below ``.vscode/agent-plugins``.
+
+        ``depth=5`` is the published layout
+        (``github.com/Korrnals/vscode-plugins/plugins/vesma``). Returns the
+        carrier directory, or ``None`` when the depth cannot be built.
+        """
+        segments = [f"l{i}" for i in range(1, depth)]
+        carrier = home / ".vscode" / "agent-plugins"
+        if depth == 5:
+            # The real published shape — keeps the tests honest about it.
+            segments = ["github.com", "Korrnals", "vscode-plugins", "plugins"]
+        carrier = carrier.joinpath(*segments) / "vesma"
+        if depth < 1:
+            return None
+        carrier.mkdir(parents=True, exist_ok=True)
+        manifest: dict = {"name": "vesma"}
+        if version is not None:
+            manifest["version"] = version
+        (carrier / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return carrier
+
+    # ── Detection ────────────────────────────────────────────────────────────
+
+    def test_carrier_detected_in_published_layout(self, carrier_env) -> None:
+        """The published skills-only layout is a carrier (with its version)."""
+        mgr, home = carrier_env
+        carrier = self._install_carrier(home)
+        assert carrier is not None
+        found = find_plugin_carrier(home)
+        assert found is not None
+        assert found.root == carrier
+        assert found.version == "1.2.3"
+        assert mgr._plugin_carrier_present() is True
+
+    def test_carrier_absent_when_agent_plugins_dir_missing(self, carrier_env) -> None:
+        """No ``~/.vscode/agent-plugins`` → no carrier, no crash."""
+        mgr, home = carrier_env
+        assert find_plugin_carrier(home) is None
+        assert mgr._plugin_carrier_present() is False
+
+    def test_vesma_dir_without_manifest_is_not_a_carrier(self, carrier_env) -> None:
+        """A ``vesma`` directory without ``plugin.json`` is not a carrier."""
+        _mgr, home = carrier_env
+        orphan = home / ".vscode" / "agent-plugins" / "github.com" / "x" / "vesma"
+        skills = orphan / "skills"
+        skills.mkdir(parents=True)
+        (skills / "SKILL.md").write_text("# skills only\n", encoding="utf-8")
+        assert find_plugin_carrier(home) is None
+
+    def test_scan_descends_past_manifest_less_vesma_dir(self, carrier_env) -> None:
+        """A manifest-less ``vesma`` dir does not stop the scan — a deeper
+        genuine carrier is still found."""
+        _mgr, home = carrier_env
+        orphan = home / ".vscode" / "agent-plugins" / "a" / "vesma"
+        orphan.mkdir(parents=True)
+        genuine = home / ".vscode" / "agent-plugins" / "a" / "plugins" / "vesma"
+        genuine.mkdir(parents=True)
+        (genuine / "plugin.json").write_text('{"name": "vesma"}', encoding="utf-8")
+        found = find_plugin_carrier(home)
+        assert found is not None
+        assert found.root == genuine
+        assert found.version is None, "manifest without a version field → None"
+
+    def test_depth_five_published_layout_is_found(self, carrier_env) -> None:
+        """The published depth-5 layout is inside the scan bound."""
+        _mgr, home = carrier_env
+        assert self._install_carrier(home, depth=5) is not None
+        assert find_plugin_carrier(home) is not None, "published layout is in the scan"
+
+    def test_carrier_deeper_than_depth_five_is_ignored(self, carrier_env) -> None:
+        """A carrier 6 levels below agent-plugins is outside the scan bound."""
+        _mgr, home = carrier_env
+        deep = home / ".vscode" / "agent-plugins" / Path("d1") / Path("d2/d3/d4/d5") / "vesma"
+        deep.mkdir(parents=True)
+        (deep / "plugin.json").write_text('{"name": "vesma"}', encoding="utf-8")
+        assert find_plugin_carrier(home) is None, "depth 6 > bound → not traversed"
+
+    def test_corrupt_manifest_still_counts_as_carrier(self, carrier_env) -> None:
+        """An unparseable ``plugin.json`` keeps the carrier (version None)."""
+        _mgr, home = carrier_env
+        carrier = self._install_carrier(home, version=None)
+        assert carrier is not None
+        (carrier / "plugin.json").write_text("{corrupt", encoding="utf-8")
+        found = find_plugin_carrier(home)
+        assert found is not None
+        assert found.version is None
+
+    # ── register_mcp skip (single-carrier shift) ─────────────────────────────
+
+    def test_register_mcp_skips_when_carrier_present(self, carrier_env) -> None:
+        """Carrier present → copilot register_mcp skips: note verbatim, file
+        byte-identical."""
+        mgr, home = carrier_env
+        self._install_carrier(home)
+        cfg_path = home / ".copilot" / "mcp-config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"mcpServers": {"github": {"command": "gh"}}}), encoding="utf-8"
+        )
+        before = cfg_path.read_bytes()
+        ok, note = mgr.register_mcp("copilot", vesma_bin="/bin/vesma")
+        assert ok, note
+        assert note == (
+            "MCP handled by plugin carrier (agent-plugins/vesma) — user config not duplicated"
+        )
+        assert note == PLUGIN_CARRIER_MCP_NOTE, "note is the module constant, verbatim"
+        assert cfg_path.read_bytes() == before, "the user config is not touched"
+        assert "vesma" not in json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]
+
+    def test_register_mcp_writes_when_no_carrier(self, carrier_env) -> None:
+        """No carrier (even with the agent-plugins dir present) → the harness
+        config is written as before."""
+        mgr, home = carrier_env
+        (home / ".vscode" / "agent-plugins" / "github.com" / "other-plugin").mkdir(parents=True)
+        cfg_path = home / ".copilot" / "mcp-config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"mcpServers": {"github": {"command": "gh"}}}), encoding="utf-8"
+        )
+        ok, note = mgr.register_mcp("copilot", vesma_bin="/bin/vesma")
+        assert ok, note
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert data["mcpServers"]["vesma"]["command"] == "/bin/vesma"
+        assert "plugin carrier" not in note
+
+    def test_register_mcp_skip_is_scoped_to_the_copilot_harness_config(
+        self, carrier_env, tmp_path: Path
+    ) -> None:
+        """A foreign JSON-merge target still writes its config with the
+        carrier installed — the skip guards the copilot harness write only."""
+        _mgr, home = carrier_env
+        self._install_carrier(home)
+        pack = tmp_path / "integrations"
+        pack.mkdir(parents=True)
+        (pack / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "cursor": {
+                            "detect": [{"path": "~/.cursor"}],
+                            "deploy": {"instructions": "~/.cursor/rules/"},
+                            "format": "copy",
+                            "precedence": "overlay+mirror",
+                            "mcp": {"config": "~/.cursor/mcp.json", "format": "agents"},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_targets(pack / "targets.yaml", home=home)
+        cursor_mgr = IntegrationManager(
+            version="9.9.9", pack_root=pack, targets_config=cfg, home=home
+        )
+        ok, note = cursor_mgr.register_mcp("cursor", vesma_bin="/bin/vesma")
+        assert ok, note
+        data = json.loads((home / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+        assert data["mcpServers"]["vesma"]["command"] == "/bin/vesma"
+        assert "plugin carrier" not in note
+
+    def test_setup_reports_carrier_note_and_writes_no_config(self, carrier_env) -> None:
+        """setup() rides the same skip: deploy happens, MCP is 'handled by
+        plugin carrier', no user config file is created."""
+        mgr, home = carrier_env
+        self._install_carrier(home)
+        result = mgr.setup("copilot", vesma_bin="/bin/vesma")
+        assert result.mcp_registered is True
+        assert result.mcp_note == PLUGIN_CARRIER_MCP_NOTE
+        assert not (home / ".copilot" / "mcp-config.json").exists()
 
 
 class TestMemoryStatusCodex:
