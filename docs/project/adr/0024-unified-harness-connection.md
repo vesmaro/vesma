@@ -148,3 +148,34 @@ P-B.1 by a UX trial.
 - Architectural Committee session of 2026-09-06 (protocol and contract) —
   archived with the committee records, team-local, not part of this
   repository; see the mnemos entries above.
+
+## Addendum: 2026-12 — Agent Host shift
+
+**Environment change (upstream, not our decision):** VS Code's
+editor-side "Local harness" is deprecated — the officially documented
+structure is now the Copilot harness ("Agent Host"): canonical user-level
+content lives under `~/.copilot/*` (user MCP =
+`~/.copilot/mcp-config.json`, top-level `mcpServers`, auto-discovery on
+by default; user skills = `~/.copilot/skills/<name>/SKILL.md`; user
+instructions recursive under `~/.copilot/instructions/`). The editor
+`mcp.json` schema (top-level `servers`) is announced for removal in
+February 2027.
+
+**What changed in the registry (targets.yaml):** the `copilot` target now
+deploys skills in the official `<name>/SKILL.md` folder form
+(`layout: nested`) and declares its own `mcp.config`
+(`~/.copilot/mcp-config.json`, format `agents`); the `generic-copilot`
+target declares the transition-period editor surface
+(`~/.config/Code/User/mcp.json`, new format `vscode`). The JSON merge
+engine grew the `vscode` shape; `setup()` now runs the same
+stamped-orphan removal as `update()`, so layout switches self-heal. The
+legacy `scripts/mcp-setup.sh` stays shipped as a fallback writer with a
+legacy-status header — same treatment as the other legacy scripts under
+the phased-rollout residual above.
+
+**Why the no-marketplace stance is intact:** everything new is still a
+registry row plus a per-target `mcp.config` — declarative data in the
+shipped `targets.yaml`, merged by the existing engines. No
+vesma-owned marketplace, plugin index, or auto-fetched profile is
+introduced; registry expansion remains PR-gated. The shift only moves
+WHERE the user-level files live, not WHO authors them.
