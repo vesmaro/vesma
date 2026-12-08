@@ -4626,6 +4626,222 @@ class TestH2RegistryAndDetect:
             assert name in result.output, f"{name} missing from detect output"
 
 
+class TestCopilotHarnessStructure:
+    """2026-12 Agent Host shift — the VS Code/Copilot integration follows the
+    officially documented Copilot harness user layout (vscode-structure-drift
+    wave).
+
+    Canonical user-level locations are ``~/.copilot/*``: user MCP =
+    ``~/.copilot/mcp-config.json`` (top-level ``mcpServers``, auto-discovery
+    default-on), user skills = ``~/.copilot/skills/<name>/SKILL.md`` (the
+    official folder form). The editor-side "Local harness" surface
+    (``~/.config/Code/User/mcp.json``, top-level ``servers``) is
+    upstream-deprecated (removal Feb 2027) and is kept only as the
+    generic-copilot transition surface — registered with the new ``vscode``
+    MCP format.
+    """
+
+    @pytest.fixture
+    def copilot_env(self, tmp_path: Path) -> tuple[IntegrationManager, Path]:
+        """Manager over the REAL shipped pack with a fake copilot home."""
+        home = tmp_path / "home"
+        (home / ".copilot" / "instructions").mkdir(parents=True)
+        cfg = load_targets(home=home)
+        mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
+        return mgr, home
+
+    # ── Registry pins ────────────────────────────────────────────────────────
+
+    def test_shipped_registry_copilot_target_pins(self) -> None:
+        cfg = load_targets()
+        copilot = cfg.get("copilot")
+        assert copilot is not None
+        assert copilot.layout == "nested", "skills deploy in the official <name>/SKILL.md form"
+        assert copilot.mcp_config is not None
+        assert copilot.mcp_config.as_posix().endswith(".copilot/mcp-config.json")
+        assert "~" not in str(copilot.mcp_config) and copilot.mcp_config.is_absolute()
+        assert copilot.mcp_format == "agents"
+
+    def test_shipped_registry_generic_copilot_editor_pins(self) -> None:
+        cfg = load_targets()
+        generic = cfg.get("generic-copilot")
+        assert generic is not None
+        assert generic.mcp_config is not None
+        assert generic.mcp_config.as_posix().endswith(".config/Code/User/mcp.json")
+        assert generic.mcp_config.is_absolute()
+        assert generic.mcp_format == "vscode"
+
+    def test_vscode_is_a_legal_mcp_format(self, tmp_path: Path) -> None:
+        """The Target schema accepts format ``vscode`` (top-level servers)."""
+        (tmp_path / "marker").mkdir()
+        (tmp_path / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "editor": {
+                            "detect": [{"path": str(tmp_path / "marker")}],
+                            "deploy": {"prompts": str(tmp_path / "p") + "/"},
+                            "format": "copy",
+                            "mcp": {"config": str(tmp_path / "mcp.json"), "format": "vscode"},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_targets(tmp_path / "targets.yaml")
+        target = cfg.get("editor")
+        assert target is not None
+        assert target.mcp_format == "vscode"
+
+    # ── Deploy shape ─────────────────────────────────────────────────────────
+
+    def test_copilot_skills_deploy_in_folder_form(self, copilot_env) -> None:
+        """Pack skills land as ``<name>/SKILL.md`` folders — never flat files."""
+        mgr, home = copilot_env
+        mgr.deploy("copilot")
+        skills = home / ".copilot" / "skills"
+        nested = {p.parent.name for p in skills.rglob("SKILL.md")}
+        assert nested, "skills deploy as <name>/SKILL.md folders"
+        assert all("/" in p.relative_to(skills).as_posix() for p in skills.rglob("SKILL.md"))
+        flat_files = [p for p in skills.iterdir() if p.is_file()]
+        assert flat_files == [], "no flat vesma-*.md files are deployed anymore"
+
+    # ── MCP registration ─────────────────────────────────────────────────────
+
+    def test_copilot_mcp_registers_into_harness_config(self, copilot_env) -> None:
+        """The copilot target registers into ~/.copilot/mcp-config.json."""
+        mgr, home = copilot_env
+        cfg_path = home / ".copilot" / "mcp-config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"mcpServers": {"github": {"command": "gh"}}}), encoding="utf-8"
+        )
+        ok, note = mgr.register_mcp("copilot", vesma_bin="/bin/vesma")
+        assert ok, note
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert data["mcpServers"]["vesma"]["command"] == "/bin/vesma"
+        assert data["mcpServers"]["vesma"]["args"] == ["mcp-server"]
+        assert data["mcpServers"]["github"] == {"command": "gh"}, "foreign server preserved"
+        before = cfg_path.read_text(encoding="utf-8")
+        ok2, note2 = mgr.register_mcp("copilot", vesma_bin="/bin/vesma")
+        assert ok2, note2
+        assert cfg_path.read_text(encoding="utf-8") == before, "re-run is idempotent"
+
+    def test_generic_copilot_mcp_registers_editor_servers_shape(self, tmp_path: Path) -> None:
+        """The generic-copilot target registers into the editor mcp.json —
+        top-level ``servers`` (the editor schema the legacy script writes)."""
+        home = tmp_path / "home"
+        (home / ".config" / "Code" / "User" / "prompts").mkdir(parents=True)
+        cfg = load_targets(home=home)
+        mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
+        cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.write_text(
+            json.dumps({"servers": {"github": {"command": "gh"}}}), encoding="utf-8"
+        )
+        ok, note = mgr.register_mcp("generic-copilot", vesma_bin="/bin/vesma")
+        assert ok, note
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert data["servers"]["vesma"]["command"] == "/bin/vesma"
+        assert data["servers"]["github"] == {"command": "gh"}, "foreign server preserved"
+        assert "mcpServers" not in data, "the editor schema never grows an mcpServers key"
+        before = cfg_path.read_text(encoding="utf-8")
+        ok2, note2 = mgr.register_mcp("generic-copilot", vesma_bin="/bin/vesma")
+        assert ok2, note2
+        assert cfg_path.read_text(encoding="utf-8") == before, "re-run is idempotent"
+
+    def test_unregister_mcp_vscode_shape(self, tmp_path: Path) -> None:
+        """Unregistration reads the editor ``servers`` shape symmetrically."""
+        home = tmp_path / "home"
+        (home / ".config" / "Code" / "User" / "prompts").mkdir(parents=True)
+        cfg = load_targets(home=home)
+        mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
+        cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "servers": {
+                        "vesma": {"command": "/bin/vesma", "args": ["mcp-server"]},
+                        "github": {"command": "gh"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        ok, note = mgr.unregister_mcp("generic-copilot")
+        assert ok, note
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert "vesma" not in data.get("servers", {})
+        assert data["servers"]["github"] == {"command": "gh"}, "foreign server preserved"
+
+    # ── Setup self-healing (stamped-orphan removal) ──────────────────────────
+
+    def test_setup_self_heals_stamped_orphans(self, copilot_env) -> None:
+        """Re-running setup removes stamped orphans the pack no longer deploys.
+
+        The live-machine defect behind this wave: after a rename or a layout
+        switch (copilot skills flat → nested), old stamped files accumulated
+        forever because orphan removal lived only in update(). Safety
+        contract: ONLY current-generation stamped files outside the pack's
+        destinations are removed — user files and legacy mnemos-stamped
+        files are never touched; freshly deployed pack files are protected.
+        """
+        mgr, home = copilot_env
+        skills = home / ".copilot" / "skills"
+        skills.mkdir(parents=True, exist_ok=True)
+        # Old flat layout, older vesma version — an orphan after the switch.
+        flat = skills / "vesma-recall.md"
+        flat.write_text("<!-- vesma-integration: v6.0.0 -->\n# old flat skill\n", encoding="utf-8")
+        # A stamped orphan FOLDER skill no longer in the pack.
+        orphan_dir = skills / "vesma-memory"
+        orphan_dir.mkdir()
+        orphan_skill = orphan_dir / "SKILL.md"
+        orphan_skill.write_text(
+            "<!-- vesma-integration: v0.0.0+unknown -->\n# orphan folder skill\n",
+            encoding="utf-8",
+        )
+        # A foreign/user file — never touched.
+        foreign = skills / "my-own-skill.md"
+        foreign.write_text("# user skill\n", encoding="utf-8")
+        # A LEGACY mnemos-stamped file — not provably ours, never touched.
+        legacy = skills / "legacy-stamped.md"
+        legacy.write_text("<!-- mnemos-integration: v5.5.0 -->\n# legacy\n", encoding="utf-8")
+
+        result = mgr.setup("copilot", register_mcp=False)
+
+        assert not flat.exists(), "old-layout stamped file removed by setup"
+        assert not orphan_skill.exists(), "stamped orphan folder skill removed"
+        assert not orphan_dir.exists(), "empty orphan folder cleaned up"
+        assert foreign.exists(), "user file untouched"
+        assert legacy.exists(), "legacy mnemos-stamped file untouched"
+        orphan_rows = {
+            f.destination
+            for f in result.files
+            if f.status is DeployStatus.UPDATED and "orphaned" in (f.note or "")
+        }
+        assert {flat, orphan_skill} <= orphan_rows, "both orphans reported as removed rows"
+        deployed = {p.parent.name for p in skills.rglob("SKILL.md")}
+        assert deployed, "current pack skills deployed as <name>/SKILL.md folders"
+
+    def test_setup_never_touches_user_files_or_current_pack_files(self, copilot_env) -> None:
+        """Second setup pass keeps user files and refreshed pack files intact."""
+        mgr, home = copilot_env
+        mgr.setup("copilot", register_mcp=False)  # first pass deploys the pack
+        skills = home / ".copilot" / "skills"
+        user_file = skills / "keep-me.md"
+        user_file.write_text("# mine\n", encoding="utf-8")
+
+        result = mgr.setup("copilot", register_mcp=False)  # idempotent re-run
+
+        assert user_file.exists(), "user file survives re-setup"
+        deployed = {p.parent.name for p in skills.rglob("SKILL.md")}
+        assert deployed, "pack skills still deployed"
+        assert all(
+            f.status is not DeployStatus.UPDATED or "orphaned" not in (f.note or "")
+            for f in result.files
+        ), "no false orphan hits on a clean re-run"
+
+
 class TestMemoryStatusCodex:
     """``memory status`` reads the Codex TOML config (keys only)."""
 

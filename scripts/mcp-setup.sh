@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # scripts/mcp-setup.sh — register Vesma as an MCP server in VS Code
 #
+# LEGACY STATUS (2026-12): this script is the legacy fallback writer for the
+# editor ("Local harness") mcp.json — top-level "servers" schema, upstream-
+# deprecated with removal announced for Feb 2027. The PRIMARY registration is
+# registry-managed: `vesma integration setup` writes the Copilot harness user
+# config (~/.copilot/mcp-config.json, copilot target) and the editor config
+# (generic-copilot target) straight from integrations/targets.yaml.
+#
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/vesmaro/vesma/main/scripts/mcp-setup.sh | bash
 #   curl -fsSL .../mcp-setup.sh | bash -s -- --scope workspace

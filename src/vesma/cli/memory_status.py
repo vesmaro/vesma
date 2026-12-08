@@ -65,7 +65,14 @@ memory_app = typer.Typer(
 
 #: Well-known legacy VS Code MCP config (where ``mcp-setup.sh`` registers the
 #: server for targets without their own ``mcp.config``). Keys only are read.
+#: Upstream-deprecated editor "Local harness" surface — removal Feb 2027.
 VSCODE_MCP_CONFIG = Path("~/.config/Code/User/mcp.json")
+
+#: Copilot harness user MCP config (2026-12 Agent Host shift): top-level
+#: ``mcpServers``, auto-discovery ON by default — the PRIMARY registration
+#: location for the copilot target since it declares its own ``mcp.config``.
+#: Keys only are read.
+COPILOT_MCP_CONFIG = Path("~/.copilot/mcp-config.json")
 
 #: Built-in store markers (existence + mtime only, never contents). Same
 #: defaults as the zero-config Settings and the MCP env defaults.
@@ -118,6 +125,11 @@ def _server_keys(cfg_path: Path | None, home: Path | None) -> dict[str, Any]:
         servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else None
     if not isinstance(servers, dict):
         servers = data.get("mcp_servers") if isinstance(data.get("mcp_servers"), dict) else None
+    if not isinstance(servers, dict):
+        # VS Code editor ("Local harness") schema: a top-level "servers" map
+        # — the shape scripts/mcp-setup.sh writes into ~/.config/Code/User/
+        # mcp.json (upstream-deprecated surface, removal Feb 2027).
+        servers = data.get("servers") if isinstance(data.get("servers"), dict) else None
     if not isinstance(servers, dict):
         return {"vesma": False, "external": [], "config": str(resolved)}
 

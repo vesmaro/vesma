@@ -327,7 +327,9 @@ def _mcp_keys_seen(path: Path, mcp_format: str | None) -> frozenset[str] | None:
     never guessed from the filename: ``codex`` is TOML with servers
     under ``[mcp_servers.<key>]``; ``zcode`` nests them under
     ``mcp.servers``; ``opencode`` maps server names DIRECTLY under the
-    top-level ``mcp`` key; every other JSON format uses the top-level
+    top-level ``mcp`` key; ``vscode`` (the VS Code editor "Local harness"
+    schema, upstream-deprecated — removal Feb 2027) uses a top-level
+    ``servers`` map; every other JSON format uses the top-level
     ``mcpServers``.
     """
     from vesma.cli.integration import CODEX_MCP_ROOT, MCP_SERVER_KEY
@@ -355,6 +357,8 @@ def _mcp_keys_seen(path: Path, mcp_format: str | None) -> frozenset[str] | None:
                 servers = mcp.get("servers") if isinstance(mcp, dict) else None
             elif mcp_format == "opencode":
                 servers = data.get("mcp")
+            elif mcp_format == "vscode":
+                servers = data.get("servers")
             else:
                 servers = data.get("mcpServers")
 
@@ -397,6 +401,8 @@ def _legacy_mcp_key_present(path: Path, mcp_format: str | None) -> bool:
                 servers = mcp.get("servers") if isinstance(mcp, dict) else None
             elif mcp_format == "opencode":
                 servers = data.get("mcp")
+            elif mcp_format == "vscode":
+                servers = data.get("servers")
             else:
                 servers = data.get("mcpServers")
 
@@ -458,25 +464,64 @@ def _check_mcp_server() -> CheckResult:
             )
             legacy_seen = True
 
-    # Legacy well-known VS Code surface (wave W-B, #467): the fix path's
-    # MCP fallback registers the server here for targets without their own
-    # ``mcp.config`` — the check must see that registration too. Scanned
-    # only when the file exists, so MCP-less registries stay "n/a" green.
-    from vesma.cli.memory_status import VSCODE_MCP_CONFIG
+    # Legacy well-known VS Code editor surface (wave W-B, #467; relabeled in
+    # the 2026-12 vscode-structure-drift wave): the editor-side "Local
+    # harness" mcp.json — upstream-DEPRECATED, removal announced for
+    # Feb 2027. The file carries a top-level ``servers`` map (format
+    # "vscode" — the shape scripts/mcp-setup.sh writes); reading it with the
+    # declared format ends the false "config without a vesma entry" nag on a
+    # working setup. The primary registration now lives in the Copilot
+    # harness config below; this editor surface is still scanned so the
+    # transition-period registration stays visible. Scanned only when the
+    # file exists, so MCP-less registries stay "n/a" green.
+    from vesma.cli.memory_status import COPILOT_MCP_CONFIG, VSCODE_MCP_CONFIG
 
     vscode_cfg = VSCODE_MCP_CONFIG.expanduser()
     if vscode_cfg.exists():
         mcp_surfaces += 1
-        seen = _mcp_keys_seen(vscode_cfg, None)
+        seen = _mcp_keys_seen(vscode_cfg, "vscode")
         if seen is None:
-            notes.append(f"vscode (legacy): config unreadable ({vscode_cfg})")
+            notes.append(
+                f"vscode-editor (Local harness; upstream removal Feb 2027): "
+                f"config unreadable ({vscode_cfg})"
+            )
         elif MCP_SERVER_KEY in seen:
-            notes.append(f"vscode (legacy): vesma key ({vscode_cfg})")
+            notes.append(
+                f"vscode-editor (Local harness; upstream removal Feb 2027): "
+                f"vesma key ({vscode_cfg})"
+            )
             vesma_seen = True
         else:
-            notes.append(f"vscode (legacy): config without a vesma entry ({vscode_cfg})")
-        if seen is not None and _legacy_mcp_key_present(vscode_cfg, None):
-            notes.append("vscode (legacy): stale legacy mnemos key — no longer supported")
+            notes.append(
+                f"vscode-editor (Local harness; upstream removal Feb 2027): "
+                f"config without a vesma entry ({vscode_cfg})"
+            )
+        if seen is not None and _legacy_mcp_key_present(vscode_cfg, "vscode"):
+            notes.append(
+                "vscode-editor (Local harness; upstream removal Feb 2027): "
+                "stale legacy mnemos key — no longer supported"
+            )
+            legacy_seen = True
+
+    # First-class Copilot harness surface (2026-12 Agent Host shift): the
+    # Copilot harness's user MCP config (~/.copilot/mcp-config.json,
+    # top-level mcpServers, auto-discovery default-on) — the PRIMARY
+    # registration location since the copilot target declares its own
+    # mcp.config. Scanned only when the file exists (report-only: the check
+    # never creates configs).
+    copilot_cfg = COPILOT_MCP_CONFIG.expanduser()
+    if copilot_cfg.exists():
+        mcp_surfaces += 1
+        seen = _mcp_keys_seen(copilot_cfg, "agents")
+        if seen is None:
+            notes.append(f"copilot (harness): config unreadable ({copilot_cfg})")
+        elif MCP_SERVER_KEY in seen:
+            notes.append(f"copilot (harness): vesma key ({copilot_cfg})")
+            vesma_seen = True
+        else:
+            notes.append(f"copilot (harness): config without a vesma entry ({copilot_cfg})")
+        if seen is not None and _legacy_mcp_key_present(copilot_cfg, "agents"):
+            notes.append("copilot (harness): stale legacy mnemos key — no longer supported")
             legacy_seen = True
 
     if vesma_seen:

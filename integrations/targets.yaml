@@ -13,6 +13,18 @@
 # yet (they arrive with the MS-1 wave); any other value fails at parse time.
 
 targets:
+  # VS Code / GitHub Copilot — 2026-12 "Agent Host" shift: the Copilot
+  # harness's canonical USER-level locations are ~/.copilot/* (user MCP =
+  # ~/.copilot/mcp-config.json with a top-level mcpServers map and
+  # auto-discovery ON by default; user skills = ~/.copilot/skills/<name>/SKILL.md
+  # — the official folder form; user instructions stay recursive under
+  # ~/.copilot/instructions/). Skills therefore deploy in the official
+  # <name>/SKILL.md form (layout: nested), and MCP registers in the
+  # Copilot-harness user config (format: agents) — no more reliance on the
+  # legacy editor-surface shell script (see generic-copilot below).
+  # NOTE: VS Code/Copilot compat-reads ~/.agents/skills/ — when BOTH the
+  # copilot and agents targets are deployed on one machine, skill listings
+  # duplicate across catalogs; scope the deployment with --target to avoid it.
   copilot:
     detect:
       - path: "~/.copilot/instructions"
@@ -26,7 +38,16 @@ targets:
       schemas: "~/.copilot/schemas/"
     format: copy
     precedence: overlay+mirror
+    layout: nested
+    mcp:
+      config: "~/.copilot/mcp-config.json"
+      format: agents
 
+  # Generic VS Code (editor-side "Local harness"). The editor mcp.json
+  # (~/.config/Code/User/mcp.json) carries a top-level "servers" map — the
+  # editor/Local-harness schema, upstream-DEPRECATED with removal announced
+  # for Feb 2027. We keep writing it for the transition period (format:
+  # vscode); the Copilot-harness target above is the primary registration.
   generic-copilot:
     detect:
       - path: "~/.config/Code/User/prompts"
@@ -34,6 +55,9 @@ targets:
       prompts: "~/.config/Code/User/prompts/"
     format: copy
     precedence: overlay+mirror
+    mcp:
+      config: "~/.config/Code/User/mcp.json"
+      format: vscode
 
   # Cursor. The instructions pack copies into ~/.cursor/rules/ as stamped
   # reference documents; the PRIMARY wiring is the MCP registration below

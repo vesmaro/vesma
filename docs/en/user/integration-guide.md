@@ -104,6 +104,20 @@ vesma integration setup --target hermes            # Hermes Agent (native plugin
 vesma integration setup --target all               # every detected target
 ```
 
+> **2026-12: Copilot harness structure.** The VS Code integration follows
+> the officially documented Copilot harness ("Agent Host") layout: user MCP
+> registers in `~/.copilot/mcp-config.json` (top-level `mcpServers`,
+> auto-discovery on by default), and skills deploy in the official folder
+> form `~/.copilot/skills/<name>/SKILL.md` instead of flat files. The
+> editor-side `~/.config/Code/User/mcp.json` (top-level `servers`) is
+> upstream-deprecated (removal announced for Feb 2027) and is kept only as
+> the transition surface (`--target generic-copilot`). Re-running
+> `vesma integration setup` removes old stamped flat skills automatically
+> (self-healing). Note: VS Code/Copilot also compat-reads
+> `~/.agents/skills/` — when both the `copilot` and `agents` targets are
+> deployed on one machine, skill listings duplicate across catalogs; scope
+> the deployment with `--target` to avoid it.
+
 Target names come from `integrations/targets.yaml`; `--help` lists them for
 your install. Claude Code and Codex additionally have NATIVE targets (see
 below) for hosts where they run without the `~/.agents` standard — when
