@@ -464,16 +464,16 @@ def _check_mcp_server() -> CheckResult:
             )
             legacy_seen = True
 
-    # Legacy well-known VS Code editor surface (wave W-B, #467; relabeled in
-    # the 2026-12 vscode-structure-drift wave): the editor-side "Local
-    # harness" mcp.json — upstream-DEPRECATED, removal announced for
-    # Feb 2027. The file carries a top-level ``servers`` map (format
-    # "vscode" — the shape scripts/mcp-setup.sh writes); reading it with the
-    # declared format ends the false "config without a vesma entry" nag on a
-    # working setup. The primary registration now lives in the Copilot
-    # harness config below; this editor surface is still scanned so the
-    # transition-period registration stays visible. Scanned only when the
-    # file exists, so MCP-less registries stay "n/a" green.
+    # Legacy well-known VS Code editor surface (single-carrier, owner-
+    # ratified 2026-12-08): the editor-side "Local harness" mcp.json —
+    # upstream-DEPRECATED, removal announced for Feb 2027 — is NO LONGER a
+    # registration carrier: the Copilot harness config below is the only
+    # user-level one. A vesma key found here is a STALE entry left by older
+    # releases or the legacy script; it is reported as informational,
+    # non-blocking wording pointing at `vesma integration update` (setup and
+    # update remove it). A clean surface gets NO vesma note at all — the
+    # file is still scanned for the legacy mnemos diagnostic. Scanned only
+    # when the file exists, so MCP-less registries stay "n/a" green.
     from vesma.cli.memory_status import COPILOT_MCP_CONFIG, VSCODE_MCP_CONFIG
 
     vscode_cfg = VSCODE_MCP_CONFIG.expanduser()
@@ -486,15 +486,11 @@ def _check_mcp_server() -> CheckResult:
                 f"config unreadable ({vscode_cfg})"
             )
         elif MCP_SERVER_KEY in seen:
+            # Stale single-carrier data, not a registration: never sets
+            # vesma_seen (the harness config below decides the verdict).
             notes.append(
-                f"vscode-editor (Local harness; upstream removal Feb 2027): "
-                f"vesma key ({vscode_cfg})"
-            )
-            vesma_seen = True
-        else:
-            notes.append(
-                f"vscode-editor (Local harness; upstream removal Feb 2027): "
-                f"config without a vesma entry ({vscode_cfg})"
+                "vscode-editor: stale vesma entry — single-carrier since 6.x; "
+                "run `vesma integration update` to remove"
             )
         if seen is not None and _legacy_mcp_key_present(vscode_cfg, "vscode"):
             notes.append(
@@ -505,10 +501,11 @@ def _check_mcp_server() -> CheckResult:
 
     # First-class Copilot harness surface (2026-12 Agent Host shift): the
     # Copilot harness's user MCP config (~/.copilot/mcp-config.json,
-    # top-level mcpServers, auto-discovery default-on) — the PRIMARY
-    # registration location since the copilot target declares its own
-    # mcp.config. Scanned only when the file exists (report-only: the check
-    # never creates configs).
+    # top-level mcpServers, auto-discovery default-on) — the ONLY user-level
+    # carrier since single-carrier (owner-ratified 2026-12-08; the
+    # generic-copilot target declares mcp.disabled and its legacy editor
+    # surface above is cleaned, not written). Scanned only when the file
+    # exists (report-only: the check never creates configs).
     copilot_cfg = COPILOT_MCP_CONFIG.expanduser()
     if copilot_cfg.exists():
         mcp_surfaces += 1
@@ -1268,7 +1265,14 @@ def _fix_agent_wiring() -> tuple[bool, str]:
 
 
 def _fix_mcp_registration() -> tuple[bool, str]:
-    """Register the MCP server: JSON targets first, then mcp-setup.sh."""
+    """Register the MCP server in every registry-declared carrier.
+
+    Single-carrier (owner-ratified 2026-12-08): the legacy ``mcp-setup.sh``
+    editor writer is NOT invoked anymore — it would re-create the stale
+    editor entry that setup/update remove (the editor surface is upstream-
+    deprecated; disabled targets clean it, never write it). Only targets
+    that declare their own ``mcp.config`` are registered here.
+    """
     from vesma.cli.integration import IntegrationManager
 
     mgr = IntegrationManager(version=__version__)
@@ -1279,9 +1283,8 @@ def _fix_mcp_registration() -> tuple[bool, str]:
             ok, note = mgr.register_mcp(target.name)
             any_ok = any_ok or ok
             notes.append(note)
-    ok, note = mgr.register_mcp()  # legacy VS Code path
-    any_ok = any_ok or ok
-    notes.append(note)
+    if not notes:
+        notes.append("no registry-declared MCP carrier detected (single-carrier)")
     return any_ok, "; ".join(notes)
 
 
@@ -1297,7 +1300,7 @@ def _fix_action_for(check_name: str) -> _FixAction | None:
             run=_fix_agent_wiring,
         ),
         "MCP server": _FixAction(
-            description="MCP server registration (mcp-setup.sh)",
+            description="MCP server registration (registry-declared carriers)",
             run=_fix_mcp_registration,
         ),
     }

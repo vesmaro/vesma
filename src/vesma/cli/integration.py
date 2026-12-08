@@ -139,6 +139,21 @@ MCP_SERVER_KEY = "vesma"
 #: TOML-merge engine (ADR-0024 P-B.3), not the JSON one.
 CODEX_MCP_ROOT = "mcp_servers"
 
+#: Legacy VS Code editor "Local harness" MCP surface (top-level ``servers``
+#: map — the shape the legacy ``mcp-setup.sh`` writes; upstream-deprecated,
+#: removal announced for Feb 2027). Single-carrier (owner-ratified
+#: 2026-12-08): NO target writes this file anymore — the Copilot harness
+#: config (``~/.copilot/mcp-config.json``, the ``copilot`` target) is the
+#: only user-level carrier. Targets that declare ``mcp.disabled: true``
+#: (the retired ``generic-copilot`` registration) clean the stale vesma
+#: entry out of this well-known file instead — see
+#: :meth:`IntegrationManager._remove_legacy_editor_mcp_entry`.
+LEGACY_VSCODE_MCP_CONFIG = Path("~/.config/Code/User/mcp.json")
+
+#: Note reported when the single-carrier cleanup removed the stale vesma
+#: entry from the legacy editor surface (S3 FileResult wording).
+LEGACY_EDITOR_REMOVED_NOTE = "legacy editor registration removed (single-carrier since 6.x)"
+
 #: A TOML table header line: ``[a.b]``, ``[[a.b]]``, optionally quoted and
 #: commented. Group ``name`` carries the raw path between the brackets
 #: (whitespace-trimmed; quotes are stripped by the caller when comparing).
@@ -289,6 +304,13 @@ class Target:
     #: target declares one. ``None`` → fall back to ``mcp-setup.sh``.
     mcp_config: Path | None = None
     mcp_format: str | None = None
+    #: Single-carrier (owner-ratified 2026-12-08): ``mcp.disabled: true``
+    #: declares NO MCP registration for this target — the carrier lives in
+    #: another target's harness config. ``register_mcp`` returns the
+    #: disabled note (never the ``mcp-setup.sh`` fallback) and setup/update
+    #: clean the stale vesma entry the target's legacy surface may still
+    #: carry (:meth:`_remove_legacy_editor_mcp_entry`).
+    mcp_disabled: bool = False
 
     def is_detected(self) -> bool:
         """A target is detected if ANY of its detect paths exists."""
@@ -426,9 +448,26 @@ def load_targets(config_path: Path | None = None, home: Path | None = None) -> T
         mcp_raw = spec.get("mcp")
         if mcp_raw is not None and not isinstance(mcp_raw, dict):
             raise ValueError(f"targets.yaml: target '{name}'.mcp must be a mapping")
+        mcp_disabled = False
         mcp_config: Path | None = None
         mcp_format: str | None = None
-        if isinstance(mcp_raw, dict) and isinstance(mcp_raw.get("config"), str):
+        if isinstance(mcp_raw, dict) and "disabled" in mcp_raw:
+            disabled_raw = mcp_raw["disabled"]
+            if not isinstance(disabled_raw, bool):
+                raise ValueError(
+                    f"targets.yaml: target '{name}'.mcp.disabled must be a boolean, "
+                    f"got {type(disabled_raw).__name__}"
+                )
+            if disabled_raw and ("config" in mcp_raw or "format" in mcp_raw):
+                # Fail closed: a disabled target declares NO MCP registration —
+                # config/format alongside it is a registry authoring error.
+                raise ValueError(
+                    f"targets.yaml: target '{name}'.mcp: 'disabled: true' is mutually "
+                    "exclusive with 'config'/'format' — a disabled target declares "
+                    "NO MCP registration (single-carrier)"
+                )
+            mcp_disabled = disabled_raw
+        elif isinstance(mcp_raw, dict) and isinstance(mcp_raw.get("config"), str):
             mcp_config = _expand(mcp_raw["config"], home)
             mcp_format = str(mcp_raw.get("format", "agents")) if mcp_raw.get("format") else None
 
@@ -444,6 +483,7 @@ def load_targets(config_path: Path | None = None, home: Path | None = None) -> T
                 precedence=precedence,
                 mcp_config=mcp_config,
                 mcp_format=mcp_format,
+                mcp_disabled=mcp_disabled,
             )
         )
 
@@ -1591,11 +1631,18 @@ class IntegrationManager:
         removed from the pack (handled here).
 
         User files (no vesma stamp) are never touched.
+
+        Single-carrier (owner-ratified 2026-12-08): a target that declares
+        ``mcp.disabled: true`` additionally gets the legacy-editor cleanup
+        leg (:meth:`_cleanup_disabled_legacy_mcp`) — the stale vesma entry
+        is removed from the deprecated editor ``mcp.json``.
         """
         # deploy() already updates stale in-pack files in place.
         result = self.deploy(target_name, dry_run=dry_run)
         # Now remove orphaned stamped files not in the current pack.
         self._remove_orphans(target_name, result, dry_run=dry_run)
+        # Single-carrier self-heal for disabled targets (idempotent).
+        self._cleanup_disabled_legacy_mcp(target_name, result, dry_run=dry_run)
         return result
 
     def _remove_orphans(
@@ -1868,14 +1915,23 @@ class IntegrationManager:
         """Register the MCP server for a target (or the legacy VS Code path).
 
         Targets that declare ``mcp.config`` in targets.yaml (zcode, agents,
-        cursor, claude-code, windsurf, copilot, generic-copilot) are
-        registered by an in-place JSON merge that preserves every other key
-        in the file; the ``codex`` target goes through the dedicated
-        TOML-merge engine. Targets without one fall back to
-        ``mcp-setup.sh`` (the legacy editor ``mcp.json`` writer), keeping
-        the historical behaviour.
+        cursor, claude-code, windsurf, copilot) are registered by an
+        in-place JSON merge that preserves every other key in the file; the
+        ``codex`` target goes through the dedicated TOML-merge engine.
+        Targets without one fall back to ``mcp-setup.sh`` (the legacy editor
+        ``mcp.json`` writer), keeping the historical behaviour.
+
+        Single-carrier (owner-ratified 2026-12-08): a target that declares
+        ``mcp.disabled: true`` (``generic-copilot``) registers NOTHING — the
+        call returns ``ok=True`` with the disabled note and never reaches
+        the ``mcp-setup.sh`` fallback (the editor surface is upstream-
+        deprecated and is cleaned, not written, by this pack).
         """
         target = self.targets.get(target_name) if target_name else None
+        if target is not None and target.mcp_disabled:
+            # Single-carrier: the harness config managed by another target is
+            # the only carrier — never a failure, never the editor fallback.
+            return True, "MCP registration disabled by registry (single-carrier)"
         if target is not None and target.mcp_format == "pi":
             return self._register_mcp_pi(target)
         if target is not None and target.mcp_format == "codex":
@@ -2104,7 +2160,11 @@ class IntegrationManager:
         top-level ``mcp``; ``vscode`` (the VS Code editor "Local harness"
         schema, upstream-deprecated — removal Feb 2027) uses a top-level
         ``servers`` map; every other JSON format (``agents`` et al.) uses
-        the top-level ``mcpServers``.
+        the top-level ``mcpServers``. No shipped registry target uses the
+        ``vscode`` format anymore (single-carrier, owner-ratified
+        2026-12-08 — the editor surface is cleaned by
+        :meth:`_remove_legacy_editor_mcp_entry`, never written); the shape
+        stays supported for custom registries.
         """
         cfg_path = target.mcp_config
         if cfg_path is None:  # register_mcp dispatch guarantees a path — fail closed
@@ -2192,12 +2252,18 @@ class IntegrationManager:
           as data.
 
         The Pi target needs no unregistration here (its bridge extension is
-        a stamped file removed by :meth:`uninstall`); the legacy VS Code
-        script path manages its own registration and is not touched.
+        a stamped file removed by :meth:`uninstall`). Single-carrier
+        (owner-ratified 2026-12-08): a target that declares
+        ``mcp.disabled: true`` has no carrier config of its own — its legacy
+        editor surface (``~/.config/Code/User/mcp.json``) is cleaned of the
+        stale vesma entry instead (:meth:`_remove_legacy_editor_mcp_entry`).
         """
         target = self.targets.get(target_name) if target_name else None
         if target is not None and target.mcp_format == "codex":
             return self._unregister_mcp_toml(target)
+        if target is not None and target.mcp_disabled:
+            ok, note = self._remove_legacy_editor_mcp_entry()
+            return ok, note
         if target is None or target.mcp_config is None or target.mcp_format in ("pi",):
             return False, "no JSON MCP registration known for this target — nothing to unregister"
 
@@ -2265,6 +2331,94 @@ class IntegrationManager:
         if kept_foreign:
             note += f"; foreign entry under {', '.join(kept_foreign)} kept untouched"
         return True, note
+
+    # ── MCP: single-carrier legacy-editor cleanup (2026-12-08) ────────────────
+
+    def _remove_legacy_editor_mcp_entry(self, *, dry_run: bool = False) -> tuple[bool, str]:
+        """Remove the pack's vesma key from the legacy editor ``mcp.json``.
+
+        Single-carrier (owner-ratified 2026-12-08): the editor "Local
+        harness" surface (:data:`LEGACY_VSCODE_MCP_CONFIG`, top-level
+        ``servers`` — the shape the retired ``generic-copilot`` registration
+        and ``mcp-setup.sh`` wrote) is no longer a registration carrier.
+        Disabled targets (``mcp.disabled: true``) self-heal it: setup /
+        update / unregister remove the stale vesma entry so the Copilot
+        harness config stays the ONLY user-level carrier.
+
+        Per-key removal, same ownership contract as :meth:`unregister_mcp`:
+        only the ``vesma`` key, only on the :meth:`_mcp_entry_is_ours`
+        evidence check; foreign servers are preserved as data; a now-empty
+        ``servers`` map is dropped (same empty-container cleanup as the
+        ``vscode`` unregistration branch); the rewrite is atomic.
+
+        Returns ``(ok, note)``:
+
+        * entry removed → ``(True, LEGACY_EDITOR_REMOVED_NOTE)``;
+        * file or entry absent → ``(True, "no legacy entry")``;
+        * the ``vesma`` key holds a foreign entry, or the file is
+          unreadable/unwritable → ``(False, reason)`` — never touched.
+        """
+        cfg_path = _expand(str(LEGACY_VSCODE_MCP_CONFIG), self.home)
+        if not cfg_path.exists():
+            return True, "no legacy entry"
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return False, f"cannot read {cfg_path}: {exc}"
+        if not isinstance(data, dict):
+            return False, f"{cfg_path}: expected a JSON object at top level"
+        servers = data.get("servers")
+        if not isinstance(servers, dict) or MCP_SERVER_KEY not in servers:
+            return True, "no legacy entry"
+        if not self._mcp_entry_is_ours(servers[MCP_SERVER_KEY]):
+            return False, (
+                f"{cfg_path}: entry under '{MCP_SERVER_KEY}' is not vesma-owned "
+                "— left untouched (single-carrier cleanup never touches foreign data)"
+            )
+        if not dry_run:
+            del servers[MCP_SERVER_KEY]
+            # Drop the now-empty container so we do not leave structural litter.
+            if not servers:
+                data.pop("servers", None)
+            try:
+                _atomic_write_text(cfg_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            except OSError as exc:
+                return False, f"cannot write {cfg_path}: {exc}"
+        return True, LEGACY_EDITOR_REMOVED_NOTE
+
+    def _cleanup_disabled_legacy_mcp(
+        self, target_name: str, result: DeployResult, *, dry_run: bool
+    ) -> None:
+        """Single-carrier cleanup leg for ``setup`` / ``update`` (self-healing).
+
+        Mirrors the stamped-orphan doctrine: after deploy + orphan removal,
+        a target that declares ``mcp.disabled: true`` has the stale vesma
+        entry cleaned out of its legacy editor surface (the same per-key
+        removal as :meth:`_remove_legacy_editor_mcp_entry`). One
+        :class:`FileResult` row is appended per run — UPDATED on removal,
+        CURRENT "already clean" when the surface carries no vesma entry
+        (idempotent), SKIPPED with the reason when the file could not be
+        touched honestly.
+        """
+        target = self.targets.get(target_name)
+        if target is None or not target.mcp_disabled:
+            return
+        ok, note = self._remove_legacy_editor_mcp_entry(dry_run=dry_run)
+        cfg_path = _expand(str(LEGACY_VSCODE_MCP_CONFIG), self.home)
+        if ok and note == "no legacy entry":
+            status, row_note = DeployStatus.CURRENT, "already clean"
+        elif ok:
+            status, row_note = DeployStatus.UPDATED, note
+        else:
+            status, row_note = DeployStatus.SKIPPED, note
+        result.files.append(
+            FileResult(
+                source=Path("<legacy-editor-mcp>"),
+                destination=cfg_path,
+                status=status,
+                note=row_note,
+            )
+        )
 
     def _mcp_entry(self, vesma_bin: str | None, existing: dict[str, Any] | None) -> dict[str, Any]:
         """Build the stdio server entry, preserving user tuning where present.
@@ -2382,6 +2536,12 @@ class IntegrationManager:
         pack are removed (legacy mnemos-stamped and unstamped user files are
         never touched; freshly deployed pack destinations are protected via
         :meth:`_target_expected_dests`).
+
+        Single-carrier (owner-ratified 2026-12-08): a target that declares
+        ``mcp.disabled: true`` additionally gets the legacy-editor cleanup
+        leg (:meth:`_cleanup_disabled_legacy_mcp`) — the stale vesma entry
+        is removed from the deprecated editor ``mcp.json`` so the harness
+        config stays the only user-level carrier.
         """
         result = self.deploy(target_name, dry_run=dry_run)
         # Self-heal: clear stamped orphans the pack no longer deploys
@@ -2392,6 +2552,10 @@ class IntegrationManager:
             ok, note = self.register_mcp(target_name=target_name, vesma_bin=vesma_bin)
             result.mcp_registered = ok
             result.mcp_note = note
+
+        # Single-carrier self-heal: a disabled target cleans the stale vesma
+        # entry out of the legacy editor mcp.json (owner-ratified 2026-12-08).
+        self._cleanup_disabled_legacy_mcp(target_name, result, dry_run=dry_run)
 
         return result
 

@@ -5,8 +5,14 @@
 # editor ("Local harness") mcp.json — top-level "servers" schema, upstream-
 # deprecated with removal announced for Feb 2027. The PRIMARY registration is
 # registry-managed: `vesma integration setup` writes the Copilot harness user
-# config (~/.copilot/mcp-config.json, copilot target) and the editor config
-# (generic-copilot target) straight from integrations/targets.yaml.
+# config (~/.copilot/mcp-config.json, copilot target) straight from
+# integrations/targets.yaml. SINGLE-CARRIER (owner-ratified 2026-12-08): the
+# harness config is the ONLY user-level MCP carrier — the editor surface is
+# NOT written by the engine anymore, and setup/update REMOVE a stale vesma
+# entry from it (self-healing). This script remains for standalone, explicit
+# user invocation (curl | bash) and as the historical engine fallback for
+# targets without any MCP registration (e.g. hermes) — disabled targets and
+# the deprecated editor surface never reach it.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/vesmaro/vesma/main/scripts/mcp-setup.sh | bash

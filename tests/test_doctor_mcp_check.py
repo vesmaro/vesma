@@ -173,17 +173,18 @@ def test_check_is_report_only(fake_home: Path) -> None:
     assert list(fake_home.iterdir()) == [], "the check must never write anything"
 
 
-# ── Legacy well-known VS Code editor surface (wave W-B, #467; 2026-12 relabel) ─
+# ── Legacy well-known VS Code editor surface (single-carrier, 2026-12-08) ─────
 
 
 @pytest.mark.parametrize("keygen", ["vesma", "mnemos"])
 def test_vscode_editor_surface_is_seen(fake_home: Path, keygen: str) -> None:
     """``~/.config/Code/User/mcp.json`` — the editor "Local harness" surface.
 
-    The file carries a top-level ``servers`` map — the shape the legacy
-    ``mcp-setup.sh`` writes (the editor schema; the doctor reads it with
-    format ``vscode``, which ends the historical false "config without a
-    vesma entry" nag on a working setup).
+    Single-carrier (owner-ratified 2026-12-08): the surface is NOT a
+    registration carrier anymore. A vesma key here is a STALE entry —
+    reported with the informational, non-blocking wording (the verdict is
+    NOT turned green by it — the Copilot harness config decides); a clean
+    surface gets no vesma note at all. The legacy mnemos diagnostic stays.
     """
     dest = fake_home / ".config" / "Code" / "User" / "mcp.json"
     dest.parent.mkdir(parents=True)
@@ -197,23 +198,35 @@ def test_vscode_editor_surface_is_seen(fake_home: Path, keygen: str) -> None:
     result = _check_mcp_server()
     editor_label = "vscode-editor (Local harness; upstream removal Feb 2027)"
     if keygen == "vesma":
-        assert result.status == CheckStatus.PASS
-        assert f"{editor_label}: vesma key" in result.detail
+        # Stale single-carrier data — informational wording, never a green
+        # verdict (the harness carrier is not registered on this host).
+        assert result.status == CheckStatus.WARN
+        assert (
+            "vscode-editor: stale vesma entry — single-carrier since 6.x; "
+            "run `vesma integration update` to remove"
+        ) in result.detail
+        assert f"{editor_label}: vesma key" not in result.detail
+        assert "not registered in any known harness" in result.detail
     else:
         assert result.status == CheckStatus.WARN
         assert f"{editor_label}: stale legacy mnemos key" in result.detail
+        assert "stale vesma entry" not in result.detail
 
 
-def test_vscode_editor_foreign_only_config_is_reported(fake_home: Path) -> None:
-    """An editor config with only foreign MCP servers is an honest note, not a hit."""
+def test_vscode_editor_clean_surface_gets_no_note(fake_home: Path) -> None:
+    """A clean editor config (foreign servers only) gets NO vesma note.
+
+    Single-carrier: the surface is not scanned for a registration verdict —
+    a foreign-only file is silent (only the legacy mnemos diagnostic can
+    still name it).
+    """
     dest = fake_home / ".config" / "Code" / "User" / "mcp.json"
     dest.parent.mkdir(parents=True)
     dest.write_text(json.dumps({"servers": {"github": {"command": "gh"}}}), encoding="utf-8")
 
     result = _check_mcp_server()
-    editor_label = "vscode-editor (Local harness; upstream removal Feb 2027)"
-    assert result.status == CheckStatus.WARN
-    assert f"{editor_label}: config without a vesma entry" in result.detail
+    assert result.status == CheckStatus.WARN  # nothing registered anywhere
+    assert "vscode-editor" not in result.detail, "no editor note on a clean surface"
 
 
 def test_vscode_editor_corrupt_config_does_not_crash(fake_home: Path) -> None:
@@ -277,13 +290,13 @@ def test_copilot_harness_corrupt_config_does_not_crash(fake_home: Path) -> None:
 
 
 def test_registered_surfaces_produce_no_false_nag(fake_home: Path) -> None:
-    """Engine/script-registered files read correctly on BOTH surfaces.
+    """The harness carrier decides the verdict; a stale editor entry is noise.
 
-    The regression behind this wave: the editor file written by
-    ``mcp-setup.sh`` (top-level ``servers``) used to be read with the
-    ``mcpServers`` shape, so the doctor permanently nagged "config without
-    a vesma entry" on a working setup. A vesma key in either file (or both)
-    must never produce that note.
+    Single-carrier regression pin: the harness config carries the vesma key
+    (the registration) while the editor file still carries the stale entry
+    left by an older release — the check is PASS (the carrier is
+    registered), the stale-entry wording is present, and neither surface
+    ever produces the historical "config without a vesma entry" nag.
     """
     editor = fake_home / ".config" / "Code" / "User" / "mcp.json"
     editor.parent.mkdir(parents=True)
@@ -301,7 +314,10 @@ def test_registered_surfaces_produce_no_false_nag(fake_home: Path) -> None:
     result = _check_mcp_server()
     assert result.status == CheckStatus.PASS
     assert "config without a vesma entry" not in result.detail
-    assert "vscode-editor (Local harness; upstream removal Feb 2027): vesma key" in result.detail
+    assert (
+        "vscode-editor: stale vesma entry — single-carrier since 6.x; "
+        "run `vesma integration update` to remove"
+    ) in result.detail
     assert "copilot (harness): vesma key" in result.detail
 
 

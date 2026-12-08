@@ -4634,11 +4634,12 @@ class TestCopilotHarnessStructure:
     Canonical user-level locations are ``~/.copilot/*``: user MCP =
     ``~/.copilot/mcp-config.json`` (top-level ``mcpServers``, auto-discovery
     default-on), user skills = ``~/.copilot/skills/<name>/SKILL.md`` (the
-    official folder form). The editor-side "Local harness" surface
-    (``~/.config/Code/User/mcp.json``, top-level ``servers``) is
-    upstream-deprecated (removal Feb 2027) and is kept only as the
-    generic-copilot transition surface — registered with the new ``vscode``
-    MCP format.
+    official folder form). Single-carrier (owner-ratified 2026-12-08): the
+    editor-side "Local harness" surface (``~/.config/Code/User/mcp.json``,
+    top-level ``servers``) is upstream-deprecated (removal Feb 2027) and is
+    NOT written anymore — the generic-copilot target declares
+    ``mcp.disabled: true`` and setup/update clean the stale vesma entry out
+    of the legacy file instead.
     """
 
     @pytest.fixture
@@ -4646,6 +4647,15 @@ class TestCopilotHarnessStructure:
         """Manager over the REAL shipped pack with a fake copilot home."""
         home = tmp_path / "home"
         (home / ".copilot" / "instructions").mkdir(parents=True)
+        cfg = load_targets(home=home)
+        mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
+        return mgr, home
+
+    @pytest.fixture
+    def generic_copilot_env(self, tmp_path: Path) -> tuple[IntegrationManager, Path]:
+        """Manager over the REAL shipped pack with a fake editor-mode home."""
+        home = tmp_path / "home"
+        (home / ".config" / "Code" / "User" / "prompts").mkdir(parents=True)
         cfg = load_targets(home=home)
         mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
         return mgr, home
@@ -4662,14 +4672,19 @@ class TestCopilotHarnessStructure:
         assert "~" not in str(copilot.mcp_config) and copilot.mcp_config.is_absolute()
         assert copilot.mcp_format == "agents"
 
-    def test_shipped_registry_generic_copilot_editor_pins(self) -> None:
+    def test_shipped_registry_generic_copilot_single_carrier_pins(self) -> None:
+        """Single-carrier (owner-ratified 2026-12-08): generic-copilot declares
+        NO MCP registration — ``mcp.disabled: true`` — and the Copilot harness
+        config (copilot target) is the only user-level carrier."""
         cfg = load_targets()
         generic = cfg.get("generic-copilot")
         assert generic is not None
-        assert generic.mcp_config is not None
-        assert generic.mcp_config.as_posix().endswith(".config/Code/User/mcp.json")
-        assert generic.mcp_config.is_absolute()
-        assert generic.mcp_format == "vscode"
+        assert generic.mcp_disabled is True, "the editor surface is not written anymore"
+        assert generic.mcp_config is None, "a disabled target declares no carrier config"
+        assert generic.mcp_format is None
+        copilot = cfg.get("copilot")
+        assert copilot is not None
+        assert copilot.mcp_disabled is False, "the harness carrier stays primary"
 
     def test_vscode_is_a_legal_mcp_format(self, tmp_path: Path) -> None:
         """The Target schema accepts format ``vscode`` (top-level servers)."""
@@ -4693,6 +4708,77 @@ class TestCopilotHarnessStructure:
         target = cfg.get("editor")
         assert target is not None
         assert target.mcp_format == "vscode"
+
+    def test_mcp_disabled_is_a_legal_value_shape(self, tmp_path: Path) -> None:
+        """``mcp.disabled: true`` parses as a target with NO MCP registration."""
+        (tmp_path / "marker").mkdir()
+        (tmp_path / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "disabled-target": {
+                            "detect": [{"path": str(tmp_path / "marker")}],
+                            "deploy": {"prompts": str(tmp_path / "p") + "/"},
+                            "format": "copy",
+                            "mcp": {"disabled": True},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_targets(tmp_path / "targets.yaml")
+        target = cfg.get("disabled-target")
+        assert target is not None
+        assert target.mcp_disabled is True
+        assert target.mcp_config is None
+        assert target.mcp_format is None
+
+    def test_mcp_disabled_and_config_are_mutually_exclusive(self, tmp_path: Path) -> None:
+        """``disabled: true`` alongside ``config``/``format`` is a parse error."""
+        (tmp_path / "marker").mkdir()
+        (tmp_path / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "broken": {
+                            "detect": [{"path": str(tmp_path / "marker")}],
+                            "deploy": {"prompts": str(tmp_path / "p") + "/"},
+                            "format": "copy",
+                            "mcp": {
+                                "disabled": True,
+                                "config": str(tmp_path / "mcp.json"),
+                                "format": "vscode",
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            load_targets(tmp_path / "targets.yaml")
+
+    def test_mcp_disabled_must_be_a_boolean(self, tmp_path: Path) -> None:
+        """A non-boolean ``disabled`` value is a parse error (fail closed)."""
+        (tmp_path / "marker").mkdir()
+        (tmp_path / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "broken": {
+                            "detect": [{"path": str(tmp_path / "marker")}],
+                            "deploy": {"prompts": str(tmp_path / "p") + "/"},
+                            "format": "copy",
+                            "mcp": {"disabled": "yes"},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="must be a boolean"):
+            load_targets(tmp_path / "targets.yaml")
 
     # ── Deploy shape ─────────────────────────────────────────────────────────
 
@@ -4728,35 +4814,47 @@ class TestCopilotHarnessStructure:
         assert ok2, note2
         assert cfg_path.read_text(encoding="utf-8") == before, "re-run is idempotent"
 
-    def test_generic_copilot_mcp_registers_editor_servers_shape(self, tmp_path: Path) -> None:
-        """The generic-copilot target registers into the editor mcp.json —
-        top-level ``servers`` (the editor schema the legacy script writes)."""
-        home = tmp_path / "home"
-        (home / ".config" / "Code" / "User" / "prompts").mkdir(parents=True)
-        cfg = load_targets(home=home)
-        mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
+    def test_disabled_target_register_mcp_never_writes_the_editor_file(
+        self, generic_copilot_env
+    ) -> None:
+        """Single-carrier: register_mcp on a disabled target writes NOTHING.
+
+        The call succeeds with the disabled note — never a failure, never
+        the ``mcp-setup.sh`` fallback — and the editor mcp.json is untouched
+        (pinned by file absence).
+        """
+        mgr, home = generic_copilot_env
         cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        assert not cfg_path.exists()
+        ok, note = mgr.register_mcp("generic-copilot", vesma_bin="/bin/vesma")
+        assert ok, note
+        assert note == "MCP registration disabled by registry (single-carrier)"
+        assert not cfg_path.exists(), "the editor surface is never written (single-carrier)"
+
+    def test_disabled_target_register_mcp_leaves_existing_editor_file_alone(
+        self, generic_copilot_env
+    ) -> None:
+        """An existing editor mcp.json is foreign data — byte-for-byte intact."""
+        mgr, home = generic_copilot_env
+        cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
         cfg_path.write_text(
             json.dumps({"servers": {"github": {"command": "gh"}}}), encoding="utf-8"
         )
+        before = cfg_path.read_text(encoding="utf-8")
         ok, note = mgr.register_mcp("generic-copilot", vesma_bin="/bin/vesma")
         assert ok, note
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        assert data["servers"]["vesma"]["command"] == "/bin/vesma"
-        assert data["servers"]["github"] == {"command": "gh"}, "foreign server preserved"
-        assert "mcpServers" not in data, "the editor schema never grows an mcpServers key"
-        before = cfg_path.read_text(encoding="utf-8")
-        ok2, note2 = mgr.register_mcp("generic-copilot", vesma_bin="/bin/vesma")
-        assert ok2, note2
-        assert cfg_path.read_text(encoding="utf-8") == before, "re-run is idempotent"
+        assert cfg_path.read_text(encoding="utf-8") == before, "register never touches it"
 
-    def test_unregister_mcp_vscode_shape(self, tmp_path: Path) -> None:
-        """Unregistration reads the editor ``servers`` shape symmetrically."""
-        home = tmp_path / "home"
-        (home / ".config" / "Code" / "User" / "prompts").mkdir(parents=True)
-        cfg = load_targets(home=home)
-        mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
+    def test_unregister_mcp_single_carrier_legacy_cleanup(self, generic_copilot_env) -> None:
+        """Unregistering a disabled target cleans the stale editor entry.
+
+        The per-key removal mirrors the ``vscode`` unregister branch: only
+        the vesma key, foreign servers preserved, atomic rewrite.
+        """
+        mgr, home = generic_copilot_env
         cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
         cfg_path.write_text(
             json.dumps(
                 {
@@ -4770,9 +4868,52 @@ class TestCopilotHarnessStructure:
         )
         ok, note = mgr.unregister_mcp("generic-copilot")
         assert ok, note
+        assert "single-carrier" in note
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert "vesma" not in data.get("servers", {})
         assert data["servers"]["github"] == {"command": "gh"}, "foreign server preserved"
+        # Idempotent second pass: the entry is gone → honest "no legacy entry".
+        ok2, note2 = mgr.unregister_mcp("generic-copilot")
+        assert ok2, note2
+        assert note2 == "no legacy entry"
+
+    def test_unregister_mcp_single_carrier_drops_empty_servers_container(
+        self, generic_copilot_env
+    ) -> None:
+        """Removing the last entry drops the empty ``servers`` map (no litter)."""
+        mgr, home = generic_copilot_env
+        cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"servers": {"vesma": {"command": "/bin/vesma", "args": ["mcp-server"]}}}),
+            encoding="utf-8",
+        )
+        ok, _ = mgr.unregister_mcp("generic-copilot")
+        assert ok
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert "servers" not in data, "empty container cleaned up"
+
+    def test_unregister_mcp_single_carrier_never_touches_foreign_vesma_key(
+        self, generic_copilot_env
+    ) -> None:
+        """A foreign entry squatting the ``vesma`` key is never removed."""
+        mgr, home = generic_copilot_env
+        cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        foreign_entry = {"command": "node", "args": ["something-else"]}
+        cfg_path.write_text(json.dumps({"servers": {"vesma": foreign_entry}}), encoding="utf-8")
+        ok, note = mgr.unregister_mcp("generic-copilot")
+        assert not ok, note
+        assert "not vesma-owned" in note
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert data["servers"]["vesma"] == foreign_entry, "foreign data preserved"
+
+    def test_unregister_mcp_single_carrier_no_file_is_ok(self, generic_copilot_env) -> None:
+        """No legacy editor file at all → ok=True, "no legacy entry"."""
+        mgr, _home = generic_copilot_env
+        ok, note = mgr.unregister_mcp("generic-copilot")
+        assert ok, note
+        assert note == "no legacy entry"
 
     # ── Setup self-healing (stamped-orphan removal) ──────────────────────────
 
@@ -4840,6 +4981,123 @@ class TestCopilotHarnessStructure:
             f.status is not DeployStatus.UPDATED or "orphaned" not in (f.note or "")
             for f in result.files
         ), "no false orphan hits on a clean re-run"
+
+    # ── Single-carrier cleanup leg (setup/update) ────────────────────────────
+
+    def test_setup_cleans_legacy_editor_entry(self, generic_copilot_env) -> None:
+        """setup() on a disabled target removes ONLY the vesma key from the
+        legacy editor mcp.json (single-carrier since 6.x)."""
+        mgr, home = generic_copilot_env
+        cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "servers": {
+                        "vesma": {"command": "/bin/vesma", "args": ["mcp-server"]},
+                        "github": {"command": "gh"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        result = mgr.setup("generic-copilot")
+
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert "vesma" not in data.get("servers", {}), "stale vesma entry removed"
+        assert data["servers"]["github"] == {"command": "gh"}, "foreign server preserved"
+        removed_rows = [
+            f
+            for f in result.files
+            if f.status is DeployStatus.UPDATED and "legacy editor registration" in f.note
+        ]
+        assert removed_rows, "the cleanup is reported as an UPDATED row"
+        assert "single-carrier since 6.x" in removed_rows[0].note, (
+            "note carries the single-carrier wording"
+        )
+
+    def test_setup_cleanup_leg_is_idempotent(self, generic_copilot_env) -> None:
+        """Second setup run on a clean surface reports CURRENT "already clean"."""
+        mgr, _home = generic_copilot_env
+        mgr.setup("generic-copilot")  # first pass (no legacy file → already clean)
+        result = mgr.setup("generic-copilot")
+        clean_rows = [
+            f
+            for f in result.files
+            if f.status is DeployStatus.CURRENT and f.note == "already clean"
+        ]
+        assert clean_rows, "the second run reports 'already clean', not a removal"
+
+    def test_setup_cleanup_leg_after_stale_entry_is_idempotent(self, generic_copilot_env) -> None:
+        """Pre-seeded stale entry: first run removes it, second run is clean."""
+        mgr, home = generic_copilot_env
+        cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"servers": {"vesma": {"command": "/bin/vesma", "args": ["mcp-server"]}}}),
+            encoding="utf-8",
+        )
+        first = mgr.setup("generic-copilot")
+        assert any(
+            f.status is DeployStatus.UPDATED and "legacy editor registration" in f.note
+            for f in first.files
+        )
+        second = mgr.setup("generic-copilot")
+        assert any(
+            f.status is DeployStatus.CURRENT and f.note == "already clean" for f in second.files
+        ), "second run reports 'already clean' (idempotent)"
+
+    def test_setup_cleanup_leg_reports_corrupt_file_as_skipped(self, generic_copilot_env) -> None:
+        """An unparseable legacy editor file is reported honestly, never rewritten."""
+        mgr, home = generic_copilot_env
+        cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text("{corrupt", encoding="utf-8")
+        result = mgr.setup("generic-copilot")
+        skipped_rows = [f for f in result.files if f.status is DeployStatus.SKIPPED]
+        assert skipped_rows, "the failed cleanup is an honest SKIPPED row"
+        assert "cannot read" in skipped_rows[0].note
+        assert cfg_path.read_text(encoding="utf-8") == "{corrupt", "file untouched"
+
+    def test_update_cleans_legacy_editor_entry(self, generic_copilot_env) -> None:
+        """update() runs the same single-carrier cleanup leg."""
+        mgr, home = generic_copilot_env
+        cfg_path = home / ".config" / "Code" / "User" / "mcp.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "servers": {
+                        "vesma": {"command": "/bin/vesma", "args": ["mcp-server"]},
+                        "github": {"command": "gh"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = mgr.update("generic-copilot")
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert "vesma" not in data.get("servers", {})
+        assert data["servers"]["github"] == {"command": "gh"}
+        assert any(
+            f.status is DeployStatus.UPDATED and "legacy editor registration" in f.note
+            for f in result.files
+        )
+        # Idempotent second pass.
+        second = mgr.update("generic-copilot")
+        assert any(
+            f.status is DeployStatus.CURRENT and f.note == "already clean" for f in second.files
+        )
+
+    def test_update_on_enabled_target_has_no_cleanup_row(self, copilot_env) -> None:
+        """The cleanup leg never fires for a target WITHOUT mcp.disabled."""
+        mgr, _home = copilot_env
+        result = mgr.update("copilot")
+        assert all(
+            "legacy editor registration" not in (f.note or "") and f.note != "already clean"
+            for f in result.files
+        ), "enabled targets get no single-carrier cleanup row"
 
 
 class TestMemoryStatusCodex:
