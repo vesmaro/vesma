@@ -420,7 +420,7 @@ def _check_mcp_server() -> CheckResult:
     has no server key — its deployed TypeScript bridge IS the
     registration. Report-only: this check never writes or migrates configs.
     """
-    from vesma.cli.integration import MCP_SERVER_KEY, load_targets
+    from vesma.cli.integration import MCP_SERVER_KEY, find_plugin_carrier, load_targets
 
     try:
         cfg = load_targets()
@@ -520,6 +520,27 @@ def _check_mcp_server() -> CheckResult:
         if seen is not None and _legacy_mcp_key_present(copilot_cfg, "agents"):
             notes.append("copilot (harness): stale legacy mnemos key — no longer supported")
             legacy_seen = True
+
+    # Plugin carrier (owner-ratified bootstrap-plugin design, 2026-12-08):
+    # when a vesma plugin carrier is installed under ~/.vscode/agent-plugins/,
+    # the plugin IS the MCP carrier — the CLI does not write a duplicate
+    # user-config entry alongside it. Report-only: an informational note
+    # here, the verdict above unchanged (the harness config still decides);
+    # a host carrying BOTH the carrier and a user entry is flagged for
+    # reconciliation — non-blocking, the entry is never auto-removed here
+    # (reconciliation semantics belong to the wrapper/bootstrap contract).
+    carrier = find_plugin_carrier(Path.home())
+    if carrier is not None:
+        version = f", v{carrier.version}" if carrier.version else ""
+        notes.append(
+            f"copilot: plugin carrier detected (agent-plugins/vesma{version}) "
+            "— user MCP not written"
+        )
+        if copilot_cfg.exists() and MCP_SERVER_KEY in (_mcp_keys_seen(copilot_cfg, "agents") or ()):
+            notes.append(
+                "both plugin carrier and user entry present — consider "
+                "`vesma integration update` reconciliation"
+            )
 
     if vesma_seen:
         extra = f" ({absent} registry surface(s) absent)" if absent else ""

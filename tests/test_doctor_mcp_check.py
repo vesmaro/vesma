@@ -356,3 +356,100 @@ def test_registry_without_mcp_surfaces_is_not_applicable(
     result = _check_mcp_server()
     assert result.status == CheckStatus.PASS
     assert "check not applicable" in result.detail
+
+
+# ── Plugin carrier (bootstrap-plugin design, owner-ratified 2026-12-08) ───────
+
+
+def _install_carrier(home: Path, *, version: str | None = "1.2.3") -> Path:
+    """Install a vesma plugin carrier in the published layout under home."""
+    carrier = (
+        home
+        / ".vscode"
+        / "agent-plugins"
+        / "github.com"
+        / "Korrnals"
+        / "vscode-plugins"
+        / "plugins"
+        / "vesma"
+    )
+    carrier.mkdir(parents=True, exist_ok=True)
+    manifest: dict = {"name": "vesma"}
+    if version is not None:
+        manifest["version"] = version
+    (carrier / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return carrier
+
+
+def test_carrier_present_note_without_user_config(fake_home: Path) -> None:
+    """A carrier with NO harness config: informational carrier note, no
+    reconciliation note; the verdict logic itself is unchanged (nothing
+    registered → still WARN — the harness config decides)."""
+    _install_carrier(fake_home, version="1.2.3")
+    result = _check_mcp_server()
+    assert result.status == CheckStatus.WARN
+    assert (
+        "copilot: plugin carrier detected (agent-plugins/vesma, v1.2.3) — user MCP not written"
+    ) in result.detail
+    assert "both plugin carrier and user entry present" not in result.detail
+
+
+def test_carrier_note_omits_version_when_unparseable(fake_home: Path) -> None:
+    """A manifest without a parseable version → the note drops the version
+    token (the carrier still counts)."""
+    _install_carrier(fake_home, version=None)
+    result = _check_mcp_server()
+    assert (
+        "copilot: plugin carrier detected (agent-plugins/vesma) — user MCP not written"
+    ) in result.detail
+    assert "v1.2.3" not in result.detail
+
+
+def test_carrier_plus_user_entry_flags_reconciliation(fake_home: Path) -> None:
+    """Carrier + harness config BOTH carrying a vesma entry: informational,
+    non-blocking reconciliation note — the verdict stays PASS (the harness
+    carrier is registered), the entry is never auto-removed by the check."""
+    _install_carrier(fake_home)
+    dest = fake_home / ".copilot" / "mcp-config.json"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(
+        json.dumps({"mcpServers": {"vesma": {"command": "vesma", "args": ["mcp-server"]}}}),
+        encoding="utf-8",
+    )
+    result = _check_mcp_server()
+    assert result.status == CheckStatus.PASS
+    assert (
+        "both plugin carrier and user entry present — consider "
+        "`vesma integration update` reconciliation"
+    ) in result.detail
+    assert (
+        "copilot: plugin carrier detected (agent-plugins/vesma, v1.2.3) — user MCP not written"
+    ) in result.detail
+    assert dest.exists(), "the check is report-only — the user entry is not removed"
+
+
+def test_carrier_with_foreign_only_user_entry_no_reconciliation_note(fake_home: Path) -> None:
+    """Carrier + harness config with only foreign servers: the carrier note,
+    NO reconciliation note (there is no user vesma entry to reconcile)."""
+    _install_carrier(fake_home)
+    dest = fake_home / ".copilot" / "mcp-config.json"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(json.dumps({"mcpServers": {"github": {"command": "gh"}}}), encoding="utf-8")
+    result = _check_mcp_server()
+    assert result.status == CheckStatus.WARN
+    assert "plugin carrier detected" in result.detail
+    assert "both plugin carrier and user entry present" not in result.detail
+
+
+def test_no_carrier_no_carrier_note(fake_home: Path) -> None:
+    """No carrier installed → no carrier note at all (the harness carrier
+    verdict is untouched)."""
+    dest = fake_home / ".copilot" / "mcp-config.json"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(
+        json.dumps({"mcpServers": {"vesma": {"command": "vesma", "args": ["mcp-server"]}}}),
+        encoding="utf-8",
+    )
+    result = _check_mcp_server()
+    assert result.status == CheckStatus.PASS
+    assert "plugin carrier" not in result.detail
