@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Vesma — neuro memory: stacked memory plates, neural lattice weaving through, recall flash">
+  <!-- vesma-r4 (round 4, card 1626c695): owner verdict on v4 — «совсем не то и не проработано! Нет
+       деталей!» + «для весмы — тоже стоит добавить вроде neuro memory». FULL composition rework,
+       tile DNA kept (navy vm-bg, vignette, gold #d8b96a core, cyan #5fd0c5, glow system, 1.5 outline
+       @0.18). Chosen composition — LAYERED NEURAL-MEMORY COLUMN (strongest of three sketches:
+       beats orbit-ring core and hemisphere variants on silhouette + density):
+       (1) three glass MEMORY PLATES w56/68/56 h9 rx4.5 (opacities 0.75/0.85/0.6, top rim lights)
+           stacked y24-77 — the accepted strata idea promoted to the hero;
+       (2) DENSE neural lattice, 11 edges, weaving THROUGH the plates: 4 back edges drawn UNDER the
+           glass (c-T and T-b under plate A; a-e under A+B; d-f under B+C), 7 front edges crisp over
+           the glass, incl. the c-d memory bus through the core;
+       (3) central gold CORE on the middle plate (64,50.5) r6.5 + multi-tier glow r19/r12; node glows
+           cyan r10 (top) / r7 (a, d); recall flash = gold 4-point sparkle at the top node;
+       (4) fine detail: inner dots on all 7 nodes, 4 junction pins where under-edges meet plate rims,
+           3 faint circuit traces with pad dots on the background, 5 memory particles;
+       (5) inscription «NEURO MEMORY» in the lower band (the retired-meander slot): hand-built
+           small-caps stroke letterforms — leading caps 8.5u, small caps 7u, stroke 1.4, round caps,
+           gold userSpace gradient. No SVG text elements; same geometric-stroke system as the accepted
+           gws G/W glyphs; letter library shared with vesma-r4-mono.
+       Silhouette@16 (numeric, /8): flash ~3.2px2 + core ~2.1px2 + lettering band ~11.1x1.2px at ~50%
+       stroke coverage ~6.7px2 = ~12px2 gold mass (~4.7% of tile) in three zones — top sparkle /
+       center dot / bottom text bar; the column reads. Density vs r3: lattice 11 edges vs 7, plates
+       carry rims/pins, traces and inner dots added. -->
+  <defs>
+    <linearGradient id="vm-bg4" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0d1026"/>
+      <stop offset="0.5" stop-color="#161a3a"/>
+      <stop offset="1" stop-color="#0a0c1f"/>
+    </linearGradient>
+    <radialGradient id="vm-vignette4" cx="0.32" cy="0.5" r="0.85">
+      <stop offset="0" stop-color="#1d224d" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#0a0c1f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="vm-gold4" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f3d795"/>
+      <stop offset="0.45" stop-color="#d8b96a"/>
+      <stop offset="1" stop-color="#b8923c"/>
+    </linearGradient>
+    <radialGradient id="vm-glow-gold4" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#f6dca0" stop-opacity="0.95"/>
+      <stop offset="0.4" stop-color="#d8b96a" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#d8b96a" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vm-glow-cyan4" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#9af2e8" stop-opacity="0.95"/>
+      <stop offset="0.4" stop-color="#5fd0c5" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#5fd0c5" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="vm-lattice4" gradientUnits="userSpaceOnUse" x1="64" y1="92" x2="64" y2="10">
+      <stop offset="0" stop-color="#5fd0c5" stop-opacity="0.55"/>
+      <stop offset="0.55" stop-color="#cdd6f2" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#d8b96a" stop-opacity="0.65"/>
+    </linearGradient>
+    <linearGradient id="vm-plate4" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9af2e8" stop-opacity="0.2"/>
+      <stop offset="1" stop-color="#5fd0c5" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="vm-letter4" gradientUnits="userSpaceOnUse" x1="0" y1="103.5" x2="0" y2="113.5">
+      <stop offset="0" stop-color="#f6dca0"/>
+      <stop offset="0.5" stop-color="#d8b96a"/>
+      <stop offset="1" stop-color="#b8923c"/>
+    </linearGradient>
+  </defs>
+
+  <!-- tile -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#vm-bg4)"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#vm-vignette4)"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="#d8b96a" stroke-opacity="0.18" stroke-width="1.5"/>
+
+  <!-- faint circuit traces on the tile background -->
+  <g fill="none" stroke="#cdd6f2" stroke-opacity="0.14" stroke-width="1" stroke-linecap="round">
+    <path d="M12.5 28.5 H23 V16"/>
+    <path d="M115.5 28.5 H105 V16"/>
+    <path d="M115.5 60 H108 V70"/>
+  </g>
+  <g fill="#cdd6f2" opacity="0.18">
+    <circle cx="23" cy="16" r="1.2"/>
+    <circle cx="105" cy="16" r="1.2"/>
+    <circle cx="108" cy="70" r="1.2"/>
+  </g>
+
+  <!-- back lattice edges: pass UNDER the glass plates -->
+  <g stroke="url(#vm-lattice4)" stroke-width="2" stroke-linecap="round" fill="none">
+    <line x1="34" y1="50.5" x2="64" y2="14"/>
+    <line x1="64" y1="14" x2="84" y2="28.5"/>
+    <line x1="44" y1="28.5" x2="44" y2="72.5"/>
+    <line x1="94" y1="50.5" x2="84" y2="72.5"/>
+  </g>
+
+  <!-- memory plates: glass slabs with rim lights -->
+  <g>
+    <rect x="36" y="24" width="56" height="9" rx="4.5" fill="url(#vm-plate4)" opacity="0.75"/>
+    <rect x="30" y="46" width="68" height="9" rx="4.5" fill="url(#vm-plate4)" opacity="0.85"/>
+    <rect x="36" y="68" width="56" height="9" rx="4.5" fill="url(#vm-plate4)" opacity="0.6"/>
+    <g stroke="#bdf3ec" stroke-width="1.2" stroke-linecap="round">
+      <line x1="42" y1="25.4" x2="86" y2="25.4" stroke-opacity="0.35"/>
+      <line x1="36" y1="47.4" x2="92" y2="47.4" stroke-opacity="0.4"/>
+      <line x1="42" y1="69.4" x2="86" y2="69.4" stroke-opacity="0.3"/>
+    </g>
+  </g>
+
+  <!-- front lattice edges: crisp over the glass -->
+  <g stroke="url(#vm-lattice4)" stroke-width="2" stroke-linecap="round" fill="none">
+    <line x1="64" y1="14" x2="44" y2="28.5"/>
+    <line x1="44" y1="28.5" x2="34" y2="50.5"/>
+    <line x1="84" y1="28.5" x2="94" y2="50.5"/>
+    <line x1="34" y1="50.5" x2="94" y2="50.5"/>
+    <line x1="34" y1="50.5" x2="44" y2="72.5"/>
+    <line x1="64" y1="50.5" x2="44" y2="72.5"/>
+    <line x1="64" y1="50.5" x2="84" y2="72.5"/>
+  </g>
+
+  <!-- junction pins where under-edges meet plate rims -->
+  <g fill="#cdd6f2" opacity="0.55">
+    <circle cx="48.39" cy="33" r="1.1"/>
+    <circle cx="77.79" cy="24" r="1.1"/>
+    <circle cx="44" cy="46" r="1.1"/>
+    <circle cx="44" cy="55" r="1.1"/>
+  </g>
+
+  <!-- glow tiers -->
+  <circle cx="64" cy="15" r="10" fill="url(#vm-glow-cyan4)"/>
+  <circle cx="44" cy="28.5" r="7" fill="url(#vm-glow-cyan4)"/>
+  <circle cx="94" cy="50.5" r="7" fill="url(#vm-glow-gold4)"/>
+  <circle cx="64" cy="50.5" r="19" fill="url(#vm-glow-gold4)" opacity="0.5"/>
+  <circle cx="64" cy="50.5" r="12" fill="url(#vm-glow-gold4)"/>
+
+  <!-- lattice nodes + inner dots -->
+  <g>
+    <circle cx="44" cy="28.5" r="3.5" fill="#bdf3ec"/>
+    <circle cx="84" cy="28.5" r="3.5" fill="#f6dca0"/>
+    <circle cx="34" cy="50.5" r="4" fill="#bdf3ec"/>
+    <circle cx="94" cy="50.5" r="4" fill="#f6dca0"/>
+    <circle cx="44" cy="72.5" r="3" fill="#bdf3ec"/>
+    <circle cx="84" cy="72.5" r="3" fill="#f6dca0"/>
+    <circle cx="64" cy="50.5" r="6.5" fill="url(#vm-gold4)"/>
+  </g>
+  <g fill="#ffffff" opacity="0.85">
+    <circle cx="44" cy="28.5" r="1.2"/>
+    <circle cx="84" cy="28.5" r="1.2"/>
+    <circle cx="34" cy="50.5" r="1.3"/>
+    <circle cx="94" cy="50.5" r="1.3"/>
+    <circle cx="44" cy="72.5" r="1"/>
+    <circle cx="84" cy="72.5" r="1"/>
+  </g>
+  <circle cx="64" cy="50.5" r="2" fill="#fff6dc" opacity="0.9"/>
+
+  <!-- recall flash at the top node -->
+  <path d="M64 6 C65.35 10.95 68.05 13.65 73 15 C68.05 16.35 65.35 19.05 64 24 C62.65 19.05 59.95 16.35 55 15 C59.95 13.65 62.65 10.95 64 6 Z" fill="#f6dca0"/>
+
+  <!-- memory particles -->
+  <g>
+    <circle cx="30" cy="60" r="1.3" fill="#d8b96a" opacity="0.35"/>
+    <circle cx="97" cy="62" r="1.3" fill="#bdf3ec" opacity="0.3"/>
+    <circle cx="26" cy="38" r="1.1" fill="#bdf3ec" opacity="0.3"/>
+    <circle cx="64" cy="88" r="1.4" fill="#9af2e8" opacity="0.35"/>
+    <circle cx="38" cy="92" r="1.2" fill="#d8b96a" opacity="0.3"/>
+  </g>
+
+  <!-- inscription NEURO MEMORY: hand-built small caps, gold gradient, no SVG text elements -->
+  <g transform="translate(0.35 0)" fill="none" stroke="url(#vm-letter4)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M20.2 112.5 V104 L25 112.5 V104 M31.5 105.5 H28.1 V112.5 H31.5 M28.1 109 H30.9 M34.6 105.5 V109.9 A2.4 2.6 0 0 0 39.4 109.9 V105.5 M42.5 112.5 V105.5 M42.5 106.2 H44.4 A1.55 1.65 0 0 1 44.4 109.5 H42.5 M44.2 109.5 L46.7 112.5 M49.8 109 A2.8 2.8 0 1 1 55.4 109 A2.8 2.8 0 1 1 49.8 109"/>
+    <path d="M61.9 112.5 V104 L65 107.4 L68.1 104 V112.5 M74.6 105.5 H71.2 V112.5 H74.6 M71.2 109 H74 M77.7 112.5 V105.5 L80.8 109.1 L83.9 105.5 V112.5 M87 109 A2.8 2.8 0 1 1 92.6 109 A2.8 2.8 0 1 1 87 109 M95.7 112.5 V105.5 M95.7 106.2 H97.6 A1.55 1.65 0 0 1 97.6 109.5 H95.7 M97.4 109.5 L99.9 112.5 M103.2 105.5 L105.6 109.1 L108 105.5 M105.6 109.1 V112.5"/>
+  </g>
+</svg>

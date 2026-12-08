@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" role="img" aria-label="Vesma mono — memory plates, neural lattice, recall flash, neuro memory">
+  <!-- vesma-r4-mono (round 4): derived from vesma-r4.svg, mass-based.
+       Memory = three plate bars (widest in the middle, opacity steps 0.35/0.55/0.35); neural lattice =
+       core on the middle bar + spine drawn UNDER the plates (weave) + 6 crisp edges; recall flash at
+       the top. Inscription «NEURO MEMORY» carried as TRUE stroke letterforms (the same word paths as
+       the color tile), stacked two lines, scale 0.44: small caps 3.1u / leading caps 3.7u, stroke
+       0.62 @24 — lettering texture at 24px, sub-pixel at 16px (documented honest limitation, same
+       class as the r2/r3 sub-pixel notes; words are in the aria-label). currentColor only. -->
+  <line x1="12" y1="5.9" x2="12" y2="10.65" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+  <rect x="7" y="6.9" width="10" height="1.7" rx="0.85" fill="currentColor" fill-opacity="0.35"/>
+  <g stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+    <line x1="12" y1="5.9" x2="8.4" y2="7.75"/>
+    <line x1="12" y1="5.9" x2="15.6" y2="7.75"/>
+  </g>
+  <rect x="5.5" y="9.8" width="13" height="1.7" rx="0.85" fill="currentColor" fill-opacity="0.55"/>
+  <g stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+    <line x1="8.4" y1="7.75" x2="8.4" y2="13.55"/>
+    <line x1="15.6" y1="7.75" x2="15.6" y2="13.55"/>
+  </g>
+  <rect x="7" y="12.7" width="10" height="1.7" rx="0.85" fill="currentColor" fill-opacity="0.35"/>
+  <g stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+    <line x1="12" y1="10.65" x2="8.4" y2="13.55"/>
+    <line x1="12" y1="10.65" x2="15.6" y2="13.55"/>
+  </g>
+  <circle cx="12" cy="10.65" r="1.7" fill="currentColor"/>
+  <circle cx="12" cy="5.9" r="0.8" fill="currentColor"/>
+  <circle cx="8.4" cy="7.75" r="0.9" fill="currentColor"/>
+  <circle cx="15.6" cy="7.75" r="0.9" fill="currentColor"/>
+  <circle cx="8.4" cy="13.55" r="0.8" fill="currentColor"/>
+  <circle cx="15.6" cy="13.55" r="0.8" fill="currentColor"/>
+  <path d="M12 1.4 C12.2 2.5 12.8 3 13.9 3.2 C12.8 3.4 12.2 3.9 12 5 C11.8 3.9 11.2 3.4 10.1 3.2 C11.2 3 11.8 2.5 12 1.4 Z" fill="currentColor"/>
+  <g transform="translate(-5.37 -30.56) scale(0.44)" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M20.2 112.5 V104 L25 112.5 V104 M31.5 105.5 H28.1 V112.5 H31.5 M28.1 109 H30.9 M34.6 105.5 V109.9 A2.4 2.6 0 0 0 39.4 109.9 V105.5 M42.5 112.5 V105.5 M42.5 106.2 H44.4 A1.55 1.65 0 0 1 44.4 109.5 H42.5 M44.2 109.5 L46.7 112.5 M49.8 109 A2.8 2.8 0 1 1 55.4 109 A2.8 2.8 0 1 1 49.8 109"/>
+  </g>
+  <g transform="translate(-25.5 -26.11) scale(0.44)" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M61.9 112.5 V104 L65 107.4 L68.1 104 V112.5 M74.6 105.5 H71.2 V112.5 H74.6 M71.2 109 H74 M77.7 112.5 V105.5 L80.8 109.1 L83.9 105.5 V112.5 M87 109 A2.8 2.8 0 1 1 92.6 109 A2.8 2.8 0 1 1 87 109 M95.7 112.5 V105.5 M95.7 106.2 H97.6 A1.55 1.65 0 0 1 97.6 109.5 H95.7 M97.4 109.5 L99.9 112.5 M103.2 105.5 L105.6 109.1 L108 105.5 M105.6 109.1 V112.5"/>
+  </g>
+</svg>
