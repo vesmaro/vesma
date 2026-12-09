@@ -1844,7 +1844,12 @@ class TestUniversalTargets:
         return universal_pack.parent / "fake-home"
 
     @pytest.fixture
-    def universal_manager(self, universal_pack: Path, fake_home: Path) -> IntegrationManager:
+    def universal_manager(
+        self, universal_pack: Path, fake_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> IntegrationManager:
+        # The manager home must BE the process home (second-home guard):
+        # simulate the flow running inside the fake home.
+        monkeypatch.setenv("HOME", str(fake_home))
         cfg = load_targets(universal_pack / "targets.yaml", home=fake_home)
         return IntegrationManager(
             version="9.9.9", pack_root=universal_pack, targets_config=cfg, home=fake_home
@@ -2017,7 +2022,12 @@ class TestPiTarget:
         return pi_pack.parent / "pi-home"
 
     @pytest.fixture
-    def pi_manager(self, pi_pack: Path, pi_home: Path) -> IntegrationManager:
+    def pi_manager(
+        self, pi_pack: Path, pi_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> IntegrationManager:
+        # The manager home must BE the process home (second-home guard):
+        # simulate the flow running inside the fake home.
+        monkeypatch.setenv("HOME", str(pi_home))
         cfg = load_targets(pi_pack / "targets.yaml", home=pi_home)
         return IntegrationManager(
             version="9.9.9", pack_root=pi_pack, targets_config=cfg, home=pi_home
@@ -4209,9 +4219,14 @@ class TestCodexTarget:
     )
 
     @pytest.fixture
-    def codex_env(self, tmp_path: Path) -> tuple[IntegrationManager, Path, Path]:
+    def codex_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[IntegrationManager, Path, Path]:
         """Fake home with ~/.codex + a pack carrying skills and agents_md."""
+        # The manager home must BE the process home (second-home guard):
+        # simulate the flow running inside the fake home.
         home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
         (home / ".codex").mkdir(parents=True)
         pack = tmp_path / "integrations"
         (pack / "skills").mkdir(parents=True)
@@ -4281,18 +4296,28 @@ class TestCodexTarget:
         assert data["mcp_servers"]["foreign"] == {"command": "/opt/foreign/x"}
         assert data["mcp_servers"]["vesma"]["command"] == "/bin/vesma"
 
-    def test_register_mcp_codex_preserves_existing_env(self, codex_env: tuple) -> None:
-        mgr, home, cfg_path = codex_env
-        cfg_path.write_text(
-            '[mcp_servers.vesma]\ncommand = "old"\nenv = { VESMA_DATA_DIR = "/custom/data" }\n',
-            encoding="utf-8",
+    def test_register_mcp_codex_never_rewrites_existing_table(self, codex_env: tuple) -> None:
+        """Additive-only: an existing vesma table is never rewritten or downgraded.
+
+        User tuning (``command = "old"``, custom env) stays verbatim — the
+        old merge refreshed ``command`` and injected the missing env key,
+        which is exactly the rewrite class banned by card 86cf6972. The
+        drift gets one visible warning line, the file byte-identical.
+        """
+        mgr, _, cfg_path = codex_env
+        original = (
+            '[mcp_servers.vesma]\ncommand = "old"\nenv = { VESMA_DATA_DIR = "/custom/data" }\n'
         )
-        ok, _ = mgr.register_mcp("codex", vesma_bin="/bin/vesma")
-        assert ok
+        cfg_path.write_text(original, encoding="utf-8")
+        ok, note = mgr.register_mcp("codex", vesma_bin="/bin/vesma")
+        assert ok  # never a failure — the entry is simply left alone
+        assert "WARNING" in note
+        assert "left untouched (additive-only)" in note
+        assert cfg_path.read_text(encoding="utf-8") == original, "file not rewritten"
         entry = tomllib.loads(cfg_path.read_text(encoding="utf-8"))["mcp_servers"]["vesma"]
-        assert entry["env"]["VESMA_DATA_DIR"] == "/custom/data"  # user tuning kept
-        assert entry["env"]["VESMA_VAULT__VAULT_PATH"] == str(home / ".vesma/vault")
-        assert entry["command"] == "/bin/vesma"  # command refreshed
+        assert entry["command"] == "old"
+        assert entry["env"] == {"VESMA_DATA_DIR": "/custom/data"}
+        assert "VESMA_VAULT__VAULT_PATH" not in entry["env"]  # no env injection on rewrite
 
     def test_register_mcp_codex_keeps_legacy_foreign_table(self, codex_env: tuple) -> None:
         mgr, _, cfg_path = codex_env
@@ -4325,13 +4350,21 @@ class TestCodexTarget:
         assert "cannot parse" in note
         assert cfg_path.read_text(encoding="utf-8") == "[broken\nthis is = not toml"
 
-    def test_register_mcp_codex_refuses_inline_table_form(self, codex_env: tuple) -> None:
+    def test_register_mcp_codex_inline_table_form_left_untouched(self, codex_env: tuple) -> None:
+        """Additive-only: an inline-table vesma entry is data — never rewritten.
+
+        The old engine refused the whole registration (it could not splice
+        an inline form); the additive-only guard supersedes that: the
+        entry is foreign-shaped data now, left untouched with a warning,
+        and the registration still succeeds.
+        """
         mgr, _, cfg_path = codex_env
         original = 'mcp_servers = { vesma = { command = "x" } }\n'
         cfg_path.write_text(original, encoding="utf-8")
         ok, note = mgr.register_mcp("codex", vesma_bin="/bin/vesma")
-        assert not ok
-        assert "not a plain TOML table" in note
+        assert ok, note
+        assert "WARNING" in note
+        assert "left untouched (additive-only)" in note
         assert cfg_path.read_text(encoding="utf-8") == original
 
     def test_unregister_mcp_codex_removes_ours_keeps_foreign(self, codex_env: tuple) -> None:
@@ -4386,9 +4419,13 @@ class TestCodexTarget:
         data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
         assert "vesma" not in data.get("mcp_servers", {})
 
-    def test_shipped_registry_codex_roundtrip(self, tmp_path: Path) -> None:
+    def test_shipped_registry_codex_roundtrip(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Production shape: real pack + real registry, codex target."""
         home = tmp_path / "codex-home"
+        # The manager home must BE the process home (second-home guard).
+        monkeypatch.setenv("HOME", str(home))
         (home / ".codex").mkdir(parents=True)
         cfg = load_targets(home=home)
         mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
@@ -4417,9 +4454,14 @@ class TestH2JsonTargets:
     """cursor / claude-code / windsurf — additive JSON MCP merges (H-2)."""
 
     @pytest.fixture
-    def h2_env(self, tmp_path: Path) -> tuple[IntegrationManager, Path]:
+    def h2_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[IntegrationManager, Path]:
         """Fake home with all three harness markers + a minimal pack."""
+        # The manager home must BE the process home (second-home guard):
+        # simulate the flow running inside the fake home.
         home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
         (home / ".cursor").mkdir(parents=True)
         (home / ".claude").mkdir(parents=True)
         (home / ".claude.json").write_text("{}\n", encoding="utf-8")
@@ -4601,6 +4643,208 @@ class TestH2JsonTargets:
         assert data["mcpServers"]["other-engine"] == {"command": "node"}
 
 
+class TestSecondHomeAndAdditiveOnlyMcp:
+    """Mechanical guards for the MCP registration leg (card 86cf6972).
+
+    2026-12 split-brain incident: ``vesma integration setup`` run against a
+    second home (a distrobox box) rewrote the box's canon vesma MCP entry —
+    the HTTP injector entry (ADR-0052) was downgraded to a stdio entry with
+    env pointing at the box's LOCAL store, and the harness memory diverged
+    onto a second data dir. Two guards pin the canon:
+
+    * second-home — the MCP leg is skipped (visible one-liner, never a
+      failure, never silent) when the target home is not the process's
+      ``$HOME``; the other setup legs behave exactly as before;
+    * additive-only — an existing ``vesma`` MCP entry is never rewritten
+      or downgraded; the setup entry form (with local-store env defaults)
+      is written only when CREATING a new entry.
+    """
+
+    @staticmethod
+    def _build_pack(tmp_path: Path, home_name: str = "second-home") -> tuple[Path, Path]:
+        """Fake home with a cursor-like target (top-level ``mcpServers``)."""
+        home = tmp_path / home_name
+        (home / ".cursor").mkdir(parents=True)
+        pack = tmp_path / "integrations"
+        (pack / "skills").mkdir(parents=True)
+        (pack / "skills" / "probe-skill.md").write_text("# probe\n", encoding="utf-8")
+        (pack / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "cursor": {
+                            "detect": [{"path": str(home / ".cursor")}],
+                            "deploy": {"skills": str(home / ".cursor" / "skills") + "/"},
+                            "format": "copy",
+                            "mcp": {
+                                "config": str(home / ".cursor" / "mcp.json"),
+                                "format": "agents",
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return home, pack
+
+    @staticmethod
+    def _manager(home: Path, pack: Path) -> IntegrationManager:
+        cfg = load_targets(pack / "targets.yaml", home=home)
+        return IntegrationManager(version="9.9.9", pack_root=pack, targets_config=cfg, home=home)
+
+    # ── Guard 1: second home ────────────────────────────────────────────────
+
+    def test_second_home_mcp_leg_skipped_with_explicit_note(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(a) Foreign home: MCP leg skipped — ok=True, visible one-liner."""
+        home, pack = self._build_pack(tmp_path)
+        # The process lives in a DIFFERENT home than the registration target.
+        process_home = tmp_path / "process-home"
+        process_home.mkdir()
+        monkeypatch.setenv("HOME", str(process_home))
+        mgr = self._manager(home, pack)
+
+        ok, note = mgr.register_mcp("cursor", vesma_bin="/bin/vesma")
+        assert ok, "a skip is never a failure"
+        assert "MCP registration skipped" in note
+        assert str(home) in note and str(process_home) in note
+        assert not (home / ".cursor" / "mcp.json").exists(), "foreign config never written"
+
+    def test_second_home_setup_still_deploys_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(a) Only the MCP leg skips — file overlays deploy exactly as before."""
+        home, pack = self._build_pack(tmp_path)
+        process_home = tmp_path / "process-home"
+        process_home.mkdir()
+        monkeypatch.setenv("HOME", str(process_home))
+        mgr = self._manager(home, pack)
+
+        result = mgr.setup("cursor", vesma_bin="/bin/vesma")
+        assert result.mcp_registered
+        assert "MCP registration skipped" in result.mcp_note
+        deployed = [
+            f for f in result.files if f.status in (DeployStatus.DEPLOYED, DeployStatus.UPDATED)
+        ]
+        assert deployed, "file overlay legs behave as before"
+        assert not (home / ".cursor" / "mcp.json").exists()
+
+    def test_own_home_mcp_leg_not_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(a) Guard is a no-op when the target home IS the process home."""
+        home, pack = self._build_pack(tmp_path, home_name="own-home")
+        monkeypatch.setenv("HOME", str(home))
+        mgr = self._manager(home, pack)
+
+        ok, note = mgr.register_mcp("cursor", vesma_bin="/bin/vesma")
+        assert ok, note
+        assert "skipped" not in note
+        assert (home / ".cursor" / "mcp.json").is_file()
+
+    # ── Guard 2: additive-only ──────────────────────────────────────────────
+
+    def test_canon_http_injector_entry_never_rewritten(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(b) An existing canon HTTP entry survives verbatim + one warning.
+
+        The incident: the old merge re-stamped type/command/args and
+        injected local-store env into the HTTP injector entry (ADR-0052),
+        downgrading the harness onto a divergent local store.
+        """
+        home, pack = self._build_pack(tmp_path, home_name="own-home")
+        monkeypatch.setenv("HOME", str(home))
+        mgr = self._manager(home, pack)
+        cfg_path = home / ".cursor" / "mcp.json"
+        canon_entry = {
+            "type": "http",
+            "url": "http://127.0.0.1:8789/mcp",
+            "headers": {"Authorization": "Bearer <proxy-secret>"},
+        }
+        cfg_path.write_text(
+            json.dumps({"mcpServers": {"vesma": canon_entry, "github": {"command": "gh"}}}),
+            encoding="utf-8",
+        )
+        before = cfg_path.read_bytes()
+
+        ok, note = mgr.register_mcp("cursor", vesma_bin="/bin/vesma")
+        assert ok, "never a failure — the entry is simply left alone"
+        assert "WARNING" in note
+        assert "left untouched (additive-only)" in note
+        assert cfg_path.read_bytes() == before, "file not rewritten"
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert data["mcpServers"]["vesma"] == canon_entry, "type/url/headers verbatim"
+        assert "env" not in data["mcpServers"]["vesma"], "no local-store env injected"
+        assert data["mcpServers"]["github"] == {"command": "gh"}, "foreign server preserved"
+
+    def test_matching_entry_re_register_is_honest_noop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(b) Re-running setup over a setup-written entry: no rewrite, no warning."""
+        home, pack = self._build_pack(tmp_path, home_name="own-home")
+        monkeypatch.setenv("HOME", str(home))
+        mgr = self._manager(home, pack)
+        cfg_path = home / ".cursor" / "mcp.json"
+
+        ok, _ = mgr.register_mcp("cursor", vesma_bin="/bin/vesma")
+        assert ok
+        first = cfg_path.read_bytes()
+        ok2, note2 = mgr.register_mcp("cursor", vesma_bin="/bin/vesma")
+        assert ok2
+        assert "already matches the setup form" in note2
+        assert "WARNING" not in note2
+        assert cfg_path.read_bytes() == first, "file not rewritten on re-run"
+
+    def test_drifted_entry_env_tuning_never_clobbered(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(b) User-tuned env in an existing entry is never filled in or reset."""
+        home, pack = self._build_pack(tmp_path, home_name="own-home")
+        monkeypatch.setenv("HOME", str(home))
+        mgr = self._manager(home, pack)
+        cfg_path = home / ".cursor" / "mcp.json"
+        tuned = {
+            "type": "stdio",
+            "command": "/opt/vesma/bin/vesma",
+            "args": ["mcp-server"],
+            "env": {"VESMA_DATA_DIR": "/custom/data"},
+        }
+        cfg_path.write_text(json.dumps({"mcpServers": {"vesma": tuned}}), encoding="utf-8")
+        before = cfg_path.read_bytes()
+
+        ok, note = mgr.register_mcp("cursor", vesma_bin="/bin/vesma")
+        assert ok
+        assert "WARNING" in note
+        assert cfg_path.read_bytes() == before
+        entry = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["vesma"]
+        assert entry == tuned, "no env injection, no command refresh"
+
+    # ── Regression: create path unchanged ───────────────────────────────────
+
+    def test_create_in_own_home_works_as_before(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(c) Creating a NEW entry in the own home works exactly as before."""
+        home, pack = self._build_pack(tmp_path, home_name="own-home")
+        monkeypatch.setenv("HOME", str(home))
+        mgr = self._manager(home, pack)
+        cfg_path = home / ".cursor" / "mcp.json"
+
+        ok, note = mgr.register_mcp("cursor", vesma_bin="/bin/vesma")
+        assert ok, note
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        entry = data["mcpServers"]["vesma"]
+        assert entry["type"] == "stdio"
+        assert entry["command"] == "/bin/vesma"
+        assert entry["args"] == ["mcp-server"]
+        assert entry["env"]["VESMA_DATA_DIR"] == str(home / ".vesma/data")
+        assert entry["env"]["VESMA_VAULT__VAULT_PATH"] == str(home / ".vesma/vault")
+        assert "WARNING" not in note
+
+
 class TestH2RegistryAndDetect:
     """The shipped registry exposes the four H-2 targets; detect lists them."""
 
@@ -4645,18 +4889,28 @@ class TestCopilotHarnessStructure:
     """
 
     @pytest.fixture
-    def copilot_env(self, tmp_path: Path) -> tuple[IntegrationManager, Path]:
+    def copilot_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[IntegrationManager, Path]:
         """Manager over the REAL shipped pack with a fake copilot home."""
+        # The manager home must BE the process home (second-home guard):
+        # simulate the flow running inside the fake home.
         home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
         (home / ".copilot" / "instructions").mkdir(parents=True)
         cfg = load_targets(home=home)
         mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
         return mgr, home
 
     @pytest.fixture
-    def generic_copilot_env(self, tmp_path: Path) -> tuple[IntegrationManager, Path]:
+    def generic_copilot_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[IntegrationManager, Path]:
         """Manager over the REAL shipped pack with a fake editor-mode home."""
+        # The manager home must BE the process home (second-home guard):
+        # simulate the flow running inside the fake home.
         home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
         (home / ".config" / "Code" / "User" / "prompts").mkdir(parents=True)
         cfg = load_targets(home=home)
         mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)
@@ -5113,9 +5367,14 @@ class TestPluginCarrier:
     """
 
     @pytest.fixture
-    def carrier_env(self, tmp_path: Path) -> tuple[IntegrationManager, Path]:
+    def carrier_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[IntegrationManager, Path]:
         """Manager over the REAL shipped pack with a fake copilot home."""
+        # The manager home must BE the process home (second-home guard):
+        # simulate the flow running inside the fake home.
         home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
         (home / ".copilot" / "instructions").mkdir(parents=True)
         cfg = load_targets(home=home)
         mgr = IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home)

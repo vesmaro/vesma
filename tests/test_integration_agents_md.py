@@ -109,8 +109,13 @@ def _write_targets_yaml(pack: Path, fake_home: Path) -> None:
 
 
 @pytest.fixture
-def manager(fake_pack: Path, fake_home: Path) -> IntegrationManager:
+def manager(
+    fake_pack: Path, fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> IntegrationManager:
     """Manager over the fake pack with both targets rooted in fake_home."""
+    # The manager home must BE the process home (second-home guard):
+    # simulate the flow running inside the fake home.
+    monkeypatch.setenv("HOME", str(fake_home))
     _write_targets_yaml(fake_pack, fake_home)
     cfg = load_targets(fake_pack / "targets.yaml", home=fake_home)
     return IntegrationManager(
@@ -509,26 +514,40 @@ class TestOpenCodeTarget:
         assert data["mcp"]["other-server"] == {"type": "local", "command": ["foo", "bar"]}
         assert "vesma" in data["mcp"]
 
-    def test_register_mcp_opencode_preserves_user_environment(
+    def test_register_mcp_opencode_never_rewrites_existing_entry(
         self, manager: IntegrationManager, opencode_target: Target
     ) -> None:
+        """Additive-only: an existing vesma entry is never rewritten or downgraded.
+
+        The old merge refreshed ``command`` and injected the missing env key
+        into a user-tuned entry — the rewrite class banned by card 86cf6972
+        (split-brain incident). Now the entry stays verbatim with one
+        visible warning line and a byte-identical file.
+        """
         cfg_path = Path(str(opencode_target.mcp_config))
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        tuned = {"VESMA_DATA_DIR": "/custom/data"}
-        cfg_path.write_text(
-            json.dumps(
-                {"mcp": {"vesma": {"type": "local", "command": ["old"], "environment": tuned}}}
-            ),
-            encoding="utf-8",
-        )
+        original = {
+            "mcp": {
+                "vesma": {
+                    "type": "local",
+                    "command": ["old"],
+                    "environment": {"VESMA_DATA_DIR": "/custom/data"},
+                }
+            }
+        }
+        cfg_path.write_text(json.dumps(original), encoding="utf-8")
+        before = cfg_path.read_bytes()
 
-        ok, _ = manager.register_mcp("test-opencode")
-        assert ok
+        ok, note = manager.register_mcp("test-opencode")
+        assert ok  # never a failure — the entry is simply left alone
+        assert "WARNING" in note
+        assert "left untouched (additive-only)" in note
+        assert cfg_path.read_bytes() == before, "file not rewritten"
 
         entry = json.loads(cfg_path.read_text(encoding="utf-8"))["mcp"]["vesma"]
-        assert entry["environment"]["VESMA_DATA_DIR"] == "/custom/data"
-        assert entry["environment"]["VESMA_VAULT__VAULT_PATH"] == str(manager.home / ".vesma/vault")
-        assert entry["command"][0] != "old"  # command refreshed from pack defaults
+        assert entry["command"] == ["old"], "command never refreshed"
+        assert entry["environment"] == {"VESMA_DATA_DIR": "/custom/data"}
+        assert "VESMA_VAULT__VAULT_PATH" not in entry["environment"]  # no env injection
 
     def test_register_mcp_opencode_idempotent(
         self, manager: IntegrationManager, opencode_target: Target
@@ -748,8 +767,8 @@ class TestReviewHardening:
 
     def test_mcp_env_defaults_shared_no_drift(self, manager: IntegrationManager) -> None:
         """Both MCP entry shapes draw env defaults from one helper (P3: dedup)."""
-        entry = manager._mcp_entry(None, None)
-        entry_oc = manager._mcp_entry_opencode(None, None)
+        entry = manager._mcp_entry(None)
+        entry_oc = manager._mcp_entry_opencode(None)
         defaults = manager._mcp_env_defaults()
         assert entry["env"] == defaults
         assert entry_oc["environment"] == defaults
