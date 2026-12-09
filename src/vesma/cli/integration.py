@@ -17,6 +17,11 @@ subcommands. It:
   opencode), a surgical TOML table merge for the Codex config (stdlib
   ``tomllib`` validation, byte-preserving outside the managed table), a
   TypeScript bridge for Pi, and the historical ``mcp-setup.sh`` fallback.
+  Second-home guard: registration is skipped with an explicit note when
+  the target home is not the process's ``$HOME``; additive-only: an
+  existing ``vesma`` MCP entry is never rewritten or downgraded — the
+  setup entry shape is written only when creating the entry (2026-12
+  split-brain incident, card 86cf6972).
 * Verifies deployed files against the current package version.
 * Updates stale files in place.
 * Uninstalls only stamped files — never user-created content.
@@ -2035,8 +2040,26 @@ class IntegrationManager:
         writes a duplicate user-config entry next to it (carrier = plugin
         when present, else user config; installation order is irrelevant —
         setup re-run after installing the carrier just stops writing).
+
+        Second-home guard (2026-12 split-brain incident, card 86cf6972):
+        the integration flow serves ONLY its own home — when the target
+        home differs from this process's ``$HOME``, the whole MCP leg is
+        skipped with an explicit note (never a failure, never silent):
+        a stdio MCP entry pointing at a foreign local data_dir must never
+        be written into another home's harness config.
+
+        Additive-only (same incident): an EXISTING ``vesma`` MCP entry in
+        the target config is never rewritten or downgraded — the entry
+        form (stdio/local/TOML table) is written only when the config has
+        no vesma entry yet; a drifted entry gets one visible warning line
+        instead (:meth:`_register_mcp_json`, :meth:`_register_mcp_toml`).
         """
         target = self.targets.get(target_name) if target_name else None
+        second_home_note = self._second_home_skip_note()
+        if second_home_note is not None:
+            # Second-home guard: skip the whole MCP leg — visible, not fatal.
+            logger.warning("%s", second_home_note)
+            return True, second_home_note
         if target is not None and target.mcp_disabled:
             # Single-carrier: the harness config managed by another target is
             # the only carrier — never a failure, never the editor fallback.
@@ -2058,6 +2081,25 @@ class IntegrationManager:
         if target is not None and target.mcp_config is not None:
             return self._register_mcp_json(target, vesma_bin=vesma_bin)
         return self._register_mcp_script(vesma_bin=vesma_bin)
+
+    def _second_home_skip_note(self) -> str | None:
+        """One-line skip reason when MCP registration targets a foreign home.
+
+        Second-home guard (2026-12 split-brain incident, card 86cf6972):
+        harness memory surfaces must ride the HTTP injector against the
+        single canonical store, so a stdio MCP entry pointing at a local
+        data_dir must never be minted inside another home's config from
+        this process. ``None`` when the target home IS the process home.
+        """
+        process_home = Path(os.environ.get("HOME") or Path.home()).resolve()
+        target_home = self.home.resolve()
+        if target_home == process_home:
+            return None
+        return (
+            f"MCP registration skipped: target home {target_home} is not this "
+            f"process's $HOME ({process_home}) — run 'vesma integration setup' "
+            "inside the owning home"
+        )
 
     def _plugin_carrier_present(self) -> bool:
         """Whether a vesma plugin carrier is installed for this home.
@@ -2098,13 +2140,16 @@ class IntegrationManager:
     def _register_mcp_toml(self, target: Target, *, vesma_bin: str | None) -> tuple[bool, str]:
         """Merge the ``vesma`` server table into the Codex TOML config.
 
-        See the module-level ``Codex TOML merge engine`` section: the merge
-        is a text-level splice of the managed ``[mcp_servers.vesma]``
-        region — every byte outside it is preserved, both texts are
-        validated with ``tomllib`` and the merged text must differ from
-        the original only inside ``mcp_servers`` (any drift refuses the
-        write). Only the brand-primary ``[mcp_servers.vesma]`` entry is
-        managed; a foreign ``mnemos`` entry is preserved as data.
+        Additive-only (2026-12 split-brain incident, card 86cf6972): the
+        managed ``[mcp_servers.vesma]`` table is appended ONLY when the
+        config has no vesma table yet. An existing table — including the
+        inline-table / dotted-key form — is NEVER rewritten: it is
+        compared with the fresh setup form and a drift gets one visible
+        warning line instead. See the module-level ``Codex TOML merge
+        engine`` section: the create splice is text-level, every byte
+        outside the appended table is preserved, both texts are validated
+        with ``tomllib``. Only the brand-primary ``[mcp_servers.vesma]``
+        entry is managed; a foreign ``mnemos`` entry is preserved as data.
         """
         cfg_path = target.mcp_config
         if cfg_path is None:  # register_mcp dispatch guarantees a path — fail closed
@@ -2124,48 +2169,44 @@ class IntegrationManager:
 
         existing = servers.get(MCP_SERVER_KEY)
         ours = existing if isinstance(existing, dict) else None
-        source_key = MCP_SERVER_KEY
 
-        span: tuple[int, int] | None = None
         if ours is not None:
-            span = _toml_locate_table(text, f"{CODEX_MCP_ROOT}.{source_key}")
-            if span is None:
-                # Present in parsed data but not as a plain [table]
-                # (inline table / dotted keys) — a text splice cannot edit
-                # it surgically; refuse rather than mint a redefinition.
-                return False, (
-                    f"{cfg_path}: [{CODEX_MCP_ROOT}.{source_key}] is not a plain TOML table "
-                    "(inline or dotted form) — manual merge required"
-                )
-
-        raw_env = ours.get("env") if ours else None
-        kept_env: dict[str, Any] = dict(raw_env) if isinstance(raw_env, dict) else {}
-        for key, value in self._mcp_env_defaults().items():
-            kept_env.setdefault(key, value)
+            # Additive-only guard: never touch an existing vesma table —
+            # plain [table], inline table or dotted keys all stay as-is.
+            # Compare with the form setup would mint today; warn on drift.
+            expected = {
+                "command": self._resolve_server_bin(vesma_bin),
+                "args": ["mcp-server"],
+                "env": self._mcp_env_defaults(),
+            }
+            if ours == expected:
+                return True, f"MCP server already registered in {cfg_path}"
+            note = (
+                f"WARNING: existing [{CODEX_MCP_ROOT}.{MCP_SERVER_KEY}] table in {cfg_path} "
+                "differs from the setup form — left untouched (additive-only); "
+                "reconcile manually if the drift is unintended"
+            )
+            logger.warning("%s", note)
+            return True, note
 
         bin_path = self._resolve_server_bin(vesma_bin)
         try:
-            new_table = _codex_server_table(MCP_SERVER_KEY, bin_path, ["mcp-server"], kept_env)
+            new_table = _codex_server_table(
+                MCP_SERVER_KEY, bin_path, ["mcp-server"], self._mcp_env_defaults()
+            )
         except ValueError as exc:
             return False, f"{cfg_path}: cannot render server table: {exc}"
 
-        if span is not None:
-            tail = text[span[1] :]
-            sep = "" if (not tail or tail.startswith("\n")) else "\n"
-            merged = text[: span[0]] + new_table + sep + tail
-        else:
-            base = text
-            if base and not base.endswith("\n"):
-                base += "\n"
-            if base.strip():
-                base += "\n"  # blank separator before the appended table
-            merged = base + new_table
+        base = text
+        if base and not base.endswith("\n"):
+            base += "\n"
+        if base.strip():
+            base += "\n"  # blank separator before the appended table
+        merged = base + new_table
 
         ok, problem = self._validate_toml_merge(data, servers, merged)
         if not ok:
             return False, f"{cfg_path}: {problem}"
-        if merged == text:
-            return True, f"MCP server already registered in {cfg_path}"
         try:
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write_text(cfg_path, merged)
@@ -2279,11 +2320,17 @@ class IntegrationManager:
     def _register_mcp_json(self, target: Target, *, vesma_bin: str | None) -> tuple[bool, str]:
         """Merge the ``vesma`` server entry into the target's JSON config.
 
-        The merge is additive: unknown top-level keys and other MCP servers
-        are preserved untouched. An existing entry keeps its user-tuned
-        ``env`` values (only missing keys are filled in). Only the
-        ``vesma`` key is managed — an entry under any other name is
-        foreign data, preserved untouched.
+        Additive-only (2026-12 split-brain incident, card 86cf6972): the
+        setup entry form is written ONLY when the config has no ``vesma``
+        entry yet. An existing entry — user-tuned, or the canon HTTP
+        injector entry (ADR-0052) — is NEVER rewritten or downgraded: the
+        old merge re-stamped ``type``/``command``/``args`` and injected
+        local-store env defaults into whatever entry it found, silently
+        switching harnesses onto a divergent local store. Now the existing
+        entry is compared with the fresh form: byte-equal → honest no-op,
+        drifted → one visible warning line. Unknown top-level keys and
+        other MCP servers are preserved untouched; an entry under any
+        other name is foreign data.
 
         Server-map shapes by format: ``zcode`` nests under
         ``mcp.servers``; ``opencode`` maps names directly under the
@@ -2326,10 +2373,33 @@ class IntegrationManager:
         existing = servers.get(MCP_SERVER_KEY)
         if not isinstance(existing, dict):
             existing = None
-        if target.mcp_format == "opencode":
-            servers[MCP_SERVER_KEY] = self._mcp_entry_opencode(vesma_bin, existing)
-        else:
-            servers[MCP_SERVER_KEY] = self._mcp_entry(vesma_bin, existing)
+        if existing is not None:
+            # Additive-only guard: never touch an existing vesma entry.
+            # Compare with the form setup would mint today and warn on
+            # drift — the file is not written at all on this path.
+            fresh = (
+                self._mcp_entry_opencode(vesma_bin)
+                if target.mcp_format == "opencode"
+                else self._mcp_entry(vesma_bin)
+            )
+            if existing == fresh:
+                return True, (
+                    f"vesma MCP entry in {cfg_path} already matches the setup form — "
+                    "left untouched (additive-only)"
+                )
+            note = (
+                f"WARNING: existing vesma MCP entry in {cfg_path} differs from the "
+                "setup form — left untouched (additive-only); reconcile manually "
+                "if the drift is unintended"
+            )
+            logger.warning("%s", note)
+            return True, note
+
+        servers[MCP_SERVER_KEY] = (
+            self._mcp_entry_opencode(vesma_bin)
+            if target.mcp_format == "opencode"
+            else self._mcp_entry(vesma_bin)
+        )
 
         try:
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2555,24 +2625,23 @@ class IntegrationManager:
             )
         )
 
-    def _mcp_entry(self, vesma_bin: str | None, existing: dict[str, Any] | None) -> dict[str, Any]:
-        """Build the stdio server entry, preserving user tuning where present.
+    def _mcp_entry(self, vesma_bin: str | None) -> dict[str, Any]:
+        """Build the FRESH stdio server entry for a NEW registration.
 
-        Env defaults mirror ``mcp-setup.sh``: ``<home>/.vesma/{data,vault}``
-        (the canonical store home; renamed together with the store move).
-        A pre-existing entry keeps its env verbatim, so cross-layout installs
-        never clobber tuned paths.
+        Additive-only contract (2026-12 split-brain incident, card
+        86cf6972): this shape is minted only when the target config has no
+        ``vesma`` entry — callers must never merge or rewrite an existing
+        entry with it (:meth:`_register_mcp_json` compares and warns
+        instead). Env defaults mirror ``mcp-setup.sh``:
+        ``<home>/.vesma/{data,vault}`` (the canonical store home; renamed
+        together with the store move).
         """
-        bin_path = self._resolve_server_bin(vesma_bin)
-        env = self._mcp_env_defaults()
-        entry = dict(existing) if isinstance(existing, dict) else {}
-        raw_env = entry.get("env")
-        kept_env: dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
-        for key, value in env.items():
-            kept_env.setdefault(key, value)
-        entry["env"] = kept_env
-        entry.update({"type": "stdio", "command": bin_path, "args": ["mcp-server"]})
-        return entry
+        return {
+            "type": "stdio",
+            "command": self._resolve_server_bin(vesma_bin),
+            "args": ["mcp-server"],
+            "env": self._mcp_env_defaults(),
+        }
 
     def _resolve_server_bin(self, vesma_bin: str | None) -> str:
         """Explicit bin > ``which`` > the installer's well-known venv path."""
@@ -2585,10 +2654,11 @@ class IntegrationManager:
             "VESMA_VAULT__VAULT_PATH": str(self.home / ".vesma/vault"),
         }
 
-    def _mcp_entry_opencode(
-        self, vesma_bin: str | None, existing: dict[str, Any] | None
-    ) -> dict[str, Any]:
-        """Build the OpenCode local server entry, preserving user tuning.
+    def _mcp_entry_opencode(self, vesma_bin: str | None) -> dict[str, Any]:
+        """Build the FRESH OpenCode local server entry for a NEW registration.
+
+        Additive-only contract: minted only when the target config has no
+        ``vesma`` entry (see :meth:`_mcp_entry`).
 
         Shape (OpenCode ``opencode.json``): ``{"type": "local", "command":
         ["vesma", "mcp-server"], "enabled": true, "environment": {...}}`` —
@@ -2596,16 +2666,12 @@ class IntegrationManager:
         of the ``mcpServers`` formats) and env vars ride the ``environment``
         key. Env defaults mirror :meth:`_mcp_entry`.
         """
-        bin_path = self._resolve_server_bin(vesma_bin)
-        env = self._mcp_env_defaults()
-        entry = dict(existing) if isinstance(existing, dict) else {}
-        raw_env = entry.get("environment")
-        kept_env: dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
-        for key, value in env.items():
-            kept_env.setdefault(key, value)
-        entry["environment"] = kept_env
-        entry.update({"type": "local", "command": [bin_path, "mcp-server"], "enabled": True})
-        return entry
+        return {
+            "type": "local",
+            "command": [self._resolve_server_bin(vesma_bin), "mcp-server"],
+            "enabled": True,
+            "environment": self._mcp_env_defaults(),
+        }
 
     # ── MCP: legacy script registration (VS Code) ─────────────────────────────
 
