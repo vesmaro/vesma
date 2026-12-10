@@ -942,7 +942,12 @@ def _compose_state_layer(
     """
     since_dt = now_dt - timedelta(seconds=DELTA_MAX_WINDOW_SEC)
     delta = project_delta(
-        mgr, project=project, since=since_dt.isoformat(), exclude_agent=agent, now=now_dt
+        mgr,
+        project=project,
+        since=since_dt.isoformat(),
+        exclude_agent=agent,
+        exclude_session=session,
+        now=now_dt,
     )
     slots: list[dict[str, Any]] = delta.get("agents", [])
     my_goal, task_slug = _my_task_goal(mgr, project=project, agent=agent, session=session)

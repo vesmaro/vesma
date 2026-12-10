@@ -1522,7 +1522,11 @@ class TestPictureC1SameProjectFailClosed:
         import vesma.awareness as awareness_mod
 
         sig = inspect.signature(awareness_mod.operational_picture)
-        assert set(sig.parameters) == {"mgr", "project", "exclude_agent", "now"}
+        # exclude_session joins the set per the ADR-0035 W2 amendment
+        # (session-granular self-exclusion, owner directive 2026-12-10,
+        # card 2d4dc54f): an identity refinement, NOT a cross-project
+        # knob — the boundary this pin guards stays intact.
+        assert set(sig.parameters) == {"mgr", "project", "exclude_agent", "exclude_session", "now"}
         # The compositions take identity + project only — same probe.
         for fn in (
             awareness_mod.compose_pre_llm_awareness,
@@ -2419,3 +2423,72 @@ class TestArch2ExcludedRowHighWaterClamp:
         # again). Now the probe alone answers: exactly one delivery event.
         assert [kind for kind, _ in second["events"]] == ["heartbeat_delivery"]
         assert second["cursor_before"] == second["cursor_after"]
+
+
+# ── Sibling-session visibility (ADR-0035 W2 amendment, owner 2026-12-10) ──────
+
+
+class TestSiblingSessionVisibility:
+    """Self-exclusion granularity: session, not agent (card 2d4dc54f).
+
+    Acceptance: two parallel live sessions of one project see each other
+    in pre_flight within the presence window WITHOUT special session
+    setup — the ``checkpoint_session`` stamp rides the existing
+    ``save_context(session=...)`` arg at the G3 checkpoint cadence, so
+    a live sibling lands inside the 900 s window.
+    """
+
+    def test_sibling_checkpoint_visible_in_pre_flight(self, manager: MemoryManager) -> None:
+        _checkpoint(manager, goals="sibling goal", agent=AGENT, session="sess-sibling-A")
+        snap = pre_flight_snapshot(mgr=manager, project=PROJECT, agent=AGENT, session=SESSION)
+        delta_slot = next((a for a in snap["delta"]["agents"] if a["agent"] == AGENT), None)
+        assert delta_slot is not None, "sibling session of the caller agent must be visible"
+        assert delta_slot["writer_session"] == "sess-sibling-A"
+
+    def test_sibling_visible_in_picture_and_presence(self, manager: MemoryManager) -> None:
+        _checkpoint(manager, goals="sibling goal", agent=AGENT, session="sess-sibling-A")
+        snap = pre_flight_snapshot(mgr=manager, project=PROJECT, agent=AGENT, session=SESSION)
+        picture_slot = next((a for a in snap["picture"]["agents"] if a["agent"] == AGENT), None)
+        assert picture_slot is not None, "picture must carry the sibling-session slot"
+        assert picture_slot["checkpoint"] is True
+        presence_slot = next((a for a in snap["presence"]["agents"] if a["agent"] == AGENT), None)
+        assert presence_slot is not None
+        assert presence_slot["sessions"] == ["sess-sibling-A"]
+
+    def test_own_stamped_rows_still_excluded(self, manager: MemoryManager) -> None:
+        _checkpoint(manager, goals="my own goal", agent=AGENT, session=SESSION)
+        snap = pre_flight_snapshot(mgr=manager, project=PROJECT, agent=AGENT, session=SESSION)
+        assert all(a["agent"] != AGENT for a in snap["delta"]["agents"])
+        assert all(a["agent"] != AGENT for a in snap["picture"]["agents"])
+
+    def test_unstamped_self_rows_still_excluded(self, manager: MemoryManager) -> None:
+        mgr = manager
+        mgr.add(
+            MemoryCreate(
+                content="plain unstamped write by my agent",
+                tags=[f"project:{PROJECT}", "agent:" + AGENT, "mnemos:learning"],
+                source=MemorySource.MCP,
+                status=MemoryStatus.PUBLISHED,
+            ),
+            project=PROJECT,
+            agent=AGENT,
+        )
+        snap = pre_flight_snapshot(mgr=manager, project=PROJECT, agent=AGENT, session=SESSION)
+        assert all(a["agent"] != AGENT for a in snap["delta"]["agents"])
+
+    def test_legacy_no_session_keeps_agent_level_exclusion(self, manager: MemoryManager) -> None:
+        _checkpoint(manager, goals="sibling goal", agent=AGENT, session="sess-sibling-A")
+        delta = project_delta(
+            manager,
+            project=PROJECT,
+            since=_hour_ago_iso(),
+            exclude_agent=AGENT,  # no exclude_session — legacy agent-level
+        )
+        assert delta["agents"] == []
+
+    def test_other_agents_unchanged(self, manager: MemoryManager) -> None:
+        _checkpoint(manager, goals="neighbor goal", agent=NEIGHBOR, session=NEIGHBOR_SESSION)
+        snap = pre_flight_snapshot(mgr=manager, project=PROJECT, agent=AGENT, session=SESSION)
+        delta_slot = next((a for a in snap["delta"]["agents"] if a["agent"] == NEIGHBOR), None)
+        assert delta_slot is not None
+        assert delta_slot["writer_session"] == NEIGHBOR_SESSION

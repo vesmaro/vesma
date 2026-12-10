@@ -315,3 +315,31 @@ canon; the committee-local artifacts are not part of this repository.
 - [ADR-0036](0036-native-situational-awareness-canon.md) — the canon / roster /
   cortex layers (E/C/R/X/S) built on top of this delivery contour; this ADR
   remains the delivery decision and is not superseded.
+
+## Addendum — W2 sibling-session self-exclusion (2026-12-10)
+
+**Status:** Accepted — owner directive «агент должен видеть все сессии»
+(2026-12-10, card 2d4dc54f); wave `fix/awareness-sibling-sessions`.
+
+**Incident.** A neighbor checkpoint at 07:10:05, a pre_flight at 07:10:15
+over the same project — `agents: []`. The card's hypothesis (missing
+`include_awareness` hook feeding) was refuted: presence reads STORE ROWS
+(`_window_rows` → `list_recent`), not heartbeat events, so
+`native_heartbeat_mode=off` is inert BY DESIGN and not the blocker. The
+real root cause was AGENT-granular self-exclusion:
+`project_delta`/`operational_picture`/`compose_session_presence` dropped
+the entire caller-AGENT slot, and harness sessions share one slug — two
+live sessions of one agent were invisible to each other by design.
+
+**Decision.** Self-exclusion granularity becomes (agent, session): a new
+`exclude_session` refinement (default `None` = legacy agent-level
+behavior, byte-compat) threads through `_agent_slots`, `presence_snapshot`,
+`project_delta`, `operational_picture`, `compose_session_presence`,
+`pre_flight_snapshot`, the ambient compose and the `on_session_start` leg.
+Caller-agent rows stamped with a different `checkpoint_session` are live
+siblings and stay eligible; unstamped caller-agent rows stay excluded (a
+plain write cannot prove its session — no false-self neighbors). Siblings
+are recognized via the slot's `sessions`/`writer_session` fields; the
+caller's own stamp never renders as a neighbor. Pins:
+`TestSiblingSessionVisibility` (6 tests); the boundary pin gains
+`exclude_session` — an identity refinement, not a cross-project knob.

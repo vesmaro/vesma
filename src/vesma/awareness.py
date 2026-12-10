@@ -893,7 +893,10 @@ def _window_rows(mgr: MemoryManager, *, project: str, since_dt: datetime) -> lis
 
 
 def _agent_slots(
-    rows: list[Memory], *, exclude_agent: str | None
+    rows: list[Memory],
+    *,
+    exclude_agent: str | None,
+    exclude_session: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Group eligible rows into per-agent slots (the E1 one-line convention).
 
@@ -902,6 +905,17 @@ def _agent_slots(
     come from the #251 server-minted ``checkpoint_session`` metadata.
     Returns ``(slots, counts)``; slots are sorted by (last_seen desc,
     agent asc) — deterministic for one store state.
+
+    Self-exclusion is SESSION-GRANULAR (ADR-0035 W2 amendment, owner
+    directive 2026-12-10 «агент должен видеть все сессии»): when
+    ``exclude_session`` is provided, a caller-agent row stamped with a
+    DIFFERENT ``checkpoint_session`` is a live sibling session, not
+    self — it stays eligible and its stamp feeds the slot's ``sessions``
+    list. Rows of the caller agent WITHOUT a session stamp stay
+    excluded (a plain write cannot prove which session wrote it —
+    never render a false self as a neighbor; checkpoint writes carry
+    the stamp at the G3 cadence, so live siblings are visible within
+    the presence window).
     """
     grouped: dict[str, list[Memory]] = {}
     unattributed = 0
@@ -910,7 +924,15 @@ def _agent_slots(
             unattributed += 1
             continue
         if exclude_agent is not None and row.agent == exclude_agent:
-            continue
+            stamped = row.metadata.get("checkpoint_session")
+            sibling_visible = (
+                exclude_session is not None
+                and isinstance(stamped, str)
+                and bool(stamped)
+                and stamped != exclude_session
+            )
+            if not sibling_visible:
+                continue
         grouped.setdefault(row.agent, []).append(row)
     slots: list[dict[str, Any]] = []
     for agent, agent_rows in grouped.items():
@@ -937,7 +959,12 @@ def _agent_slots(
 
 
 def presence_snapshot(
-    mgr: MemoryManager, *, project: str | None, now: datetime | None = None
+    mgr: MemoryManager,
+    *,
+    project: str | None,
+    now: datetime | None = None,
+    exclude_agent: str | None = None,
+    exclude_session: str | None = None,
 ) -> dict[str, Any]:
     """WHO is active in ``project`` — observed facts only (pure read).
 
@@ -947,13 +974,18 @@ def presence_snapshot(
     the #251 ``checkpoint_session`` stamps) — the self-reported layer
     (goals) is deliberately absent from presence; it lives in the delta
     where the two-level trust rendering can label it.
+
+    Exclusion is session-granular (ADR-0035 W2 amendment, owner
+    directive 2026-12-10): ``exclude_agent`` drops the caller's own
+    rows, ``exclude_session`` spares caller-agent rows stamped with a
+    different ``checkpoint_session`` (sibling sessions stay visible).
     """
     project = _require_project(project)
     now_dt = _now_or(now)
     window_start = now_dt - timedelta(seconds=PRESENCE_WINDOW_SEC)
     window = _window_rows(mgr, project=project, since_dt=window_start)
     rows = [m for m in window if not is_delta_excluded(m)]
-    slots, counts = _agent_slots(rows, exclude_agent=None)
+    slots, counts = _agent_slots(rows, exclude_agent=exclude_agent, exclude_session=exclude_session)
 
     sessions_by_agent: dict[str, set[str]] = {}
     for m in rows:
@@ -992,15 +1024,19 @@ def project_delta(
     project: str | None,
     since: str,
     exclude_agent: str | None = None,
+    exclude_session: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """WHAT changed since the cursor — one line per neighbor agent (pure read).
+    """WHAT changed since the cursor — one line per neighbor session (pure read).
 
     R3 form: ``list_recent(since=, project=)`` grouped into per-agent
-    slots. ``exclude_agent`` drops the CALLER's own rows (the delta
-    renders neighbors — the hooks/MCP surfaces always thread the caller
-    identity). The self-reported layer (goal title of the neighbor's
-    latest server-stamped checkpoint in the window) passes the issuance
+    slots. ``exclude_agent`` drops the CALLER's own rows — SESSION-GRANULAR
+    since the ADR-0035 W2 amendment (owner directive 2026-12-10 «агент
+    должен видеть все сессии»): rows of the caller agent stamped with a
+    different ``checkpoint_session`` are sibling sessions and STAY
+    eligible; unstamped rows of the caller agent stay excluded. The
+    self-reported layer (goal title of the neighbor's latest
+    server-stamped checkpoint in the window) passes the issuance
     screen: ``scan_issuance_item`` over the title, fail-closed — refuse
     mode drops the goal (observed facts stay), a scanner error refuses
     the same way, redactions are counted. ``project=None`` raises
@@ -1015,7 +1051,7 @@ def project_delta(
     window = _window_rows(mgr, project=project, since_dt=since_dt)
     excluded_federated = sum(1 for m in window if is_delta_excluded(m))
     rows = [m for m in window if not is_delta_excluded(m)]
-    slots, counts = _agent_slots(rows, exclude_agent=exclude_agent)
+    slots, counts = _agent_slots(rows, exclude_agent=exclude_agent, exclude_session=exclude_session)
     by_id = {m.id: m for m in rows}
 
     # The cursor high-water over the SAME feed this delta consumed — the
@@ -1101,6 +1137,7 @@ def operational_picture(
     *,
     project: str | None,
     exclude_agent: str | None = None,
+    exclude_session: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """The swarm v0a operational picture — presence + record counters.
@@ -1136,7 +1173,7 @@ def operational_picture(
     window_start = now_dt - timedelta(seconds=PRESENCE_WINDOW_SEC)
     window = _window_rows(mgr, project=project, since_dt=window_start)
     rows = [m for m in window if not is_delta_excluded(m)]
-    slots, counts = _agent_slots(rows, exclude_agent=exclude_agent)
+    slots, counts = _agent_slots(rows, exclude_agent=exclude_agent, exclude_session=exclude_session)
 
     agents: list[dict[str, Any]] = []
     tasks_refused = 0
@@ -1476,6 +1513,7 @@ def compose_session_presence(
     *,
     project: str,
     agent: str,
+    session: str | None = None,
     now: datetime | None = None,
     include_picture: bool = True,
 ) -> dict[str, Any]:
@@ -1486,28 +1524,41 @@ def compose_session_presence(
     layer, so hints ride a delta over the presence window; the presence
     section itself stays observed-only.
 
+    ``session`` (ADR-0035 W2 amendment, owner directive 2026-12-10):
+    makes the self-exclusion SESSION-GRANULAR — sibling sessions of the
+    same agent stay visible in presence/delta/picture; ``None`` keeps
+    the legacy agent-level exclusion (byte-compat for callers without a
+    session identity).
+
     ``include_picture`` (issue #452a): the ``on_session_start`` hook
     wants the operational picture nested here (its only picture
     channel); the ``pre_flight`` snapshot passes ``False`` — it carries
-    ONE canonical top-level ``picture`` and must not duplicate it inside
-    ``presence`` (the payload used to ship the same picture three times: the
+    ONE canonical picture and must not duplicate it inside ``presence``
+    (the payload used to ship the same picture three times: the
     top-level dict, the nested ``presence.picture`` dict, and the
     rendered ``text`` section).
     """
     project = _require_project(project)
     now_dt = _now_or(now)
-    snapshot = presence_snapshot(mgr, project=project, now=now_dt)
+    snapshot = presence_snapshot(
+        mgr,
+        project=project,
+        now=now_dt,
+        exclude_agent=agent,
+        exclude_session=session,
+    )
     window_delta = project_delta(
         mgr,
         project=project,
         since=(now_dt - timedelta(seconds=PRESENCE_WINDOW_SEC)).isoformat(),
         exclude_agent=agent,
+        exclude_session=session,
         now=now_dt,
     )
     hints = conflict_hints(_my_goal(mgr, project=project, agent=agent), window_delta)
     result: dict[str, Any] = {
         "window_sec": snapshot["window_sec"],
-        "agents": [a for a in snapshot["agents"] if a["agent"] != agent],
+        "agents": snapshot["agents"],
         "conflict_hints": hints,
         "disclaimer": AWARENESS_DISCLAIMER,
     }
@@ -1518,7 +1569,11 @@ def compose_session_presence(
         # CALLING surface already gated (double-counting one user query
         # would halve the honest budget).
         result["picture"] = operational_picture(
-            mgr, project=project, exclude_agent=agent, now=now_dt
+            mgr,
+            project=project,
+            exclude_agent=agent,
+            exclude_session=session,
+            now=now_dt,
         )
     return result
 
@@ -1577,14 +1632,21 @@ def pre_flight_snapshot(
     cursor = read_awareness_cursor(mgr, project=project, agent=agent, session=session)
     since_dt = _resolve_since(cursor, now_dt)
     delta = project_delta(
-        mgr, project=project, since=since_dt.isoformat(), exclude_agent=agent, now=now_dt
+        mgr,
+        project=project,
+        since=since_dt.isoformat(),
+        exclude_agent=agent,
+        exclude_session=session,
+        now=now_dt,
     )
     slots = delta.get("agents", [])
     capped = slots[:AWARENESS_MAX_RENDERED_AGENTS]
     delta["counts"]["agents_capped_from"] = len(slots)
     delta["agents"] = capped
     hints = conflict_hints(_my_goal(mgr, project=project, agent=agent), delta)
-    picture = operational_picture(mgr, project=project, exclude_agent=agent, now=now_dt)
+    picture = operational_picture(
+        mgr, project=project, exclude_agent=agent, exclude_session=session, now=now_dt
+    )
     picture_text = render_picture_section(picture)
     text = render_awareness_section(delta, hints)
     if picture_text:
@@ -1595,7 +1657,12 @@ def pre_flight_snapshot(
         # #452a: ONE canonical picture — top-level only; the nested
         # presence picture is deliberately omitted (see the docstring).
         "presence": compose_session_presence(
-            mgr, project=project, agent=agent, now=now_dt, include_picture=False
+            mgr,
+            project=project,
+            agent=agent,
+            session=session,
+            now=now_dt,
+            include_picture=False,
         ),
         "delta": delta,
         "picture": picture,
