@@ -1250,7 +1250,7 @@ class CodeModeBridge:
                     age,
                 )
                 self._live_runs.pop(run_id, None)
-                self._event(kind="run_reaped", run_id=run_id)
+                self._event(kind="run_reaped", run_id=run_id, meta={"age_sec": int(age)})
                 collected += 1
 
                 async def _kill(sb: SandboxProcess = sandbox) -> None:
@@ -1280,7 +1280,9 @@ class CodeModeBridge:
                 with _contextlib.suppress(OSError):
                     run_id = (tree / "run_id").read_text(encoding="utf-8").strip()
                 _shutil.rmtree(tree, ignore_errors=True)
-                self._event(kind="run_reaped", run_id=run_id or None)
+                self._event(
+                    kind="run_reaped", run_id=run_id or None, meta={"age_sec": int(age_sec)}
+                )
                 collected += 1
         return collected
 

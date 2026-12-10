@@ -125,12 +125,19 @@ def resolve_session(payload: dict[str, Any]) -> str | None:
 
 
 def resolve_project(payload: dict[str, Any]) -> str | None:
-    """Project slug — the workspace basename (the zcode convention)."""
+    """Project slug — the workspace basename, LOWERCASED (card 8671e11d).
+
+    The zcode project-slug convention is lowercase ([a-z0-9_-]); the
+    coverage classifier's verb window is keyed by the store's slugs
+    (project:gcw, project:vesma) — a mixed-case workspace basename
+    ("GCW", "AgentsGW") would never match the ledger rows and keep the
+    coverage blind. Lowercasing is the slug normalization.
+    """
     cwd = pick(payload, "cwd")
     if isinstance(cwd, str) and cwd.strip():
         base = os.path.basename(cwd.rstrip("/"))
         if base:
-            return base[:128]
+            return base.lower()[:128]
     return None
 
 

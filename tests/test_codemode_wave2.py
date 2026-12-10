@@ -759,6 +759,25 @@ class TestPartiality:
 # ── M6: the corridor autostop (policy, NOT the kill switch) ───────────────────
 
 
+    def test_janitor_journals_reap_age_meta(self, tmp_path: Path) -> None:
+        """Card 62135d75: reaped events carry the victim's age — ops can
+        tell an over-age live run from a stale leaked tree."""
+        rec = _EventRecorder()
+        bridge = _bridge(events=rec, scratch_base=tmp_path)
+        leaked = tmp_path / "vesma-codemode-leak-age"
+        leaked.mkdir()
+        (leaked / "run_id").write_text("age-run-id", encoding="utf-8")
+        old = time.time() - 7200
+        os.utime(leaked, (old, old))
+        collected = bridge.reap_orphaned_runs(max_age_sec=3600.0)
+        assert collected == 1
+        reaped = [r for r in rec.rows if r.get("kind") == "run_reaped"]
+        assert len(reaped) == 1
+        meta = reaped[0].get("meta")
+        assert isinstance(meta, dict) and isinstance(meta.get("age_sec"), int)
+        assert meta["age_sec"] >= 3600
+
+
 class TestM6StageGuard:
     def test_guard_thresholds_and_window_prune(self) -> None:
         # the zombie leg stops first (max 1)

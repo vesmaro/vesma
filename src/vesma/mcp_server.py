@@ -2559,6 +2559,16 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     import time as _time
 
     t0 = _time.monotonic()
+    # Wave-0 M11/A-6 fix (card 8671e11d): the verb ledger carries the
+    # CALL's identity — the coverage classifier's verb window is keyed
+    # (project, agent) and every vesma tool args carries both when the
+    # caller threads them; identity-less tools (vesma_stats) stay
+    # anonymous (None, None), which is the honest shape. Same pick
+    # discipline as the heartbeat identity: strings only.
+    args_proj = arguments.get("project") if isinstance(arguments, dict) else None
+    args_agent = arguments.get("agent") if isinstance(arguments, dict) else None
+    verb_project = args_proj if isinstance(args_proj, str) and args_proj else None
+    verb_agent = args_agent if isinstance(args_agent, str) and args_agent else None
     # ADR-0053 B1.2: reset the refused flag for THIS call (a task's
     # context is reused across sequential awaits — never inherit the
     # previous call's verdict).
@@ -2572,6 +2582,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
                 verb=name if name in await _known_tool_names() else "unknown",
                 status="error",
                 latency_ms=(_time.monotonic() - t0) * 1000,
+                project=verb_project,
+                agent=verb_agent,
             )
         raise
     finally:
@@ -2590,6 +2602,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             # response body's reason stays the human/audit surface.
             status="error" if retrieve_refused else "ok",
             latency_ms=(_time.monotonic() - t0) * 1000,
+            project=verb_project,
+            agent=verb_agent,
         )
     # W2a (ADR-0035): native awareness heartbeat — the single injection
     # point. Returns the tail text (canary/on) or None (off / shadow /

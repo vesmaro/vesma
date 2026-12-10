@@ -230,3 +230,52 @@ class TestCliBoundary:
         rows = conn.execute("SELECT surface, verb FROM verb_metrics").fetchall()
         conn.close()
         assert rows and rows[0][0] == "cli"
+
+
+class TestVerbIdentityAttribution:
+    """Card 8671e11d: the verb ledger carries the CALL's (project, agent).
+
+    The coverage classifier's verb window is keyed (project, agent);
+    unattributed rows left every coverage window empty (254/254
+    non_modeable defaults in prod telemetry). The dispatch shell now
+    threads the args identity into record_verb_vitals; identity-less
+    tools stay (None, None) — the honest anonymous shape.
+    """
+
+    def test_dispatch_threads_args_identity_into_verb_row(self, tmp_path: Path) -> None:
+        import asyncio
+        import sqlite3
+
+        from vesma.mcp_server import call_tool
+
+        settings = _settings(tmp_path)
+        manager = _manager(settings)
+        try:
+            import vesma.mcp_server as mcp_mod
+
+            mcp_mod._manager = manager
+            try:
+                asyncio.run(
+                    call_tool(
+                        "vesma_search",
+                        {"project": "cov-p1", "agent": "cov-a1", "query": "q", "limit": 1},
+                    )
+                )
+                asyncio.run(call_tool("vesma_stats", {}))
+            finally:
+                mcp_mod._manager = None
+            store = manager._vitals_store
+            assert store is not None
+            conn = sqlite3.connect(store.db_path)
+            rows = conn.execute(
+                "SELECT verb, project, agent FROM verb_metrics ORDER BY id"
+            ).fetchall()
+            conn.close()
+            search_rows = [r for r in rows if r[0] == "vesma_search"]
+            assert search_rows, "vesma_search verb row must exist"
+            assert all(r[1] == "cov-p1" and r[2] == "cov-a1" for r in search_rows)
+            stats_rows = [r for r in rows if r[0] == "vesma_stats"]
+            assert stats_rows, "vesma_stats verb row must exist"
+            assert all(r[1] is None and r[2] is None for r in stats_rows)
+        finally:
+            manager.close()
