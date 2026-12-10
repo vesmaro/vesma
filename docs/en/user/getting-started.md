@@ -875,6 +875,7 @@ The full schema is in [config.example.yaml](../../../config.example.yaml). The m
 | `vesma.strict_tag_contract` | `true` | Enforce the tag contract (`false` — legacy imports only) |
 | `embedding.provider` | `nano` | `nano` (vesma-embed-v1, bundled) / `onnx` / `ollama` / `sentence-transformers` |
 | `search.hybrid_alpha` | `0.5` | Vector leg weight in RRF (0.0 = pure FTS, 1.0 = pure vector) |
+| `search.recency_half_life_days` | `30` | Freshness in ranking: a row this old keeps half its score (`0` = date-blind ranking, the old behavior) |
 | `api.host` / `api.port` | `127.0.0.1` / `8787` | Defaults for `vesma serve` |
 | `llm.provider` / `llm.model` | `ollama` / `qwen2.5:3b` | Pipeline synthesis and the context filter |
 

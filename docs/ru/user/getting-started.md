@@ -893,6 +893,7 @@ Vesma читает `config.yaml` из текущего каталога или `
 | `vesma.strict_tag_contract` | `true` | Принуждать контракт тегов (`false` — только для легаси-импортов) |
 | `embedding.provider` | `nano` | `nano` (vesma-embed-v1, встроенная) / `onnx` / `ollama` / `sentence-transformers` |
 | `search.hybrid_alpha` | `0.5` | Вес векторной ноги в RRF (0.0 = чистый FTS, 1.0 = чистый вектор) |
+| `search.recency_half_life_days` | `30` | Свежесть в ранжировании: запись такого возраста сохраняет половину своего веса (`0` = старое поведение — на дату плевать) |
 | `api.host` / `api.port` | `127.0.0.1` / `8787` | Значения по умолчанию для `vesma serve` |
 | `llm.provider` / `llm.model` | `ollama` / `qwen2.5:3b` | Синтез конвейера и контекстный фильтр |
 
