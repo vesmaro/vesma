@@ -1110,36 +1110,137 @@ Bare: the per-component table Manifest · Env file · Data dir. With NAME: the e
 
 > **Canonical name since the component UX (6.2.0).** The application self-update family lives under `vesma self-update` — the component-manifest verb lives under [`vesma service components update`](#component-commands) (the former top-level `update` spelling is its hidden deprecated alias). The legacy FLAG forms (`vesma update --yes`, `--check`, …) keep working as hidden aliases on both surfaces so scripts and the shipped systemd unit (`vesma update --yes --scope=user`) keep running; the legacy SUBCOMMAND spellings are gone — `vesma update check` would now read `check` as a component name and refuse.
 
-One command family for updating Vesma. Plain `vesma self-update` keeps its 5.2.0 behavior: report every update surface found on this machine and — in an interactive terminal, when a pip update is pending — ask `Apply update? [y/N]` and apply on confirmation. In non-interactive contexts (pipes, CI) it stays check-only and prints `apply with: vesma self-update apply`. The distinct operations are SUBCOMMANDS (standing design rule: flags do not replace subcommands); the old flag forms remain as hidden deprecated aliases — identical behavior plus a one-line stderr hint naming the canonical spelling.
+**`vesma self-update` is the single door for updating an installation.** One
+run inventories every part it finds on the machine — the user CLI (the pip
+copy this vesma runs from), the integration pack, the zcode hooks wrapper, the
+system profile (`vesma system update`) and the `vesma.service` unit — asks
+PyPI for the latest release, prints a **plan before anything changes**, asks
+for confirmation, applies, runs health gates and **rolls back automatically**
+when a gate degrades.
 
 ```text
-vesma self-update                     # report + interactive apply prompt (5.2.0 behavior)
+vesma self-update [--yes] [--dry-run] [--scope user|all] [--verbose]
+vesma self-update rollback [--yes] [--dry-run] [--verbose]
 vesma self-update check
 vesma self-update apply [OPTIONS]
 vesma self-update timer install|uninstall|status
 vesma self-update components [--json]
 ```
 
+### The one command
+
+| Flag | Meaning |
+|------|---------|
+| (none) | In a terminal: the plan, then `Apply the plan? [y/N]`. Without a terminal (pipes, CI): the plan only, exit 0, nothing is changed. |
+| `--yes`, `-y` | Apply without the prompt — the form scripts, CI and the shipped timer unit run. |
+| `--dry-run` | Print the plan and stop: no prompt, no snapshot, no pip, no sudo, no service restart. Two dry-runs on the same machine print the same bytes. |
+| `--scope user` | Only what your user owns: the user CLI, the integration pack, the hooks wrapper. **Never elevates** — not even `sudo -n true`. |
+| `--scope all` | The default. Also updates the system profile and restarts `vesma.service`, through `sudo -n`. |
+| `--verbose` | The full pip output instead of a one-line summary (on failure the last pip lines are shown either way). |
+
+The plan is plain text with fixed columns: it does not depend on the terminal
+width and carries no timestamps. It shows every part's current version, target
+version and action, the health of the service before the update, the exact
+elevated commands, an excerpt of the CHANGELOG between the two versions and
+the steps in the order they run. When there is nothing to update, the plan is
+three lines.
+
+The steps run in this order: the user CLI, the integration pack, the hooks
+wrapper, the system profile, the service restart, then the gates. As soon as
+the user CLI's version on disk differs from the running one, the remaining
+steps continue in a **child process of the new binary** — a process never
+works on a mix of old and new code.
+
+Exit codes:
+
+| Code | Meaning |
+|------|---------|
+| `0` | Everything is up to date, or the plan was applied and every required gate is green. Also: the plan was only printed (no `--yes` and no terminal; `--dry-run`). |
+| `1` | Refused **before any change** — nothing was touched. Examples: elevation is not available for the system leg (the message names `--scope user`), a foreign environment, no answer from PyPI, a corrupted snapshot, or the pip run of the user CLI failed. |
+| `2` | Applied, then **rolled back automatically** — a step failed after the first change, or a health gate that was green before the update went red after it. The installation is back on the previous version; the report names the reason. |
+| `3` | **ROLLBACK INCOMPLETE** — a mixed state that needs attention. The report prints the table "leg: where it stands" and the exact manual commands. |
+
+A malformed command line (an unknown flag, a `--scope` value outside
+`user|all`) is a usage error and exits `2`, as everywhere else in the CLI —
+stderr then shows `Usage:` and nothing ran. It is not a rollback.
+
+### Health gates and the automatic rollback
+
+After the last step the run checks that the user CLI reports the new version,
+the integration pack is current (0 stale, 0 missing), the hooks wrapper equals
+the packaged scripts byte for byte, the system profile reports the new
+version, `vesma.service` is active and `GET http://127.0.0.1:8787/health`
+answers 200 three times in a row. A gate that was **already red before the
+update** never triggers a rollback — it is printed as `PRE-EXISTING` in the
+plan and in the report.
+
+When a gate degrades, the run rolls back by itself: the user CLI is pinned
+back, the integration pack and the wrapper return to the previous version,
+the system profile is rebuilt from the old binary, the service restarts, and
+the gates must be green at the previous versions. Exit code `2`. When a part
+cannot come back, the run stops with exit code `3` and prints the commands to
+run by hand.
+
+### The snapshot and `rollback`
+
+Right before the first change the run writes one file,
+`~/.local/share/vesma/self-update/snapshot.json` (directory `0700`, file
+`0600`): the version of every part before and after the update, the steps and
+the reason of a failure. It holds no secrets and is kept after a successful
+update until the next plan is confirmed. A corrupted snapshot, or one that
+belongs to another installation, is refused without any change.
+
+`vesma self-update rollback` returns the installation to the state before the
+last update, from that snapshot. It prints the rollback plan (current and
+previous state of every part), asks for confirmation (`--yes` skips it,
+`--dry-run` prints the plan only), runs the steps in the update's order and
+checks the gates at the previous versions. Exit code `0` — rolled back; `1` —
+refused (no snapshot, already rolled back, or a part stands on a version that
+is neither the old nor the new one: move it by hand first); `3` — rollback
+incomplete. An interrupted update or rollback resumes on the next
+`vesma self-update` or `vesma self-update rollback` without asking again.
+
+**Honest limitation.** The system profile keeps no copy of its previous
+revision — `vesma system update` always materializes the version of the
+binary that runs it. Rolling the system profile back therefore
+**re-materializes it from PyPI: the rollback of an update that touched it
+needs the network.** If the profile stood on a revision of its own before the
+update, it returns to the user CLI's previous version, not to that revision —
+the rollback plan says so.
+
+A second run started while one is in progress is refused by a lock and
+changes nothing.
+
 ### Subcommands
 
 | Subcommand | Description |
 |------------|-------------|
-| `check` | Report surfaces only — never applies, never prompts. Safe in pipes and CI. |
-| `apply` | The apply path: `pip install --user --upgrade` plus the global npm package, best-effort. Never prompts (invoking `apply` IS the confirmation); `-y/--yes` is accepted as a no-op. `--to <version>` pins a (rollback) version; `--scope` — only `user` exists; `--verbose` prints the full pip output. |
+| (bare) | The one command: plan, confirmation, apply, gates, automatic rollback. Flags as above. |
+| `rollback` | Back to the state before the last update — see above. |
+| `check` | Report every update surface only — never applies, never prompts. Safe in pipes and CI. |
+| `apply` | **Low-level primitive**: the user CLI alone — the pip copy this vesma owns plus the global npm package, best-effort. No plan, no snapshot, no gates, no rollback. Never prompts (invoking `apply` IS the confirmation); `-y/--yes` is accepted as a no-op. `--to <version>` pins a version — a downgrade works; `--scope` — only `user` exists; `--verbose` prints the full pip output. |
 | `timer install` | Install and enable the weekly systemd user timer (`Persistent=true`). Inside a distrobox/container this REFUSES with exit 1 by default — units installed there would be dead (#468). Run it on the host, or pass `--force` for the intentional box-aware install (units land in the HOST home, one ExecStart line per box). |
 | `timer uninstall` | Disable and remove the timer; from a box it removes only this box's ExecStart line from the HOST units. |
 | `timer status` | Unit presence, enabled state and last trigger (`--json` for scripting); inside a box it also reports the HOST units and names the box. |
 | `components` | The component inventory (below) — local state only, no network. |
 
-Deprecated flag aliases (each prints a one-line `[deprecated]` hint naming the canonical `vesma self-update …` spelling on stderr; stdout stays clean): `--check` → `check`; `--yes`/`-y` → `apply`; `--to`/`--scope` → `apply --to`/`apply --scope`; `--install-timer`/`--uninstall-timer` → `timer install`/`timer uninstall`. Options placed before the subcommand word are ignored with an explicit stderr note.
+The weekly timer runs `vesma self-update --yes --scope=user`: it applies the
+plan without a prompt and never elevates — the system profile and the service
+stay with the operator.
 
-The `--verbose` option also exists on the group itself: `vesma self-update --verbose` prints the full pip output instead of a one-line summary per surface (on failure the last pip lines are shown either way).
+The deprecated flag aliases keep their old behaviour and never enter the
+one-command flow (each prints a one-line `[deprecated]` hint naming the
+canonical `vesma self-update …` spelling on stderr; stdout stays clean):
+`--check` → `check`; `--to`/`--scope` → `apply --to`/`apply --scope`;
+`--install-timer`/`--uninstall-timer` → `timer install`/`timer uninstall`.
+`--dry-run` cannot be combined with them. Options placed before the
+subcommand word are ignored with an explicit stderr note.
 
-The check is cached for 24h; if the installed version is newer than the cached `latest` (right after a self-upgrade), the cache is re-checked once synchronously. When the installed version is still newer than everything published, the report says `newer than published latest (local build?)`.
+The `check` report is cached for 24h; if the installed version is newer than the cached `latest` (right after a self-upgrade), the cache is re-checked once synchronously. When the installed version is still newer than everything published, the report says `newer than published latest (local build?)`.
 
 ### The pip alias family row
 
-`vesma` and `vesma-memory-server` are canonical PyPI names of the SAME codebase (`mnemos-memory-server` is the deprecated legacy mirror — noted here, not in the table). The report collapses the aliases into ONE row, `pip: vesma (family)`: Installed = the detected dist and version, Latest = the family max over the aliases' published versions (fetched per alias, cached in the shared `update-check.json`), and the Note names the alias actually installed — e.g. `up to date (installed as vesma-memory-server — same codebase, alias package)`. With nothing installed the row reads `not installed — pip install --user vesma`.
+`vesma` and `vesma-memory-server` are canonical PyPI names of the SAME codebase (`mnemos-memory-server` is the deprecated legacy mirror — noted here, not in the table). The `check` report collapses the aliases into ONE row, `pip: vesma (family)`: Installed = the detected dist and version, Latest = the family max over the aliases' published versions (fetched per alias, cached in the shared `update-check.json`), and the Note names the alias actually installed — e.g. `up to date (installed as vesma-memory-server — same codebase, alias package)`. With nothing installed the row reads `not installed — pip install --user vesma`.
 
 ### Component inventory
 
@@ -1147,11 +1248,11 @@ The check is cached for 24h; if the installed version is newer than the cached `
 
 | Component | Installed | Update path |
 |-----------|-----------|-------------|
-| pip dist | `<dist> <version>` (first of `vesma-memory-server` / `vesma` found) | `vesma self-update apply` |
-| integration pack | pack version + aggregate stale/missing across detected targets | `vesma integration update` (`setup` when files are missing) |
+| pip dist | `<dist> <version>` (first of `vesma-memory-server` / `vesma` found) | `vesma self-update` (low-level: `apply`) |
+| integration pack | pack version + aggregate stale/missing across detected targets | `vesma self-update` (alone: `vesma integration update`; `setup` when files are missing) |
 | cortex bundle | `vesma-cortex-v1` name + weights revision from the shipped manifest | ships with the wheel |
 | embedder | model id + fingerprint (vector-store vintage when readable; `VINTAGE MISMATCH` on a stale index) | `vesma reindex` after a model switch |
-| npm package `@vesmaro/vesma` | global version or `-` | `vesma self-update apply` (npm leg, best-effort) |
+| npm package `@vesmaro/vesma` | global version or `-` | `vesma self-update apply` (npm leg, best-effort — not part of the one command) |
 | update timer | enabled / installed (disabled) / not installed — plus the box note | `vesma self-update timer install` |
 | prod venvs | comma-separated venv names, ONE row | MANUAL GATE — upgrade runbook |
 | go binaries | comma-separated names, report only | goreleaser releases (checksums) |
@@ -1159,29 +1260,37 @@ The check is cached for 24h; if the installed version is newer than the cached `
 ### Example
 
 ```bash
-# Report all update surfaces, then ask to apply (in a terminal)
+# The whole installation: plan, confirmation, apply, health gates, automatic rollback
 vesma self-update
 
-# Check only — canonical spelling of the old `--check`
+# See the plan without changing anything (the same bytes every time)
+vesma self-update --dry-run
+
+# Apply without a prompt; only what your user owns — never elevates
+vesma self-update --yes --scope=user
+
+# Apply without a prompt, including the system profile and the service
+vesma self-update --yes
+
+# Back to the state before the last update
+vesma self-update rollback
+
+# Report every update surface only — canonical spelling of the old `--check`
 vesma self-update check
 
-# Apply without any prompt (scripts, CI; the old `--yes --scope=user`)
-vesma self-update apply
-
-# Apply with the full pip output
-vesma self-update apply --verbose
-
-# Roll back to a pinned version
+# The low-level primitive: the user CLI alone, pinned to a version (a downgrade works)
 vesma self-update apply --to 5.1.1
 
-# Weekly auto-update of the user-site (run ON THE HOST — #468)
+# Weekly auto-update of what your user owns (run ON THE HOST — #468)
 vesma self-update timer install
 
 # What is installed, and what updates it
 vesma self-update components
 ```
 
-Restart running clients (MCP / `serve`) after a successful update to pick up the new version.
+Restart running clients (MCP / `serve`) after a successful update to pick up
+the new version; `vesma.service` is restarted by the run itself whenever the
+system profile moved.
 
 ---
 

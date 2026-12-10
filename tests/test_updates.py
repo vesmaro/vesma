@@ -1,4 +1,11 @@
-"""Tests for the update check + ``vesma self-update`` (issue #445).
+"""Tests for the update check + the ``vesma self-update`` report / apply
+surfaces (issue #445).
+
+Card 59644749: the BARE ``vesma self-update`` is the one-command flow now —
+its pins live in ``test_selfupdate_one_command.py`` (the command surface)
+and ``test_self_update_orchestrator.py`` (the engine). This file keeps the
+surfaces that did not change: ``check`` (the report), ``apply`` (the
+low-level pip leg), the deprecated flag forms and the timer.
 
 NO REAL NETWORK anywhere in this file: the HTTP fetch is always injected
 (``fetcher=``) or monkeypatched; dist detection and subprocesses are
@@ -521,11 +528,11 @@ def _invoke_update(args: list[str], monkeypatch: pytest.MonkeyPatch):  # type: i
     return runner.invoke(app, ["self-update", *args])
 
 
-def test_update_check_output_shape(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_check_output_shape(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
     monkeypatch.setattr(updates_cli, "check_for_update", lambda settings=None, **kw: _info())
     monkeypatch.setattr(updates_cli, "family_latest", lambda: LATEST)
-    result = _invoke_update([], monkeypatch)
+    result = _invoke_update(["check"], monkeypatch)
     assert result.exit_code == 0
     assert "vesma" in result.output
     assert INSTALLED in result.output
@@ -557,16 +564,14 @@ def test_update_check_reports_prod_venv_and_go_binaries(
     monkeypatch.setattr(updates_cli, "_prod_venv_bases", lambda: (share,))
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: None)
     monkeypatch.setattr(updates_cli, "family_latest", lambda: None)
-    result = _invoke_update([], monkeypatch)
+    result = _invoke_update(["check"], monkeypatch)
     assert result.exit_code == 0
     assert "MANUAL GATE" in result.output
     assert "mnemos-mesh" in result.output
     assert "goreleaser" in result.output
 
 
-def test_update_yes_runs_pip_user_upgrade(
-    quiet_home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_apply_runs_pip_user_upgrade(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     recorded: list[list[str]] = []
 
     def fake_run(cmd, timeout=900):
@@ -576,7 +581,7 @@ def test_update_yes_runs_pip_user_upgrade(
     monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
     monkeypatch.setattr(updates_cli, "_pep668_externally_managed", lambda: False)
-    result = _invoke_update(["--yes", "--scope=user"], monkeypatch)
+    result = _invoke_update(["apply"], monkeypatch)
     assert result.exit_code == 0, result.output
     assert recorded, "pip must have been invoked"
     cmd = recorded[0]
@@ -608,7 +613,7 @@ def test_update_yes_pinned_to_version_is_rollback_path(
     assert "--upgrade" not in cmd
 
 
-def test_update_yes_adds_break_system_packages_under_pep668(
+def test_apply_adds_break_system_packages_under_pep668(
     quiet_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recorded: list[list[str]] = []
@@ -620,52 +625,55 @@ def test_update_yes_adds_break_system_packages_under_pep668(
     monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
     monkeypatch.setattr(updates_cli, "_pep668_externally_managed", lambda: True)
-    result = _invoke_update(["--yes"], monkeypatch)
+    result = _invoke_update(["apply"], monkeypatch)
     assert result.exit_code == 0, result.output
     assert "--break-system-packages" in recorded[0]
 
 
-def test_update_yes_records_failure_rc(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_apply_records_failure_rc(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_run(cmd, timeout=900):
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pip exploded")
 
     monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
-    result = _invoke_update(["--yes"], monkeypatch)
+    result = _invoke_update(["apply"], monkeypatch)
     assert result.exit_code == 1
     history = json.loads((quiet_home / ".local/share/vesma/update-history.json").read_text())
     assert history[0]["rc"] == 1
 
 
-def test_update_yes_fails_cleanly_offline(
-    quiet_home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_apply_fails_cleanly_offline(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(dist):
         raise OSError("no network")
 
     monkeypatch.setattr(updates_cli, "fetch_latest", boom)
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
-    result = _invoke_update(["--yes"], monkeypatch)
+    result = _invoke_update(["apply"], monkeypatch)
     assert result.exit_code == 1
     assert "cannot reach PyPI" in result.output
 
 
-def test_update_yes_without_pip_dist_fails(
-    quiet_home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_apply_without_pip_dist_fails(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: None)
-    result = _invoke_update(["--yes"], monkeypatch)
+    result = _invoke_update(["apply"], monkeypatch)
     assert result.exit_code == 1
     assert "no pip-installed" in result.output
 
 
-def test_update_rejects_unknown_scope(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_update_rejects_unknown_scope_value(
+    quiet_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Card 59644749: the root ``--scope`` is the enum ``user|all`` — a value
+    outside it no longer reaches the old ``only --scope=user`` refusal: click
+    stops it as a usage error (the CLI-wide exit 2). The legacy forms keep
+    their own wording on ``apply`` (test_update_apply_subcommand_rejects_unknown_scope)."""
     result = _invoke_update(["--yes", "--scope=binaries"], monkeypatch)
-    assert result.exit_code == 1
-    assert "only --scope=user" in result.output
+    assert result.exit_code == 2
+    assert "Invalid value for '--scope'" in result.stderr
+    assert "binaries" in result.stderr
 
 
-# ── CLI: interactive confirm by default + -y alias (#460) ────────────────────
+# ── CLI: the check report's seams and the --check flag (#460) ─────────────────
 
 
 @pytest.fixture
@@ -703,82 +711,6 @@ def forbid_pip(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(updates_cli, "_run_cmd", forbidden)
 
 
-def test_update_plain_tty_pending_confirm_yes_applies(
-    quiet_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    no_pypi: None,
-    pending_check: None,
-) -> None:
-    recorded: list[list[str]] = []
-
-    def fake_run(cmd, timeout=900):
-        recorded.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-
-    monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
-    monkeypatch.setattr(updates_cli, "_stdin_is_tty", lambda: True)
-    calls = _spy_confirm(monkeypatch, answer=True)
-
-    result = _invoke_update([], monkeypatch)
-    assert result.exit_code == 0, result.output
-    assert calls == ["Apply update?"], "interactive default must ask before applying"
-    assert recorded, "confirm-yes must run the pip upgrade"
-    assert "restart clients" in result.output
-    history = json.loads((quiet_home / ".local/share/vesma/update-history.json").read_text())
-    assert history[0]["rc"] == 0
-
-
-def test_update_plain_tty_confirm_no_stays_check_only(
-    quiet_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    no_pypi: None,
-    pending_check: None,
-    forbid_pip: None,
-) -> None:
-    monkeypatch.setattr(updates_cli, "_stdin_is_tty", lambda: True)
-    calls = _spy_confirm(monkeypatch, answer=False)
-
-    result = _invoke_update([], monkeypatch)
-    assert result.exit_code == 0
-    assert calls == ["Apply update?"]
-    assert "UPDATE AVAILABLE" in result.output, "the report must still be shown"
-
-
-def test_update_plain_nontty_pending_check_only_with_hint(
-    quiet_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    no_pypi: None,
-    pending_check: None,
-    forbid_pip: None,
-) -> None:
-    monkeypatch.setattr(updates_cli, "_stdin_is_tty", lambda: False)
-
-    result = _invoke_update([], monkeypatch)
-    assert result.exit_code == 0
-    assert "apply with: vesma self-update apply" in result.output
-    assert "UPDATE AVAILABLE" in result.output
-
-
-def test_update_plain_no_pending_never_prompts(
-    quiet_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    forbid_pip: None,
-) -> None:
-    monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
-    monkeypatch.setattr(
-        updates_cli,
-        "check_for_update",
-        lambda settings=None, **kw: _info(update_available=False, latest="5.1.1"),
-    )
-    monkeypatch.setattr(updates_cli, "family_latest", lambda: "5.1.1")
-    monkeypatch.setattr(updates_cli, "_stdin_is_tty", lambda: True)
-    calls = _spy_confirm(monkeypatch, answer=True)
-
-    result = _invoke_update([], monkeypatch)
-    assert result.exit_code == 0
-    assert not calls, "no pending update — no prompt"
-
-
 def test_update_check_flag_never_prompts_even_when_pending(
     quiet_home: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -795,32 +727,10 @@ def test_update_check_flag_never_prompts_even_when_pending(
     assert "apply with" not in result.output
 
 
-def test_update_y_alias_applies_without_prompt(
-    quiet_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    no_pypi: None,
-    pending_check: None,
-) -> None:
-    recorded: list[list[str]] = []
-
-    def fake_run(cmd, timeout=900):
-        recorded.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-
-    monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
-    monkeypatch.setattr(updates_cli, "_stdin_is_tty", lambda: True)
-    calls = _spy_confirm(monkeypatch, answer=True)
-
-    result = _invoke_update(["-y"], monkeypatch)
-    assert result.exit_code == 0, result.output
-    assert not calls, "-y must skip the prompt"
-    assert recorded, "-y must apply"
+# ── CLI: quiet pip capture + --verbose on the apply leg (#460) ─────────────────
 
 
-# ── CLI: quiet pip capture + --verbose (#460) ────────────────────────────────
-
-
-def test_update_yes_quiet_pip_success_prints_summary_line(
+def test_apply_quiet_pip_success_prints_summary_line(
     quiet_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     firehose = "\n".join(f"Requirement already satisfied: noise-{i:02d}" for i in range(20))
@@ -832,28 +742,26 @@ def test_update_yes_quiet_pip_success_prints_summary_line(
     monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
     monkeypatch.setattr(updates_cli, "fetch_latest", lambda dist: LATEST)
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: next(versions))
-    result = _invoke_update(["--yes"], monkeypatch)
+    result = _invoke_update(["apply"], monkeypatch)
     assert result.exit_code == 0, result.output
     assert f"pip: vesma {INSTALLED} → {LATEST}" in result.output
     assert "Requirement already satisfied" not in result.output
     assert "$ " not in result.output, "quiet mode must not echo the command lines"
 
 
-def test_update_yes_quiet_pip_already_current(
-    quiet_home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_apply_quiet_pip_already_current(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_run(cmd, timeout=900):
         return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
     monkeypatch.setattr(updates_cli, "fetch_latest", lambda dist: INSTALLED)
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
-    result = _invoke_update(["--yes"], monkeypatch)
+    result = _invoke_update(["apply"], monkeypatch)
     assert result.exit_code == 0, result.output
     assert "already current" in result.output
 
 
-def test_update_yes_verbose_prints_full_pip_output(
+def test_apply_verbose_prints_full_pip_output(
     quiet_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     firehose = "\n".join(f"Requirement already satisfied: noise-{i:02d}" for i in range(20))
@@ -864,14 +772,14 @@ def test_update_yes_verbose_prints_full_pip_output(
     monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
     monkeypatch.setattr(updates_cli, "fetch_latest", lambda dist: LATEST)
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
-    result = _invoke_update(["--yes", "--verbose"], monkeypatch)
+    result = _invoke_update(["apply", "--verbose"], monkeypatch)
     assert result.exit_code == 0, result.output
     assert "Requirement already satisfied: noise-00" in result.output
     assert "Requirement already satisfied: noise-19" in result.output
     assert "$ " in result.output, "verbose mode echoes the command lines as before"
 
 
-def test_update_yes_quiet_pip_failure_shows_tail_and_verbose_hint(
+def test_apply_quiet_pip_failure_shows_tail_and_verbose_hint(
     quiet_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     firehose = "\n".join(f"Collecting noise-{i:02d}" for i in range(25))
@@ -882,7 +790,7 @@ def test_update_yes_quiet_pip_failure_shows_tail_and_verbose_hint(
     monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
     monkeypatch.setattr(updates_cli, "fetch_latest", lambda dist: LATEST)
     monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
-    result = _invoke_update(["--yes"], monkeypatch)
+    result = _invoke_update(["apply"], monkeypatch)
     assert result.exit_code == 1
     assert "pip upgrade failed" in result.output
     assert "pip exploded" in result.output
@@ -904,7 +812,7 @@ def test_update_check_installed_newer_than_latest_wording(
         lambda settings=None, **kw: _info(update_available=False, latest="5.1.1"),
     )
     monkeypatch.setattr(updates_cli, "family_latest", lambda: None)
-    result = _invoke_update([], monkeypatch)
+    result = _invoke_update(["check"], monkeypatch)
     assert result.exit_code == 0
     assert "newer than published latest (local build?)" in result.output
     assert "up to date" not in result.output
@@ -1282,24 +1190,6 @@ def test_deprecated_check_alias_hints_on_stderr_stdout_clean(
     assert "UPDATE AVAILABLE" in result.stdout, "the flag still works identically"
 
 
-def test_deprecated_yes_alias_hints_and_applies(
-    quiet_home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    recorded: list[list[str]] = []
-
-    def fake_run(cmd, timeout=900):
-        recorded.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-
-    monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
-    monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
-    result = _invoke_update(["--yes"], monkeypatch)
-    assert result.exit_code == 0, result.output
-    assert "use: vesma self-update apply" in result.stderr
-    assert "deprecated" not in result.stdout
-    assert recorded, "the alias must keep working"
-
-
 def test_deprecated_to_and_scope_aliases_hint(
     quiet_home: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1337,7 +1227,7 @@ def test_deprecated_flags_hidden_from_help(quiet_home: Path) -> None:
     # render a second time in the Options panel.
     assert result.output.count("--check") == 1, "deprecated flags stay hidden options"
     assert result.output.count("--install-timer") == 1
-    for subcommand in ("check", "apply", "timer", "components"):
+    for subcommand in ("check", "apply", "timer", "components", "rollback"):
         assert subcommand in result.output
     assert "deprecated" in result.output, "the help must carry the deprecation note"
 
@@ -1357,23 +1247,6 @@ def test_options_before_subcommand_warn_not_drop(
     assert result.exit_code == 0, result.output
     assert "options placed before the subcommand are ignored" in result.stderr
     assert recorded, "the subcommand still runs (the misplaced option is dropped)"
-
-
-def test_systemd_unit_exec_start_forms_still_work(
-    quiet_home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Scripted dependency: the shipped unit's `--yes --scope=user` applies."""
-    recorded: list[list[str]] = []
-
-    def fake_run(cmd, timeout=900):
-        recorded.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-
-    monkeypatch.setattr(updates_cli, "_run_cmd", fake_run)
-    monkeypatch.setattr(updates_cli, "detect_installed_dist", lambda: ("vesma", INSTALLED))
-    result = _invoke_update(["--yes", "--scope=user"], monkeypatch)
-    assert result.exit_code == 0, result.output
-    assert recorded, "the unit's ExecStart form must keep applying"
 
 
 # ── pip alias family row (board card W-C) ─────────────────────────────────────

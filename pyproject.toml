@@ -283,6 +283,18 @@ exclude = ["benchmarks", "training"]
 "scripts/sync-peers.sh" = "vesma/scripts/sync-peers.sh"
 "scripts/sync-readme-version.sh" = "vesma/scripts/sync-readme-version.sh"
 "scripts/sync-version.mjs" = "vesma/scripts/sync-version.mjs"
+# Ship the zcode hook wrapper scripts inside the wheel (card 59644749): the
+# one-command `vesma self-update` refreshes the operator's deployed copies
+# (~/.local/share/vesma/zcode-hooks/, wired per the zcode-codemode-wiring
+# runbook) from the package's own copy — `vesma/_zcode_hooks/`, reachable via
+# importlib.resources.files("vesma"). contrib/zcode-hooks/ stays the single
+# source of truth (nothing is duplicated in the tree; a source checkout reads
+# it directly). Enumerated file-by-file like the block above (#481): a
+# directory mapping would walk anything dropped beside the scripts. They ride
+# the sdist by gitignore selection already, so a wheel built FROM the sdist
+# carries them too.
+"contrib/zcode-hooks/vesma-posttooluse-ccr.py" = "vesma/_zcode_hooks/vesma-posttooluse-ccr.py"
+"contrib/zcode-hooks/vesma-turn-usage-sender.py" = "vesma/_zcode_hooks/vesma-turn-usage-sender.py"
 
 # The generated gRPC stubs are gitignored, so gitignore-based sdist
 # selection would drop them — and release wheels are built FROM the

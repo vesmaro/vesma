@@ -19,7 +19,7 @@ flowchart LR
     A[Install<br>pip / uv tool / npm / ghcr] --> B[Service<br>vesma service install + run]
     B --> C[Integration<br>vesma integration setup]
     C --> D[Verify<br>vesma doctor]
-    D -->|loop| E[Update<br>vesma self-update check → apply]
+    D -->|loop| E[Update<br>vesma self-update]
     E --> B
     F[Legacy install] -->|cleanup| A
 ```
@@ -592,42 +592,71 @@ updates:
   check_enabled: false
 ```
 
-### The `vesma self-update` subcommands
+### Update Vesma: `vesma self-update`
 
 > Since the component UX (6.2.0) the application self-update family lives under
 > `vesma self-update` — the top-level `update` is now the component-manifest
 > verb. Legacy flag forms (`vesma update --yes`, `--check`, …) still work as
 > hidden aliases.
 
-| Command | Purpose |
-|---------|---------|
-| `vesma self-update check` | Reports every update surface of the machine. Never prompts, never applies — safe in pipes and CI |
-| `vesma self-update apply` | Apply the update now: upgrades the pip copy this vesma owns — in place for a marked/canonical venv install, via `pip --user` for a bare user-site install — plus npm best-effort. Foreign environments and pipx/`uv tool` trees are refused with the proper update path named. Never prompts — invoking `apply` IS the confirmation. `--to VERSION` pins/rolls back to a specific version. Every run appends a record to `~/.local/share/vesma/update-history.json` and removes pre-rebrand legacy dists (`vesma-memory-server`, `mnemos-memory-server`) from the same environment |
-| `vesma self-update components` | The update-surface inventory: what is installed and how it updates. Local state only — no network. `--json` for scripts |
-| `vesma self-update timer install` | Install and enable the weekly systemd user timer (`vesma-update.timer`) — the automated check+apply pass |
-| `vesma self-update timer uninstall` | Remove the timer and its service unit |
-| `vesma self-update timer status` | Whether the timer is installed, whether it is enabled, when it last fired |
-
-Bare `vesma self-update` keeps the 5.2.0 behavior: report + an interactive
-apply prompt in a TTY. The old flag forms (`--check`, `--yes`, `--to`,
-`--scope`, `--install-timer`, `--uninstall-timer`) still work as hidden
-deprecated aliases with a stderr hint — write new scripts against the
-subcommands.
+**One command updates the whole installation.** `vesma self-update` looks at
+what is installed — the pip copy this vesma runs from, the integration pack,
+the zcode hooks wrapper, the system profile and `vesma.service` — asks PyPI,
+prints a **plan before anything changes** and, in a terminal, asks
+`Apply the plan? [y/N]`. It then applies, checks the service's health and
+**rolls back by itself** when a check that was fine before the update goes
+red after it.
 
 ```bash
+vesma self-update                   # plan → confirm → apply → health checks
+vesma self-update --dry-run          # the plan only, nothing is changed
+vesma self-update --yes              # no prompt; includes the system profile (sudo -n)
+vesma self-update --yes --scope=user # no prompt; only what your user owns — never elevates
+vesma self-update rollback           # back to the state before the last update
 vesma self-update check              # report only
-vesma self-update apply              # the owned pip copy (+ npm best-effort)
-vesma self-update apply --to 6.0.0   # rollback / version pin
+vesma self-update apply --to 6.0.0   # low-level: the user CLI alone, pinned
 vesma self-update timer install      # weekly automation
 ```
 
-`apply` touches only what this vesma owns — the user-site copy, or its own
-marked venv (upgraded in place) — and npm, if installed. Foreign environments
-(another product's venv) and tool-manager trees (pipx, `uv tool`) are refused
-with exit 1 and zero writes; prod venvs, Go binaries and containers are never
-silently updated and only appear in the report (marked `MANUAL GATE` /
-`report only`). After an update restart the agent harness / `vesma serve` /
-the service (`vesma service restart <component>`) to pick up the new version.
+Exit codes: `0` — up to date or applied (also when only the plan was printed:
+no `--yes` and no terminal); `1` — refused, nothing was changed; `2` —
+applied, then rolled back automatically; `3` — rollback incomplete, the
+report lists every part and the exact commands to run by hand.
+
+Right before the first change the run writes a snapshot
+(`~/.local/share/vesma/self-update/snapshot.json`): the version of every part
+before and after the update. `vesma self-update rollback` uses it to return to
+the previous state. **Limitation:** the system profile is rebuilt from PyPI, so
+rolling back an update that touched it needs the network.
+
+The weekly timer (`vesma self-update timer install`) runs
+`vesma self-update --yes --scope=user`: no prompt, and it never elevates — the
+system profile and the service stay with the operator.
+`vesma self-update timer uninstall` / `timer status` remove and inspect the
+timer.
+
+`vesma self-update apply` is the **low-level primitive**: it updates the pip
+copy this vesma owns — in place for a marked/canonical venv install, via
+`pip --user` for a bare user-site install — plus npm best-effort. No plan, no
+snapshot, no rollback. Foreign environments and pipx/`uv tool` trees are
+refused with the proper update path named. `--to VERSION` pins or rolls back
+to a specific version. Every run appends a record to
+`~/.local/share/vesma/update-history.json` and removes pre-rebrand legacy
+dists (`vesma-memory-server`, `mnemos-memory-server`) from the same
+environment. `vesma self-update components` is the update-surface inventory
+(local state only, no network; `--json` for scripts).
+
+`apply` and `--scope user` touch only what this vesma owns. Foreign
+environments (another product's venv) and tool-manager trees (pipx, `uv tool`)
+are refused with exit 1 and zero writes; prod venvs, Go binaries and
+containers are never silently updated and only appear in the report (marked
+`MANUAL GATE` / `report only`). After an update restart the agent harness /
+`vesma serve` to pick up the new version; `vesma.service` is restarted by the
+run itself whenever the system profile moved.
+
+The old flag forms (`--check`, `--to`, `--install-timer`, `--uninstall-timer`)
+still work as hidden deprecated aliases with a stderr hint — write new
+scripts against the commands above.
 
 The timer unit templates live in
 [`contrib/vesma-update.service`](../../../contrib/vesma-update.service) /
