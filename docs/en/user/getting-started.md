@@ -623,6 +623,11 @@ no `--yes` and no terminal); `1` — refused, nothing was changed; `2` —
 applied, then rolled back automatically; `3` — rollback incomplete, the
 report lists every part and the exact commands to run by hand.
 
+> The system-profile leg runs the update through `sudo -n` using the console
+> script of **your** user venv — the same trust boundary as the manual ritual
+> it replaces; see the note in the
+> [CLI reference](cli-reference.md#what-the-system-leg-executes).
+
 Right before the first change the run writes a snapshot
 (`~/.local/share/vesma/self-update/snapshot.json`): the version of every part
 before and after the update. `vesma self-update rollback` uses it to return to
