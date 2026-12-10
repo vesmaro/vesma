@@ -16,8 +16,10 @@ Two contracts are pinned here:
 Honest limits: the AST scan is a lexical tripwire — it does not catch
 `importlib.import_module("mcp")`, `__import__("mcp")`, dynamically composed
 module names, or `exec`-based imports; the subprocess test partially
-compensates for the CLI entry path. Guard scope is `src/vesma` (the wheel's
-force-included `scripts/` holds only shell code).
+compensates for the CLI entry path. Guard scope is `src/vesma` plus the
+wheel's force-included Python outside it — the zcode hook wrapper scripts
+(`contrib/zcode-hooks/`, shipped as `vesma/_zcode_hooks/`, card 59644749);
+the force-included `scripts/` holds only shell code.
 """
 
 from __future__ import annotations
@@ -28,14 +30,20 @@ import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "vesma"
+#: Force-included into the wheel OUTSIDE src/ (vesma/_zcode_hooks/).
+HOOKS = Path(__file__).resolve().parent.parent / "contrib" / "zcode-hooks"
 ALLOWED_FILES = {"mcp_server.py"}
 
 
 def _mcp_import_files() -> list[str]:
     """Return repo-relative names of src files that import the mcp SDK."""
     offenders: list[str] = []
-    for path in sorted(SRC.rglob("*.py")):
-        rel = path.relative_to(SRC).as_posix()
+    for path in [*sorted(SRC.rglob("*.py")), *sorted(HOOKS.glob("*.py"))]:
+        rel = (
+            path.relative_to(SRC).as_posix()
+            if path.is_relative_to(SRC)
+            else f"contrib/zcode-hooks/{path.name}"
+        )
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
