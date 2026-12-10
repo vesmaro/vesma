@@ -367,6 +367,26 @@ Repair is one operator command:
 vesma graph repoint <project> <new-root>
 ```
 
+### Grant the service access to your tree (card 991c7347)
+
+When the tree EXISTS but the service cannot traverse your private home
+(`root_state: "unreadable"`), open the traversal chain with minimal
+POSIX ACLs — your own directories, no sudo, reversible:
+
+```bash
+vesma graph grant /path/to/your/tree   # --dry-run prints the plan first
+vesma graph revoke /path/to/your/tree  # removes exactly those entries
+```
+
+The grant gives the service user traverse-only (`--x`) on every ancestor
+from your home down and read (`r-x`) on the tree itself. Honest
+trade-off: after the grant the service user can read every
+world-readable file under your home; private files (0600/0700) stay
+private. The grant only touches directories inside your own home and
+refuses everything else. Inside a container (distrobox) the ACLs are
+applied on the host via `distrobox-host-exec` — the container's uid
+space never decides the ACL target.
+
 Gates (loud refusals, audited as action `repoint`, reason `graph-repoint`):
 
 - the new root must exist, be absolute, carry a packaging manifest or a

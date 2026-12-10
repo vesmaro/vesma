@@ -217,3 +217,79 @@ def delete_cmd(
             "[dim]the registration row is gone; "
             "'vesma graph register' brings it back when needed[/dim]"
         )
+
+
+@graph_app.command(name="grant")
+def grant_cmd(
+    root: Annotated[
+        str, typer.Argument(help="Absolute path of the tree to open for the service user.")
+    ],
+    service_user: Annotated[
+        str, typer.Option("--service-user", help="The system user the vesma service runs as.")
+    ] = "vesma",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the plan without touching anything.")
+    ] = False,
+    config: str = ConfigOption,
+) -> None:
+    """Open the traversal chain to ROOT for the graph service user
+    (card 991c7347, owner directive 2026-12-11).
+
+    The isolated service cannot traverse a private home, so graphs on
+    user trees refuse. This grants MINIMAL POSIX ACLs — traverse-only
+    (--x) on every ancestor from your home down, read (r-x) on the root
+    itself. No sudo: you own these directories. Honest trade-off: after
+    the grant the service user can read every world-readable file under
+    your home; private files (0600/0700) stay private. Revert with
+    `vesma graph revoke <root>`.
+    """
+    from vesma.codegraph.acl_grant import (
+        GrantError,
+        apply_grant,
+        plan_grant,
+        resolve_service_uid,
+    )
+
+    try:
+        uid = resolve_service_uid(service_user=service_user)
+        plan = plan_grant(root, uid)
+    except GrantError as exc:
+        _refused(exc)
+    console.print(f"service user {service_user!r} uid={uid}")
+    for row in apply_grant(plan, dry_run=dry_run):
+        console.print(f"  {row['action']:<9} {row['spec']:<12} {row['path']}")
+    console.print(
+        "[dim]note: the service user can now read world-readable files under your home; "
+        "private files (0600/0700) stay private[/dim]"
+    )
+    console.print(f"[dim]revert: vesma graph revoke {root}[/dim]")
+
+
+@graph_app.command(name="revoke")
+def revoke_cmd(
+    root: Annotated[str, typer.Argument(help="Absolute path of the tree to close again.")],
+    service_user: Annotated[
+        str, typer.Option("--service-user", help="The system user the vesma service runs as.")
+    ] = "vesma",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the plan without touching anything.")
+    ] = False,
+    config: str = ConfigOption,
+) -> None:
+    """Remove exactly the ACL entries `vesma graph grant <root>` added
+    (the same traversal chain, reversed)."""
+    from vesma.codegraph.acl_grant import (
+        GrantError,
+        plan_grant,
+        resolve_service_uid,
+        revoke_grant,
+    )
+
+    try:
+        uid = resolve_service_uid(service_user=service_user)
+        plan = plan_grant(root, uid)
+    except GrantError as exc:
+        _refused(exc)
+    console.print(f"service user {service_user!r} uid={uid}")
+    for row in revoke_grant(plan, dry_run=dry_run):
+        console.print(f"  {row['action']:<9} {row['spec']:<12} {row['path']}")
