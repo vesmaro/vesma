@@ -4,34 +4,42 @@ Wave 61 component UX: the top-level ``vesma update`` name now belongs to
 the COMPONENT manifest verb (``vesma.cli.components``); THIS family moved
 to ``vesma self-update`` — same subcommands, same behavior, new name.
 
-Subcommands (standing design rule: flags do not replace subcommands):
+Card 59644749 (2026-12-10): bare ``vesma self-update`` is the ONE-COMMAND
+door for a whole installation. The engine lives in
+``vesma.cli.self_update_orchestrator``; this module owns the command
+surface, the legacy flag dispatch and the low-level primitives the engine
+reuses (the apply path's pip leg, the install shape, the subprocess seam).
 
-* ``vesma self-update`` — report every update surface found on THIS
-  machine (installed vs latest pip dist, the global npm package, the
-  host prod-venvs, the Go binaries) and — in an interactive terminal,
-  when a pip update is pending — ask ``Apply update? [y/N]`` and apply
-  on yes (issue #460). Non-TTY contexts (pipes/CI) stay check-only and
-  print ``apply with: vesma self-update apply``.
-* ``vesma self-update check`` — the report only: never prompts, never
-  applies (safe in pipes and CI).
+* ``vesma self-update [--yes] [--dry-run] [--scope user|all] [--verbose]``
+  — inventory → check PyPI → plan (printed BEFORE anything changes) →
+  confirmation in a TTY (``--yes`` skips it; ``--dry-run`` prints the plan
+  only) → apply → health gates → report, with an automatic rollback when a
+  gate degrades. ``--scope user`` never elevates (the shipped timer unit's
+  form); ``all`` (the default) also updates the system profile and restarts
+  the service through ``sudo -n``. Exit codes: 0 up to date or applied,
+  1 refused before any change, 2 applied then auto-rolled back, 3 ROLLBACK
+  INCOMPLETE.
+* ``vesma self-update rollback [--yes] [--dry-run] [--verbose]`` — back to
+  the state before the last update, from the snapshot.
+* ``vesma self-update check`` — the surfaces report only: never prompts,
+  never applies (safe in pipes and CI).
 * ``vesma self-update apply [--to VERSION] [--scope user] [-y]
-  [--verbose]`` — the apply path. Install-shape aware (wave 61
-  update-apply fix, owner directive 2026-10-18): an OWNED venv (the
-  ``.vesma-venv`` ownership marker, or the canonical engine venv from the
-  layout contract) is upgraded IN PLACE via
+  [--verbose]`` — the LOW-LEVEL user-CLI primitive: the pip copy this vesma
+  owns (+ npm best-effort), nothing else — no plan, no snapshot, no gates.
+  Install-shape aware (wave 61 update-apply fix, owner directive
+  2026-10-18): an OWNED venv (the ``.vesma-venv`` ownership marker, or the
+  canonical engine venv from the layout contract) is upgraded IN PLACE via
   ``<venv-python> -m pip install --upgrade`` — never ``--user``, which
   fails inside any venv ("User site-packages are not visible in this
   virtualenv", the 6.2.0 field incident); a bare user-site install keeps
   the classic ``pip install --user`` path; a FOREIGN venv (no marker, not
   canonical — e.g. another product's venv) and a pipx / ``uv tool``
   manager environment are refused LOUDLY with exit 1 — self-update never
-  writes into an environment vesma does not own. The global npm package
-  updates best-effort, and every apply appends a record to
-  ``~/.local/share/vesma/update-history.json`` (refusals record nothing).
-  Pip output is captured —
+  writes into an environment vesma does not own. Pip output is captured —
   one summary line per surface; ``--verbose`` prints the full pip output
   (and it is shown as a tail automatically on failure). ``--to <version>``
-  pins a specific (rollback) version.
+  pins a specific (rollback) version. Every apply appends a record to
+  ``~/.local/share/vesma/update-history.json`` (refusals record nothing).
 * ``vesma self-update timer install|uninstall|status`` — manage or
   inspect the weekly systemd USER timer (``vesma-update.timer``). Inside
   a distrobox a naive install would schedule units the host user manager
@@ -41,13 +49,14 @@ Subcommands (standing design rule: flags do not replace subcommands):
   integration pack, cortex bundle, embedder, npm package, timer,
   prod-venvs, Go binaries) with each piece's update path. No network.
 
-Deprecated flag forms (``--check``, ``--yes``/``-y``, ``--to``,
-``--scope``, ``--install-timer``, ``--uninstall-timer``) still work on
-the plain form — hidden aliases with identical behavior and a one-line
-stderr hint pointing at the subcommand. The same forms remain hidden
-aliases on the COMPONENT ``vesma update`` verb (delegating HERE) — units
-installed before the rename keep running (``vesma update --yes
---scope=user`` in a shipped ExecStart applies the self-update).
+Deprecated flag forms (``--check``, ``--to``, ``--install-timer``,
+``--uninstall-timer``) still work on the plain form — hidden aliases with
+the pre-contract behavior and a one-line stderr hint pointing at the
+subcommand. The same forms remain hidden aliases on the COMPONENT
+``vesma update`` verb (delegating HERE, to the legacy dispatch) — units
+installed before the rename keep running. ``--yes``/``-y`` and ``--scope``
+are NOT deprecated any more: they are the flags of the one-command flow
+(``vesma self-update --yes --scope=user`` in a shipped ExecStart runs it).
 
 The systemd unit files ship as ``contrib/vesma-update.{service,timer}``
 AND as the ``_SERVICE_TEMPLATE`` / ``_TIMER_TEMPLATE`` constants below —
@@ -68,6 +77,7 @@ import subprocess  # nosec B404 - fixed argv systemctl/pip flows, no shell
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
+from enum import StrEnum
 from importlib.resources import files as resource_files
 from pathlib import Path
 from typing import Annotated, Any
@@ -90,6 +100,19 @@ from vesma.updates import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class Scope(StrEnum):
+    """What a ``vesma self-update`` run may touch — the ``--scope`` enum.
+
+    ``user`` — only what the user owns (the user CLI, the integration pack,
+    the hooks wrapper); never elevates. ``all`` (the default) — plus the
+    system profile and the ``vesma.service`` unit, through ``sudo -n``.
+    """
+
+    USER = "user"
+    ALL = "all"
+
 
 NPM_PACKAGE = "@vesmaro/vesma"
 NPM_BIN = "npm"
@@ -446,6 +469,48 @@ def _install_shape() -> InstallShape:
     return InstallShape(FOREIGN_VENV, prefix, marker)
 
 
+def _apply_refusal(shape: InstallShape) -> tuple[tuple[str, str], ...]:
+    """The refusal lines — ``(rich marker, text)`` — for a shape apply must refuse.
+
+    One wording for both callers: :func:`_refuse_apply` (the CLI exit) and
+    :func:`pin_user_cli` (the self-update orchestrator's typed outcome,
+    card 59644749). An owned-venv or user-site shape returns an empty tuple.
+    """
+    if shape.kind == TOOL_MANAGER:
+        return (
+            (
+                "[red]✗[/red]",
+                "this vesma is managed by an external tool manager (pipx / uv tool) — "
+                "self-update never writes into a manager-owned venv. Update with the "
+                "manager instead:",
+            ),
+            ("", "  pipx upgrade vesma"),
+            ("", "  uv tool upgrade vesma"),
+        )
+    if shape.kind == FOREIGN_VENV:
+        lines: list[tuple[str, str]] = [
+            (
+                "[red]✗[/red]",
+                "vesma in this environment was not installed by vesma "
+                f"(no ownership marker at {shape.marker_path}) — refusing to upgrade a "
+                "foreign environment; install via the canonical installer and upgrade "
+                "from there",
+            )
+        ]
+        if shape.venv_root is not None and _is_legacy_installer_venv(shape.venv_root):
+            lines.append(
+                (
+                    "[yellow]⚠[/yellow]",
+                    "this looks like the pre-6.2 install.sh default (~/.mnemos/venv) — "
+                    "re-run scripts/install.sh once: it installs into the canonical "
+                    "isolated venv (~/.local/share/vesma/venv) and future upgrades "
+                    "apply in place.",
+                )
+            )
+        return tuple(lines)
+    return ()
+
+
 def _refuse_apply(console: Console, shape: InstallShape) -> None:
     """Loud refusal for an environment vesma does not own (no writes).
 
@@ -453,30 +518,12 @@ def _refuse_apply(console: Console, shape: InstallShape) -> None:
     apply must leave zero traces. ``typer.Exit(1)`` — the operator picks
     the named remediation.
     """
-    if shape.kind == TOOL_MANAGER:
-        console.print(
-            "[red]✗[/red] this vesma is managed by an external tool manager (pipx / "
-            "uv tool) — self-update never writes into a manager-owned venv. Update "
-            "with the manager instead:"
-        )
-        console.print("  pipx upgrade vesma")
-        console.print("  uv tool upgrade vesma")
-        raise typer.Exit(1)
-    if shape.kind == FOREIGN_VENV:
-        console.print(
-            "[red]✗[/red] vesma in this environment was not installed by vesma "
-            f"(no ownership marker at {shape.marker_path}) — refusing to upgrade a "
-            "foreign environment; install via the canonical installer and upgrade "
-            "from there"
-        )
-        if shape.venv_root is not None and _is_legacy_installer_venv(shape.venv_root):
-            console.print(
-                "[yellow]⚠[/yellow] this looks like the pre-6.2 install.sh default "
-                "(~/.mnemos/venv) — re-run scripts/install.sh once: it installs into "
-                "the canonical isolated venv (~/.local/share/vesma/venv) and future "
-                "upgrades apply in place."
-            )
-        raise typer.Exit(1)
+    lines = _apply_refusal(shape)
+    if not lines:
+        return
+    for marker, text in lines:
+        console.print(f"{marker} {text}" if marker else text)
+    raise typer.Exit(1)
 
 
 def _is_legacy_installer_venv(venv_root: Path) -> bool:
@@ -837,39 +884,45 @@ def _valid_pin_spec(value: str) -> bool:
     return len(value) <= _PIN_SPEC_MAX_LEN and bool(_PIN_SPEC_RE.match(value))
 
 
-def _run_user_update(console: Console, to: str | None, *, verbose: bool = False) -> None:
-    if to is not None and not _valid_pin_spec(to):
-        # Before anything else — no pip call, no marker touch, no history row.
-        console.print(
-            f"[red]✗[/red] invalid --to value {to!r} — expected a pip version spec "
-            f"(digits, letters and . ! + ~ * _ - only, max {_PIN_SPEC_MAX_LEN} chars, "
-            "no whitespace)"
-        )
-        raise typer.Exit(1)
-    shape = _install_shape()
-    if shape.kind in (FOREIGN_VENV, TOOL_MANAGER):
-        _refuse_apply(console, shape)  # raises Exit(1) — nothing run, nothing recorded
+@dataclasses.dataclass(frozen=True)
+class UserCliPin:
+    """Outcome of one user-CLI pin — the pip leg of ``apply`` for ONE explicit version.
 
-    detected = detect_installed_dist()
-    if detected is None:
-        console.print(
-            "[red]✗[/red] no pip-installed Vesma dist found "
-            "(source checkout?) — nothing for pip --user to upgrade"
-        )
-        raise typer.Exit(1)
-    dist, installed = detected
+    Card 59644749: this is the self-update orchestrator's ``user CLI`` step
+    (:func:`pin_user_cli`). ``refused`` marks a refusal BEFORE any subprocess
+    and before any history row (invalid target, an environment vesma does not
+    own, no installed dist) — nothing ran, nothing was recorded, and ``rc``
+    is ``1``. ``reconciled`` is False when pip succeeded but the post-upgrade
+    manifest reconciliation failed: the engine is upgraded, its service
+    manifests are not (the printed remediation names ``vesma service
+    install``).
+    """
 
-    if to is None:
-        try:
-            target = fetch_latest(dist)
-        except Exception as exc:
-            console.print(f"[red]✗[/red] cannot reach PyPI for {dist}: {exc}")
-            raise typer.Exit(1) from None
-        pin = False
-    else:
-        target = to
-        pin = True
+    dist: str
+    installed: str
+    target: str
+    rc: int
+    refused: bool = False
+    reconciled: bool = True
 
+
+def _pip_leg(
+    console: Console,
+    *,
+    shape: InstallShape,
+    dist: str,
+    installed: str,
+    target: str,
+    pin: bool,
+    verbose: bool,
+) -> int:
+    """The pip install of the apply path + everything hanging off its result.
+
+    The ONE code path shared by :func:`_run_user_update` (the ``apply``
+    command) and :func:`pin_user_cli` (the orchestrator): the command line,
+    the update-history row, the ownership-marker refresh, the legacy-dist
+    cleanup and the reporting. Returns pip's exit code.
+    """
     cmd = _build_pip_cmd(dist, target, pin, user_site=shape.kind == USER_SITE)
     if verbose:
         console.print(f"[cyan]$[/cyan] {' '.join(cmd)}")
@@ -909,6 +962,51 @@ def _run_user_update(console: Console, to: str | None, *, verbose: bool = False)
                 for line in combined.splitlines()[-15:]:
                     console.print(line)
             console.print("[dim]re-run with --verbose for the full pip log[/dim]")
+    return rc
+
+
+def _run_user_update(console: Console, to: str | None, *, verbose: bool = False) -> None:
+    if to is not None and not _valid_pin_spec(to):
+        # Before anything else — no pip call, no marker touch, no history row.
+        console.print(
+            f"[red]✗[/red] invalid --to value {to!r} — expected a pip version spec "
+            f"(digits, letters and . ! + ~ * _ - only, max {_PIN_SPEC_MAX_LEN} chars, "
+            "no whitespace)"
+        )
+        raise typer.Exit(1)
+    shape = _install_shape()
+    if shape.kind in (FOREIGN_VENV, TOOL_MANAGER):
+        _refuse_apply(console, shape)  # raises Exit(1) — nothing run, nothing recorded
+
+    detected = detect_installed_dist()
+    if detected is None:
+        console.print(
+            "[red]✗[/red] no pip-installed Vesma dist found "
+            "(source checkout?) — nothing for pip --user to upgrade"
+        )
+        raise typer.Exit(1)
+    dist, installed = detected
+
+    if to is None:
+        try:
+            target = fetch_latest(dist)
+        except Exception as exc:
+            console.print(f"[red]✗[/red] cannot reach PyPI for {dist}: {exc}")
+            raise typer.Exit(1) from None
+        pin = False
+    else:
+        target = to
+        pin = True
+
+    rc = _pip_leg(
+        console,
+        shape=shape,
+        dist=dist,
+        installed=installed,
+        target=target,
+        pin=pin,
+        verbose=verbose,
+    )
 
     npm = shutil.which(NPM_BIN)
     if npm is not None and _npm_global_version(npm) is not None:
@@ -935,7 +1033,56 @@ def _run_user_update(console: Console, to: str | None, *, verbose: bool = False)
         raise typer.Exit(1)
 
 
-def _reconcile_service_manifests(console: Console) -> None:
+def pin_user_cli(console: Console, target: str, *, verbose: bool = False) -> UserCliPin:
+    """The orchestrator's user-CLI leg: the ``apply --to`` path, minus the CLI tail.
+
+    Card 59644749. Runs the pip pin exactly as ``vesma self-update apply
+    --to <target>`` does — install-shape aware, one history row, the
+    ownership-marker refresh, the legacy-dist cleanup and the post-upgrade
+    manifest reconciliation. Deliberately NOT run here: the npm leg and the
+    CLI tail (the restart hint) — the one-command flow owns neither. Returns
+    the typed outcome instead of exiting: the orchestrator owns the exit
+    codes.
+    """
+    refused = UserCliPin(dist="", installed="", target=target, rc=1, refused=True)
+    if not _valid_pin_spec(target):
+        console.print(
+            f"[red]✗[/red] invalid --to value {target!r} — expected a pip version spec "
+            f"(digits, letters and . ! + ~ * _ - only, max {_PIN_SPEC_MAX_LEN} chars, "
+            "no whitespace)"
+        )
+        return refused
+    shape = _install_shape()
+    if shape.kind in (FOREIGN_VENV, TOOL_MANAGER):
+        for marker, text in _apply_refusal(shape):
+            console.print(f"{marker} {text}" if marker else text)
+        return refused
+    detected = detect_installed_dist()
+    if detected is None:
+        console.print(
+            "[red]✗[/red] no pip-installed Vesma dist found "
+            "(source checkout?) — nothing for pip --user to upgrade"
+        )
+        return refused
+    dist, installed = detected
+    rc = _pip_leg(
+        console,
+        shape=shape,
+        dist=dist,
+        installed=installed,
+        target=target,
+        pin=True,
+        verbose=verbose,
+    )
+    reconciled = True
+    if rc == 0:
+        # The same P0 as the apply tail (see _run_user_update) — an engine
+        # upgrade leaves stale components.d manifests behind otherwise.
+        reconciled = _reconcile_service_manifests(console, as_exit=False)
+    return UserCliPin(dist=dist, installed=installed, target=target, rc=rc, reconciled=reconciled)
+
+
+def _reconcile_service_manifests(console: Console, *, as_exit: bool = True) -> bool:
     """Post-upgrade manifest reconciliation (P0, cli-audit 2026-10-08).
 
     Best-effort in shape but loud in outcome: stale bundled manifests
@@ -943,7 +1090,8 @@ def _reconcile_service_manifests(console: Console) -> None:
     operator-authored manifests (mesh.yaml) are only WARN-checked, and a
     residual fail-closed validation failure prints the manual remediation
     and exits 1 — an upgrade that leaves a service unable to restart is
-    not a successful apply.
+    not a successful apply. ``as_exit=False`` returns False instead of
+    exiting (the orchestrator turns the failure into its own outcome).
     """
     from vesma.service.errors import ManifestError
     from vesma.service.install import InstallError, regenerate_stale_manifests
@@ -955,9 +1103,11 @@ def _reconcile_service_manifests(console: Console) -> None:
             f"[red]✗[/red] service manifest reconciliation failed: {exc}\n"
             "[dim]run `vesma service install` BEFORE restarting vesma.service[/dim]"
         )
-        raise typer.Exit(1) from exc
+        if as_exit:
+            raise typer.Exit(1) from exc
+        return False
     if not lines:
-        return  # no components.d installed — no service surface to reconcile
+        return True  # no components.d installed — no service surface to reconcile
     for line in lines:
         warn_line = line.startswith("WARN:")
         style = "[yellow]⚠[/yellow]" if warn_line else "[cyan]·[/cyan]"
@@ -971,6 +1121,7 @@ def _reconcile_service_manifests(console: Console) -> None:
         )
     else:
         console.print(f"[cyan]service manifests current for {__version__}[/cyan]")
+    return True
 
 
 # ── timer install / removal ──────────────────────────────────────────────────
@@ -1506,16 +1657,34 @@ def _deprecated_flag_hint(old_form: str, new_form: str) -> None:
     typer.echo(f"[deprecated] `{old_form}` is deprecated — use: {new_form}", err=True)
 
 
+#: The group's operator-facing help (``--help`` and the parent's command
+#: list). A hidden legacy flag may be named here EXACTLY once — its option
+#: row is hidden, so this note is the only place it appears (pinned).
+_SELF_UPDATE_HELP = (
+    "Update the whole installation with one command.\n\n"
+    "`vesma self-update` is the single door: it inventories what is installed "
+    "(user CLI, integration pack, hooks wrapper, system profile, service), checks "
+    "PyPI, prints a plan BEFORE anything changes, asks for confirmation in a "
+    "terminal (`--yes` skips it, `--dry-run` prints the plan only), applies, runs "
+    "health gates and rolls back automatically when a gate degrades. Exit codes: "
+    "0 up to date or applied; 1 refused before any change; 2 applied, then "
+    "auto-rolled back (a malformed command line is a usage error and also exits 2 — "
+    "stderr then shows `Usage:` and nothing ran); 3 ROLLBACK INCOMPLETE. "
+    "`--scope user` never elevates; `all` (the default) "
+    "also updates the system profile and restarts the service through `sudo -n`.\n\n"
+    "Subcommands: `rollback` (back to the state before the last update), `check` "
+    "(report only), `apply` (the low-level user-CLI primitive), `timer "
+    "install|uninstall|status` (the weekly systemd timer), `components` (the "
+    "component inventory).\n\n"
+    "Deprecated flag forms (--check, --to, --install-timer, --uninstall-timer) "
+    "still work as hidden deprecated aliases with a stderr hint."
+)
+
+_LEGACY_FORMS = "(--check, --to, --install-timer, --uninstall-timer)"
+
 update_app = typer.Typer(
     context_settings={"help_option_names": ["-h", "--help"]},
-    help="Check for updates / update the installed vesma (issues #445, #460).\n\n"
-    "Subcommands: `check` (report only), `apply` (the update path), `timer "
-    "install|uninstall|status` (the weekly systemd timer), `components` (the "
-    "component inventory). Plain `vesma self-update` keeps the 5.2.0 behavior: report "
-    "+ interactive apply prompt in a TTY. The old flag forms (--check, --yes/-y, "
-    "--to, --scope, --install-timer, --uninstall-timer) still work as hidden "
-    "deprecated aliases with a stderr hint (scripts and the shipped systemd unit "
-    "depend on them).",
+    help=_SELF_UPDATE_HELP,
     no_args_is_help=False,
 )
 
@@ -1523,6 +1692,42 @@ update_app = typer.Typer(
 @update_app.callback(invoke_without_command=True)
 def update(
     ctx: typer.Context,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Apply without the confirmation prompt (scripts, CI — the form the "
+            "shipped timer unit runs).",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Print the plan only: no prompt, no snapshot, no pip, no sudo, no "
+            "restart. Exit 0 unless the plan itself fails (1).",
+        ),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "--verbose",
+            help="Print the full pip output instead of a one-line summary "
+            "(on failure the last pip lines are shown either way).",
+        ),
+    ] = False,
+    scope: Annotated[
+        Scope | None,
+        typer.Option(
+            "--scope",
+            # No ``show_default``: the parameter's own default is None (it
+            # tells the legacy flag dispatch that --scope was not passed), and
+            # typer would render a string default as "[default: (all)]".
+            help="user: only what your user owns — never elevates. all (default): "
+            "plus the system profile and the service, through sudo -n.",
+        ),
+    ] = None,
     check: Annotated[
         bool,
         typer.Option(
@@ -1531,31 +1736,6 @@ def update(
             hidden=True,
         ),
     ] = False,
-    yes: Annotated[
-        bool,
-        typer.Option(
-            "--yes",
-            "-y",
-            help="Deprecated flag form — use: `vesma self-update apply`.",
-            hidden=True,
-        ),
-    ] = False,
-    verbose: Annotated[
-        bool,
-        typer.Option(
-            "--verbose",
-            help="Print the full pip output instead of a one-line summary per surface "
-            "(on failure the last pip lines are shown either way).",
-        ),
-    ] = False,
-    scope: Annotated[
-        str | None,
-        typer.Option(
-            "--scope",
-            help="Deprecated flag form — use: `vesma self-update apply --scope user`.",
-            hidden=True,
-        ),
-    ] = None,
     to: Annotated[
         str | None,
         typer.Option(
@@ -1581,21 +1761,16 @@ def update(
         ),
     ] = False,
 ) -> None:
-    """Check for updates / update the installed vesma (issues #445, #460).
+    """Bare ``vesma self-update``: the one-command flow, or the legacy flag dispatch.
 
-    Plain `vesma self-update`: the surfaces report, then — in an interactive
-    terminal, when a pip update is pending — a confirmation prompt before
-    applying (pipes/CI stay check-only and print `apply with: vesma
-    update apply`).
+    The operator-facing text is :data:`_SELF_UPDATE_HELP`. Routing (CR-039:
+    a subcommand is the WHAT, a flag the HOW):
 
-    Subcommands: `check` (report only), `apply` (the update path),
-    `timer install|uninstall|status` (the weekly systemd timer),
-    `components` (the component inventory).
-
-    Deprecated flag forms (--check, --yes/-y, --to, --scope,
-    --install-timer, --uninstall-timer) still work — hidden aliases with
-    identical behavior and a stderr hint; scripts (incl. the shipped
-    systemd unit) keep running.
+    * no legacy WHAT-flag → the orchestrator (``self_update_orchestrator.run``)
+      with ``--yes`` / ``--dry-run`` / ``--scope`` / ``--verbose``;
+    * ``--check``, ``--to``, ``--install-timer`` or ``--uninstall-timer`` →
+      :func:`_legacy_flag_dispatch`, the pre-contract behaviour unchanged
+      (``--yes`` included, with its old meaning there).
     """
     console = Console()
     if ctx.invoked_subcommand is not None:
@@ -1604,6 +1779,7 @@ def update(
         deprecated_used = (
             check
             or yes
+            or dry_run
             or verbose
             or scope is not None
             or to is not None
@@ -1617,16 +1793,29 @@ def update(
                 err=True,
             )
         return
-    _legacy_flag_dispatch(
-        console,
-        check=check,
-        yes=yes,
-        verbose=verbose,
-        scope=scope,
-        to=to,
-        install_timer=install_timer,
-        uninstall_timer=uninstall_timer,
-    )
+    legacy_what = check or to is not None or install_timer or uninstall_timer
+    if legacy_what and dry_run:
+        # dry-run never mutates: it cannot ride along with a legacy form.
+        console.print(
+            f"[red]✗[/red] --dry-run cannot be combined with the deprecated flag forms "
+            f"{_LEGACY_FORMS}"
+        )
+        raise typer.Exit(1)
+    if legacy_what:
+        _legacy_flag_dispatch(
+            console,
+            check=check,
+            yes=yes,
+            verbose=verbose,
+            scope=scope,
+            to=to,
+            install_timer=install_timer,
+            uninstall_timer=uninstall_timer,
+        )
+        return
+    from vesma.cli.self_update_orchestrator import run
+
+    raise typer.Exit(run(scope=scope or Scope.ALL, yes=yes, dry_run=dry_run, verbose=verbose))
 
 
 def _legacy_flag_dispatch(
@@ -1644,8 +1833,10 @@ def _legacy_flag_dispatch(
 
     Shared by the ``vesma self-update`` group callback AND the hidden
     legacy flags on the component ``vesma update`` verb (units installed
-    before the rename keep working, with a stderr hint naming the
-    canonical spelling).
+    before the rename keep running, with a stderr hint naming the
+    canonical spelling). Byte-for-byte the pre-contract behaviour (card
+    59644749 kept it on purpose): ``--yes`` here is the OLD one — the
+    user-CLI apply path — never the one-command flow.
     """
     if install_timer and uninstall_timer:
         console.print("[red]✗[/red] --install-timer and --uninstall-timer are mutually exclusive")
@@ -1706,11 +1897,51 @@ def update_check() -> None:
     _print_check(Console())
 
 
+@update_app.command(name="rollback")
+def update_rollback(
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Roll back without the confirmation prompt (scripts, automation).",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Print the rollback plan only — nothing is changed."),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", help="Print the full pip output of the user-CLI pin."),
+    ] = False,
+) -> None:
+    """Return the installation to the state before the last self-update.
+
+    The snapshot (`~/.local/share/vesma/self-update/snapshot.json`) is the
+    record: the plan shows every leg's current and previous state, the legs
+    run in the update's order, and the gates must come back green at the
+    previous versions. Exit codes: 0 rolled back; 1 refused (no snapshot,
+    already rolled back, or a leg stands on a version that is neither the
+    old nor the new one); 3 ROLLBACK INCOMPLETE — the leg table and the
+    exact manual commands are printed. An interrupted rollback resumes. The
+    system profile is re-materialized from PyPI: rolling it back needs the
+    network.
+    """
+    from vesma.cli.self_update_orchestrator import rollback
+
+    raise typer.Exit(rollback(yes=yes, dry_run=dry_run, verbose=verbose))
+
+
 @update_app.command(name="apply")
 def update_apply(
     to: Annotated[
         str | None,
-        typer.Option("--to", help="Pin the pip target version (rollback path), e.g. --to 5.1.1."),
+        typer.Option(
+            "--to",
+            help="Pin the pip version — a downgrade works (the user-CLI leg's "
+            "rollback path), e.g. --to 5.1.1.",
+        ),
     ] = None,
     scope: Annotated[
         str,
@@ -1738,14 +1969,16 @@ def update_apply(
         ),
     ] = False,
 ) -> None:
-    """Apply the update now: upgrade the pip copy this vesma owns (+ npm).
+    """Low-level primitive: update the pip copy this vesma owns (+ npm).
 
-    The apply path behind the deprecated `vesma self-update --yes`. Never
-    prompts — invoking `apply` IS the confirmation; `-y/--yes` is
-    accepted but changes nothing. `--to VERSION` pins a (rollback)
-    version. Install-shape aware: a marked/canonical venv upgrades in
-    place (no --user), a bare user-site install uses pip --user, a
-    foreign venv or a pipx/uv-tool environment is refused with the
+    The user-CLI leg ALONE — no plan, no snapshot, no gates, no rollback
+    record. `vesma self-update` is the one-command door for a whole
+    installation; `apply` stays for the user CLI by itself and for a version
+    pin. It never prompts — invoking `apply` IS the confirmation;
+    `-y/--yes` is accepted but changes nothing. `--to VERSION` pins a
+    version (a downgrade works). Install-shape aware: a marked/canonical
+    venv upgrades in place (no --user), a bare user-site install uses pip
+    --user, a foreign venv or a pipx/uv-tool environment is refused with the
     proper update path named. Every run appends a record to the update
     history and removes pre-rebrand legacy dists from this environment.
     """
