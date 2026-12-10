@@ -33,8 +33,10 @@ and REST twins — the tools are thin adapters, the policy lives here:
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import re
 import weakref
 from collections.abc import Collection
 from dataclasses import asdict, dataclass
@@ -185,15 +187,64 @@ def _is_forbidden_root(cwd: str) -> bool:
         return False
 
 
+#: The audit-hygiene collapse (card 63cc8061): refusal diagnostics may
+#: name path COMPONENTS beyond the root argument itself (the first
+#: blocked component of a traversal wall), so the audit reason stays
+#: basename-clean by collapsing every remaining absolute-path spelling,
+#: not just the roots passed in explicitly.
+_ABS_PATH_TOKEN_RE = re.compile(r"(?<![\w=])((?:/[^\s'\"`,;\)\]]+)+)")
+
+
+def _root_reachability(root: str) -> tuple[str, str]:
+    """Errno-honest reachability of a graph root from THIS process
+    (owner directive 2026-12-11, card 63cc8061): ``os.path.isdir``
+    swallows EACCES as False, so a tree that exists and is readable for
+    the calling user was reported as «does not exist» whenever the
+    isolated service context could not traverse a private home. Walk
+    the path from the filesystem root toward the leaf and stat() each
+    component in this process's context; the first failure names the
+    blocked component and the errno class. Returns ``(state, detail)``
+    where state is ``ok`` (fully stat-able), ``missing`` (an ENOENT
+    component), ``unreadable`` (EACCES/EPERM — a traversal permission
+    wall) or ``error`` (any other stat failure); ``detail`` names the
+    blocked component with the failure class (empty for ``ok``)."""
+    blocked: tuple[str, int | None] | None = None
+    current = "/"
+    for part in [p for p in os.path.abspath(root).split(os.sep) if p]:
+        current = os.path.join(current, part)
+        try:
+            os.stat(current)
+        except OSError as exc:
+            blocked = (current, exc.errno)
+            break
+    if blocked is None:
+        return "ok", ""
+    path, err = blocked
+    if err == errno.ENOENT:
+        return "missing", f"first missing path component: {path!r}"
+    if err in (errno.EACCES, errno.EPERM):
+        return (
+            "unreadable",
+            f"first blocked path component: {path!r} — traversal denied "
+            f"(server process uid={os.getuid()}); a tree the calling user can "
+            "read may still be invisible to this context",
+        )
+    return "error", f"path component {path!r} cannot be stat'ed (errno {err})"
+
+
 def _refusal_reason(exc: Exception, *roots: str | None) -> str:
     """Sanitize a refusal message for the audit row (#464 P3-2): the
     sidecar trail leaves the process (review 10173a2a-4), so root path
     spellings are collapsed to basenames before the reason rides the
-    ``graph_audit`` table."""
+    ``graph_audit`` table. Beyond the roots passed in explicitly, any
+    remaining absolute-path spelling (the reachability diagnostics name
+    blocked components by full path) is collapsed to its basename too —
+    the audit trail stays basename-hygienic by construction."""
     msg = str(exc)
     for root in roots:
         if isinstance(root, str) and root:
             msg = msg.replace(root, os.path.basename(root) or root)
+    msg = _ABS_PATH_TOKEN_RE.sub(lambda m: os.path.basename(m.group(0)) or m.group(0), msg)
     return msg
 
 
@@ -454,8 +505,19 @@ class CodeGraphService:
                 f"project {project.name!r} registered path is not absolute: {root!r}"
             )
         if not os.path.isdir(root):
+            state, detail = _root_reachability(root)
+            if state == "missing":
+                raise GraphConfinementError(
+                    f"project {project.name!r} registered root is missing on disk: {root!r}"
+                )
+            if state == "unreadable":
+                raise GraphConfinementError(
+                    f"project {project.name!r} registered root {root!r} is not readable "
+                    f"from the server context ({detail})"
+                )
             raise GraphConfinementError(
-                f"project {project.name!r} registered root is missing on disk: {root!r}"
+                f"project {project.name!r} registered root {root!r} is not a usable "
+                f"directory ({detail or 'not a directory'})"
             )
         return _RegisteredRoot(graph_key=project.name, root=root)
 
@@ -523,10 +585,21 @@ class CodeGraphService:
                 f"{what} root {root!r} is $HOME or the filesystem root — refused"
             )
         if not os.path.isdir(root):
-            raise GraphConfinementError(
-                f"{what} root does not exist on disk: {root!r} "
-                "(move the tree first, then repoint/register)"
-            )
+            state, detail = _root_reachability(root)
+            if state == "missing":
+                raise GraphConfinementError(
+                    f"{what} root does not exist on disk: {root!r} "
+                    "(move the tree first, then repoint/register)"
+                )
+            if state == "unreadable":
+                raise GraphConfinementError(
+                    f"{what} root {root!r} is not readable from the server context: "
+                    f"{detail} — the graph indexes inside an isolated service "
+                    "(register only roots this process can actually read)"
+                )
+            if state == "ok":
+                raise GraphConfinementError(f"{what} root {root!r} exists but is not a directory")
+            raise GraphConfinementError(f"{what} root {root!r} cannot be verified: {detail}")
         marker = project_marker(root)
         if marker is None and not os.path.isdir(os.path.join(root, ".git")):
             raise GraphConfinementError(
@@ -754,6 +827,10 @@ class CodeGraphService:
                     "root": validated_root,
                     "note": "the registration already points at this root",
                 }
+            old_state: str = "missing"
+            old_detail: str = ""
+            if old:
+                old_state, old_detail = _root_reachability(old[0])
             if old and os.path.isdir(old[0]):
                 # Issue #464 P3-3: repoint is GHOST recovery — the docstring
                 # promise. A live old root is a healthy registration; moving
@@ -762,6 +839,22 @@ class CodeGraphService:
                     f"project {project.name!r} old root still exists on disk: {old[0]!r} — "
                     "repoint is ghost recovery only (move-root is not repoint; "
                     "register the new root as its own project, or delete first)"
+                )
+            if old and old_state == "unreadable":
+                # Card 63cc8061: an alive-but-unreadable old root is NOT
+                # ghost evidence — a repoint purges the existing index, so
+                # unverifiable ghosthood must refuse (the delete gate's
+                # evidence discipline).
+                raise GraphConfinementError(
+                    f"project {project.name!r} old root {old[0]!r} is not readable from "
+                    f"the server context ({old_detail}) — repoint refuses: ghosthood "
+                    "cannot be verified, and a repoint purges the existing index; "
+                    "verify the tree on the host, then retry"
+                )
+            if old and old_state == "error":
+                raise GraphConfinementError(
+                    f"project {project.name!r} old root {old[0]!r} cannot be verified "
+                    f"({old_detail}) — repoint refuses"
                 )
             root = validated_root
             paths = [root, *old[1:]] if old else [root]
@@ -1954,12 +2047,21 @@ class CodeGraphService:
             registered_paths = [
                 p for p in (project.paths or []) if isinstance(p, str) and p.strip()
             ]
-            root_missing = bool(registered_paths) and not os.path.isdir(registered_paths[0])
+            root_state = "unregistered"
+            root_missing = False
+            if registered_paths:
+                if os.path.isdir(registered_paths[0]):
+                    root_state = "ok"
+                else:
+                    state, _detail = _root_reachability(registered_paths[0])
+                    root_state = state if state != "ok" else "not-a-directory"
+                    root_missing = root_state == "missing"
             rows.append(
                 {
                     "project": project.name,
                     "registered": True,
                     "has_root": bool(registered_paths),
+                    "root_state": root_state,
                     "root_missing": root_missing,
                     "nodes": entry["nodes"] if entry else 0,
                     "edges": entry["edges"] if entry else 0,
@@ -1974,6 +2076,7 @@ class CodeGraphService:
                     "project": name,
                     "registered": False,
                     "has_root": False,
+                    "root_state": "unregistered",
                     "root_missing": False,
                     "nodes": entry["nodes"],
                     "edges": entry["edges"],
@@ -2037,7 +2140,45 @@ class CodeGraphService:
         key = project.name
         registered = [p for p in (project.paths or []) if isinstance(p, str) and p.strip()]
         root = registered[0] if registered else None
-        ghost = root is None or not os.path.isabs(root) or not os.path.isdir(root)
+        ghost = False
+        if root is None or not os.path.isabs(root):
+            ghost = True
+        elif not os.path.isdir(root):
+            state, detail = _root_reachability(root)
+            if state == "missing":
+                ghost = True
+            elif state == "unreadable":
+                # Card 63cc8061: an alive-but-unreadable root is NOT ghost
+                # evidence — behind the confirm gate this path DELETES the
+                # registration row, so unverifiable ghosthood must refuse
+                # instead of destroying a possibly-live registration.
+                self._audit.record(
+                    key,
+                    "delete-refused",
+                    actor,
+                    session=sess,
+                    reason=reason,
+                    details={"ghost": False, "gate": "root unreadable from the server context"},
+                )
+                raise GraphConfinementError(
+                    f"project {key!r} root {root!r} is not readable from the server "
+                    f"context ({detail}) — deregistration refused: ghosthood cannot "
+                    "be verified against a tree the server cannot see; make the "
+                    "root readable (or verify on the host), then retry"
+                )
+            else:
+                self._audit.record(
+                    key,
+                    "delete-refused",
+                    actor,
+                    session=sess,
+                    reason=reason,
+                    details={"ghost": False, "gate": "root cannot be verified"},
+                )
+                raise GraphConfinementError(
+                    f"project {key!r} root {root!r} cannot be verified ({detail}) — "
+                    "deregistration refused"
+                )
         if ghost and (not confirm or (confirm_name or "").strip() != key):
             missing: list[str] = []
             if not confirm:
