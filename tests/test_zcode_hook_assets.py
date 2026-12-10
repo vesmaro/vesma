@@ -876,3 +876,21 @@ class TestRealAppIntegration:
         assert isinstance(compressed, str) and compressed
         envelope = ccr.build_context_envelope(compressed)
         assert envelope["hookSpecificOutput"]["additionalContext"] == compressed
+
+
+class TestSenderProjectSlugNormalization:
+    """Card 8671e11d leg 2: the workspace basename is LOWERCASED.
+
+    The store's project slugs are lowercase ([a-z0-9_-]); a mixed-case
+    basename ("GCW", "AgentsGW") would never match the verb-ledger rows
+    keyed by the MCP-args slugs and keep the coverage classifier blind.
+    """
+
+    def test_resolve_project_lowercases_basename(self) -> None:
+        assert sender.resolve_project({"cwd": "/opt/WORK/Komus/Git/devops/imk"}) == "imk"
+        assert sender.resolve_project({"cwd": "/var/home/abyss/LABs/Projects/GCW"}) == "gcw"
+        assert (
+            sender.resolve_project({"cwd": "/var/home/abyss/LABs/Projects/AgentsGW/"}) == "agentsgw"
+        )
+        assert sender.resolve_project({}) is None
+        assert sender.resolve_project({"cwd": ""}) is None
