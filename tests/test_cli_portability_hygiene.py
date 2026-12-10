@@ -50,10 +50,13 @@ class TestProdVenvBasesOverride:
         assert found == [tmp_path / ".local" / "share" / "mnemos-prod" / "venv-x"], found
 
     def test_unset_env_keeps_default_bases(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Card 7746424e: the defaults carry no personal literals — the
+        own-home base only in a plain environment (the HOST-home fallback
+        is pinned in test_updates.py); the env override wins."""
         monkeypatch.delenv("VESMA_PROD_VENV_BASES", raising=False)
+        monkeypatch.setattr(updates_cli, "_distrobox_context", lambda: (False, None, None))
         bases = updates_cli._prod_venv_bases()
-        assert Path.home() / ".local" / "share" in bases
-        assert Path("/var/home/abyss/.local/share") in bases
+        assert bases == (Path.home() / ".local" / "share",)
 
 
 class TestDoctorNonLinuxSkip:

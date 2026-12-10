@@ -119,25 +119,32 @@ NPM_BIN = "npm"
 SERVICE_UNIT = "vesma-update.service"
 TIMER_UNIT = "vesma-update.timer"
 
-# Known host locations of the production venvs (design machine-map). The
-# literal path covers distrobox contexts where Path.home() points at the
-# box home while the prod venvs live under the HOST home. A machine with
-# a different layout overrides the base list via VESMA_PROD_VENV_BASES
-# (os.pathsep-separated entries, ``~`` expanded); unset/empty keeps the
-# defaults below.
+# Known host locations of the production venvs (report-only surfaces). The
+# distrobox fallback derives the HOST home from the HOME path layout
+# (`_distrobox_context` — no subprocess probing, no machine literals in
+# code); a machine with a different layout overrides the base list via
+# VESMA_PROD_VENV_BASES (os.pathsep-separated entries, ``~`` expanded);
+# unset/empty keeps the defaults.
 _PROD_VENV_GLOB = "mnemos-prod/venv*"
 
 
 def _prod_venv_bases() -> tuple[Path, ...]:
-    """Prod-venv base dirs to scan; machine-portable via VESMA_PROD_VENV_BASES."""
+    """Prod-venv base dirs to scan; machine-portable via VESMA_PROD_VENV_BASES.
+
+    The distrobox fallback appends the HOST home's share when the HOME
+    layout makes it derivable (card 7746424e: no personal literals in
+    code) — deduplicated, so a box whose home IS the host home yields one
+    base.
+    """
     if bases := os.environ.get("VESMA_PROD_VENV_BASES", "").strip():
         return tuple(
             Path(part.strip()).expanduser() for part in bases.split(os.pathsep) if part.strip()
         )
-    return (
-        Path.home() / ".local" / "share",
-        Path("/var/home/abyss/.local/share"),
-    )
+    scan_bases = [Path.home() / ".local" / "share"]
+    host = _distrobox_context()[2]
+    if host is not None:
+        scan_bases.append(host / ".local" / "share")
+    return tuple(dict.fromkeys(scan_bases))
 
 
 _GO_BIN_NAMES = ("vesmaro-agent", "vesma-agent", "mnemos-mesh", "vesma-mesh")
