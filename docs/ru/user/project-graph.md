@@ -372,7 +372,12 @@ mgr.sqlite.save_project(Project(name="vesma", paths=["/home/you/vesma"]))
 **призрак**: авто-путь молча ничего не делает, `vesma_index_project`
 отвечает отказом конфайнмента («registered root is missing on disk»), а до
 #450 единственным выходом было удаление графа. Призраки видны:
-`vesma_list_graph_projects` помечает их `root_missing: true`.
+`vesma_list_graph_projects` помечает их `root_missing: true`. Вердикт
+errno-честный (карточка 63cc8061): живое, но нечитаемое для сервисного
+uid дерево (приватный home) отвечает `root_state: "unreadable"` и
+призраком НЕ считается; диагностика отказов называет первый непроходимый
+компонент пути и uid сервисного процесса, а delete/repoint отказываются
+действовать на непроверяемой «призрачности».
 
 Починка — одна команда оператора:
 

@@ -353,7 +353,13 @@ A project directory renamed or moved on disk leaves a **ghost**
 registration: the auto path no-ops silently, `vesma_index_project`
 refuses confinement ("registered root is missing on disk"), and — before
 #450 — the only exit was deleting the graph. Ghosts are visible:
-`vesma_list_graph_projects` marks them `root_missing: true`.
+`vesma_list_graph_projects` marks them `root_missing: true`. The verdict
+is errno-honest (card 63cc8061): an alive-but-unreadable tree — a private
+home the service uid cannot traverse — reports `root_state: "unreadable"`
+and is NOT treated as a ghost; registration refusals name the first
+blocked path component and the server uid instead of claiming the root
+does not exist, and delete/repoint refuse to act on unverifiable
+ghosthood.
 
 Repair is one operator command:
 

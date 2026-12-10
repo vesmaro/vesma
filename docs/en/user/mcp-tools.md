@@ -1361,6 +1361,7 @@ Registered projects joined with their index status (volumes, poisoned count, `la
       "project": "vesma",
       "registered": true,
       "has_root": true,
+      "root_state": "ok",
       "root_missing": false,
       "nodes": 2143,
       "edges": 5107,
@@ -1374,7 +1375,7 @@ Registered projects joined with their index status (volumes, poisoned count, `la
 }
 ```
 
-`root_missing: true` (#450) marks a **ghost**: the registered root is gone on disk (moved/renamed), so indexing is stuck — fix it with `vesma graph repoint <project> <new-root>`, or remove the ghost outright with `vesma_delete_graph_project` behind the evidence gate (`confirm=true` + `confirm_name`).
+`root_missing: true` (#450) marks a **ghost**: the registered root is gone on disk (moved/renamed), so indexing is stuck — fix it with `vesma graph repoint <project> <new-root>`, or remove the ghost outright with `vesma_delete_graph_project` behind the evidence gate (`confirm=true` + `confirm_name`). Since card 63cc8061 the ghost verdict is errno-honest: `root_state` distinguishes `ok` / `missing` / `unreadable` / `error` / `not-a-directory` / `unregistered`, and a live tree the service process cannot traverse (a private home) is NOT a ghost — it reports `root_state: "unreadable"` with `root_missing: false`, while registration/refusal diagnostics name the first blocked path component and the server uid instead of claiming the root does not exist.
 
 ### Related
 
