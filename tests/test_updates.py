@@ -15,6 +15,7 @@ monkeypatched at the module seam.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -464,7 +465,8 @@ def test_version_hint_on_stderr_when_update_available(
     assert result.exit_code == 0
     assert "vesma" in result.output
     assert f"update available: {LATEST}" in result.stderr
-    assert "vesma self-update --check" in result.stderr
+    assert "vesma self-update" in result.stderr
+    assert "--check" not in result.stderr
 
 
 def test_version_no_hint_when_up_to_date(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -569,6 +571,31 @@ def test_update_check_reports_prod_venv_and_go_binaries(
     assert "MANUAL GATE" in result.output
     assert "mnemos-mesh" in result.output
     assert "goreleaser" in result.output
+
+
+def test_prod_venv_bases_host_home_fallback_is_layout_derived(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Card 7746424e: the distrobox fallback derives the HOST home from the
+    HOME layout — no personal literals; deduplicated; env override wins."""
+    own = Path.home() / ".local" / "share"
+    host = Path("/srv/host-home")
+
+    # Inside a box with a derivable layout: own home first, then the host.
+    monkeypatch.setattr(updates_cli, "_distrobox_context", lambda: (True, "box", host))
+    assert updates_cli._prod_venv_bases() == (own, host / ".local" / "share")
+
+    # A box whose home IS the host home: deduplicated to one base.
+    monkeypatch.setattr(updates_cli, "_distrobox_context", lambda: (True, "box", Path.home()))
+    assert updates_cli._prod_venv_bases() == (own,)
+
+    # Not a box (or a container with no derivable layout): own home only.
+    monkeypatch.setattr(updates_cli, "_distrobox_context", lambda: (False, None, None))
+    assert updates_cli._prod_venv_bases() == (own,)
+
+    # The env override still wins over everything.
+    monkeypatch.setenv("VESMA_PROD_VENV_BASES", "/tmp/one" + os.pathsep + "/tmp/two")
+    assert updates_cli._prod_venv_bases() == (Path("/tmp/one"), Path("/tmp/two"))
 
 
 def test_apply_runs_pip_user_upgrade(quiet_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
