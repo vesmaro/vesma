@@ -350,7 +350,9 @@ def on_session_start(
                 "disclaimer": AWARENESS_DISCLAIMER,
             }
         else:
-            result["presence"] = compose_session_presence(mgr, project=project, agent=agent)
+            result["presence"] = compose_session_presence(
+                mgr, project=project, agent=agent, session=session
+            )
     return result
 
 
