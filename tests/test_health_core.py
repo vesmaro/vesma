@@ -18,10 +18,12 @@ Covers the shared contract the brief pins:
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
 from vesma.config import HealthCheckConfig, Settings
 from vesma.health import (
@@ -195,6 +197,46 @@ class TestReport:
             line[33:37] == "FAIL"
             for line in text.splitlines()  # status column slice
         )
+
+    def test_fail_detail_backslash_bracket_renders_through_markup_console(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Wave-3 residual: a crash message carrying ``\\[...]`` must
+        survive the markup-enabled Console print of the text table.
+
+        rich counts PRECEDING BACKSLASHES in ``_parse``: an even count
+        yields a literal ``\\`` PLUS a live tag, so the hand-rolled
+        ``replace("[", "\\[")`` turned an odd raw count even — a
+        closing-tag shape raised MarkupError mid-report, an open-tag
+        shape swallowed the bracket text. The official escape doubles
+        the backslashes and keeps everything literal."""
+        settings = _runner_settings(tmp_path, probes={"store_roundtrip": True})
+
+        def boom(*_a: object, **_k: object) -> None:
+            raise RuntimeError("path ended at \\[x]")
+
+        monkeypatch.setitem(PROBE_FUNCS, "store_roundtrip", boom)
+        report = runner_mod.run_probes(settings, probe_ids=["store_roundtrip"])
+        assert report.results[0].status is ProbeStatus.FAIL
+        text = render_text(report)
+        out = io.StringIO()
+        Console(file=out, width=200, markup=True).print(text)  # as health_cmd prints
+        assert "path ended at \\[x]" in out.getvalue()
+
+    def test_key_metric_str_cell_is_markup_escaped(self) -> None:
+        """Wave-3 residual (latent): str metric values are probe-
+        controlled — the KEY METRIC cell gets the same official escape
+        as the DETAIL cell."""
+        report = HealthReport(
+            started_at="x",
+            duration_ms=1.0,
+            results=(_res("a", ProbeStatus.OK, metrics={"note": "[x] odd"}),),
+        )
+        text = render_text(report)
+        assert "note=\\[x] odd" in text  # escaped form pre-staged for the Console
+        out = io.StringIO()
+        Console(file=out, width=200, markup=True).print(text)
+        assert "note=[x] odd" in out.getvalue()  # renders as literal text
 
 
 # ── config ────────────────────────────────────────────────────────────────────

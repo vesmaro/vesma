@@ -22,6 +22,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from rich.markup import escape as rich_escape
+
 from vesma.health.protocol import HealthReport, ProbeResult
 from vesma.health.registry import get_probe_spec
 
@@ -73,9 +75,10 @@ def _key_metric(result: ProbeResult) -> str:
 def render_text(report: HealthReport) -> str:
     """Plain fixed-width table (one row per probe) + the summary line.
 
-    The DETAIL column is rich-markup-escaped: the CLI prints this table
-    through a markup-enabled Console, and a detail carrying a ``[...]``
-    sequence must not be parsed as markup.
+    The DETAIL and KEY METRIC cells are rich-markup-escaped via the
+    official :func:`rich.markup.escape`: the CLI prints this table
+    through a markup-enabled Console, and probe-controlled text carrying
+    a ``[...]`` sequence must not be parsed as markup.
     """
     lines: list[str] = []
     header = f"{'PROBE':<20} {'SURFACE':<11} {'STATUS':<6} {'MS':>8}  KEY METRIC"
@@ -84,13 +87,19 @@ def render_text(report: HealthReport) -> str:
     for r in report.results:
         mark = _STATUS_MARKS[r.status.value]
         detail = r.detail if len(r.detail) <= 72 else r.detail[:69] + "…"
-        # Rich markup escape, DETAIL column only (every other column is
-        # registry-controlled — ids, surfaces, metric keys): the CLI's
-        # Console has markup enabled, so a hostile ``[``-sequence in the
-        # detail would raise a MarkupError mid-report or spoof styling.
+        # Rich markup escape, OFFICIAL rich.markup.escape — DETAIL and
+        # KEY METRIC cells (str metric values are probe-controlled): the
+        # CLI's Console has markup enabled, so a hostile ``[``-sequence
+        # would raise a MarkupError mid-report or spoof styling. The
+        # official escape also doubles PRECEDING BACKSLASHES — a hand
+        # ``replace("[", "\\[")`` turns a literal ``\[/red]`` into a live
+        # closing tag (MarkupError) and lets ``\[x]`` be eaten as a tag.
         # Truncate first so the bound never cuts an escape pair in half.
-        detail = detail.replace("[", "\\[")
-        row = f"{r.probe_id:<20} {r.surface:<11} {mark:<6} {r.latency_ms:>8.1f}  {_key_metric(r)}"
+        detail = rich_escape(detail)
+        row = (
+            f"{r.probe_id:<20} {r.surface:<11} {mark:<6} {r.latency_ms:>8.1f}  "
+            f"{rich_escape(_key_metric(r))}"
+        )
         lines.append(row)
         lines.append(f"{'':<20} {'':<11} {'':<6} {'':>8}  {detail}")
     summary = report.summary

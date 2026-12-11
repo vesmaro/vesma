@@ -22,8 +22,11 @@ Self-isolated (tmp dirs).
 
 from __future__ import annotations
 
+from io import StringIO
 from pathlib import Path
 from typing import Any
+
+from rich.console import Console
 
 from vesma.health.trends import (
     MAX_TABLE_ROWS,
@@ -235,3 +238,20 @@ def test_text_fallback_table(tmp_path: Path) -> None:
 def test_text_fallback_empty(tmp_path: Path) -> None:
     text = render_trends_text([])
     assert "0 rows" in text
+
+
+def test_text_fallback_escapes_bracket_cells_for_markup_console(tmp_path: Path) -> None:
+    """Wave-3 residual: the text table reaches a markup-enabled
+    ``Console.print`` (health_cmd's ``console``), so every dynamic text
+    cell must come out rich-markup-escaped — pre-78decc8 store rows hold
+    raw bracket-bearing crash details (that era's sink gate allowed
+    brackets), and a live closing-tag shape would raise MarkupError
+    mid-table. The escaped form visible in the returned string is the
+    honest pin; the Console print proves the seam end-to-end."""
+    row = _row(detail="[red]boom details", run_id="hc[/x]-1")
+    text = render_trends_text([row])
+    assert "\\[red]boom details" in text  # detail escaped in the returned string
+    assert "hc\\[/x]-1" in text  # id cells escaped too (uniform policy)
+    out = StringIO()
+    Console(file=out, width=200, markup=True).print(text)
+    assert "[red]boom details" in out.getvalue()  # literal, never a live tag

@@ -28,6 +28,8 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
+from rich.markup import escape as rich_escape
+
 __all__ = [
     "MAX_TABLE_ROWS",
     "MAX_TREND_RUNS",
@@ -325,7 +327,13 @@ def render_trends_html(rows: Iterable[Mapping[str, Any]], *, out_path: Path) -> 
 
 
 def render_trends_text(rows: Iterable[Mapping[str, Any]]) -> str:
-    """Plain-text fallback table (the CLI's stdout form), newest first."""
+    """Plain-text fallback table (the CLI's stdout form), newest first.
+
+    Dynamic text cells (detail, run_id, probe_id, surface, status) are
+    rich-markup-escaped via the official :func:`rich.markup.escape`:
+    the CLI prints this table through a markup-enabled Console, and
+    pre-78decc8 store rows hold raw bracket-bearing crash details.
+    """
     clean = _clean_rows(rows)
     clean.sort(key=lambda r: r["ts"], reverse=True)
     header = (
@@ -340,8 +348,14 @@ def render_trends_text(rows: Iterable[Mapping[str, Any]]) -> str:
     for r in clean[:MAX_TABLE_ROWS]:
         lat = "—" if r["latency_ms"] is None else f"{r['latency_ms']:.1f}"
         detail = "".join(c if c.isprintable() else " " for c in r["detail"])[:60]
+        # Official rich.markup.escape on every dynamic text cell, AFTER
+        # truncation (truncate→escape stays correct with the official
+        # API): the markup-enabled CLI Console must never parse stored
+        # text as styling — the id cells are sink-gated but brackets
+        # pass the gate, so all five cells escape uniformly.
         lines.append(
-            f"{_fmt_ts(r['ts']):<21} {r['run_id'][:22]:<22} {r['probe_id'][:26]:<26} "
-            f"{r['surface'][:14]:<14} {r['status'][:6]:<6} {lat:>10}  {detail}"
+            f"{_fmt_ts(r['ts']):<21} {rich_escape(r['run_id'][:22]):<22} "
+            f"{rich_escape(r['probe_id'][:26]):<26} {rich_escape(r['surface'][:14]):<14} "
+            f"{rich_escape(r['status'][:6]):<6} {lat:>10}  {rich_escape(detail)}"
         )
     return "\n".join(lines) + "\n"
