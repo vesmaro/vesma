@@ -755,9 +755,7 @@ class TestPartiality:
         executed = outcome.partial["executed"]
         assert executed == [{"verb": "vesma_stats", "ok": True, "cached": False}]
 
-
-# ── M6: the corridor autostop (policy, NOT the kill switch) ───────────────────
-
+    # ── M6: the corridor autostop (policy, NOT the kill switch) ───────────────────
 
     def test_janitor_journals_reap_age_meta(self, tmp_path: Path) -> None:
         """Card 62135d75: reaped events carry the victim's age — ops can
