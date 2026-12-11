@@ -1004,6 +1004,62 @@ vesma doctor --json
 
 ---
 
+## `health`
+
+Functional health probes over Vesma's surfaces — does the product's functionality actually WORK right now: memory write/search roundtrip, CCR compress/retrieve, the assemble/usage loop, code-graph status, recall recency, service transport, hooks wiring. The contrast to keep in mind: [`doctor`](#doctor) answers "is the INSTALLATION intact"; `vesma health check` answers "does the product's functionality actually work".
+
+```text
+vesma health [OPTIONS]          # the same pass as `vesma health check`
+vesma health check [OPTIONS]
+vesma health trends [OPTIONS]
+```
+
+| Option (`check`) | Default | Description |
+|--------|---------|-------------|
+| `--json` | `false` | Emit the pinned `vesma.health.v1` JSON object instead of the text table (pure payload on stdout; notices on stderr). |
+| `--probe ID` | all | Run only these registry probes (repeatable; registry order preserved). An unknown id is a usage error (exit 2), never a silently-dropped probe. |
+| `--deep` | `false` | Enable the heavier optional probe variants (larger synthetic payloads, wider search windows). |
+| `--store/--no-store` | `--store` | Persist this run into the metrics history store (the same metrics sidecar; master switch: `health_check.store_history`); `--no-store` skips the write for this run only. |
+| `--snapshot` | `false` | Write ONE bounded memory card summarizing this run (config default: `health_check.snapshot_to_memory`). |
+| `-c, --config PATH` | — | Path to config.yaml. |
+
+| Option (`trends`) | Default | Description |
+|--------|---------|-------------|
+| `--out PATH` | stdout | Write the self-contained offline HTML trend report (inline CSS/SVG sparklines, status strip, data table; renders with zero network) to PATH instead of the text table. |
+| `--last N` | `100` | Render the N most recent probe rows (newest first; clamped to the store's 1..1000 window). |
+| `-c, --config PATH` | — | Path to config.yaml. |
+
+Exit codes (`check`): `0` = no FAIL (WARN/SKIP allowed), `1` = one or more probes FAILed, `2` = config/usage error (disabled surface, unknown `--probe` id, invalid config). Exit codes (`trends`): `0` = history rendered or honestly empty, `2` = config/usage error.
+
+Probes: `store_roundtrip` (memory: write a nonce-tagged probe row, find it by search, delete it), `compress_retrieve` (CCR: roundtrip plus both strict negatives), `assemble_usage` (a `metrics_id` is issued and an empty-touched `usage_report` is accepted), `graph_status` (read-only registered-graphs status — never a reindex), `recall_recency` (records the top hit's age; warns on a staleness inversion; never FAILs), `transport` (local service reachability; SKIP when no supervisor is running), `hooks_wiring` (informational). A surface that is not configured in this installation SKIPs; FAIL means configured but broken.
+
+> Runs with history on land per-probe rows into the same metrics sidecar the vitals plane uses; `vesma health trends --out health.html` renders the accumulated picture. `trends` only reads — it never runs probes and is not gated by `health_check.enabled`.
+
+### Examples
+
+```bash
+vesma health check                                # full pass, text report
+vesma health check --json                         # scripted pass, pinned schema
+vesma health check --probe compress_retrieve --probe graph_status
+vesma health check --snapshot                     # + one memory summary card
+vesma health trends --out health.html --last 200  # offline HTML over the history
+```
+
+Config knobs (`config.yaml`):
+
+```yaml
+health_check:
+  enabled: true            # false = the whole surface refuses with exit 2
+  store_history: true      # persist runs into the metrics sidecar
+  snapshot_to_memory: false
+  snapshot_project: vesma
+  timeout_s: 10.0
+  probes:
+    transport: false       # per-probe toggle; unknown ids fail config load loudly
+```
+
+---
+
 ## `integration memory`
 
 The memory-switch status report (ADR-0034, MS-0) under its canonical home since CLI topology v2 — the harness layer belongs to the `integration` domain. Read-only per-harness memory-attachment report: never writes, never touches the network; MCP configs are read to enumerate server KEYS only (never env values or command lines), and store markers are reported as existence + mtime. The diagnostic for "which memory engine is my agent actually on?".
