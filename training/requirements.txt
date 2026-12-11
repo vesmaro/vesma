@@ -6,7 +6,7 @@
 torch>=2.2
 transformers>=4.40
 sentence-transformers>=3.0
-numpy>=1.26
+numpy>=2.5.5
 onnx>=1.16
 onnxruntime>=1.18
 tokenizers>=0.19
