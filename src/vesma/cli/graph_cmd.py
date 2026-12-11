@@ -23,6 +23,7 @@ like the MCP surface. A service refusal prints its reason and exits 1
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Annotated, Any
 
@@ -251,20 +252,21 @@ def grant_cmd(
     trade-off: the service user can read world-readable files under your
     home; private files (0600/0700) stay private.
     """
-    from vesma.codegraph.acl_grant import GrantError, grant_zones
+    from vesma.codegraph.acl_grant import GrantError, _zone_key, grant_zones
 
     try:
         rows = grant_zones(roots, service_user=service_user, dry_run=dry_run)
     except GrantError as exc:
         _refused(exc)
-    console.print("zones: " + ", ".join(roots))
+    canonical = [_zone_key(root) for root in roots]
+    console.print("zones (as granted, canonical): " + ", ".join(canonical))
     for row in rows:
         console.print(f"  {row['action']:<28} {row['spec']:<12} {row['path']}")
     console.print(
         "[dim]note: the service user can now read world-readable files under your home; "
         "private files (0600/0700) stay private[/dim]"
     )
-    console.print(f"[dim]revert: vesma graph revoke {' '.join(roots)}[/dim]")
+    console.print(f"[dim]revert: vesma graph revoke {' '.join(canonical)}[/dim]")
 
 
 @graph_app.command(name="revoke")
@@ -290,16 +292,69 @@ def revoke_cmd(
     The removal spec is name-only (the permission triad is an invalid
     ``setfacl -x`` argument); removal goes through ``distrobox-host-exec``
     inside a container, exactly like the grant."""
-    from vesma.codegraph.acl_grant import GrantError, revoke_zones
+    from vesma.codegraph.acl_grant import GrantError, _zone_key, revoke_zones
 
     try:
         rows, remaining = revoke_zones(roots, service_user=service_user, dry_run=dry_run)
     except GrantError as exc:
         _refused(exc)
-    console.print("zones: " + ", ".join(roots))
+    canonical = [_zone_key(root) for root in roots]
+    console.print("zones (as revoked, canonical): " + ", ".join(canonical))
     for row in rows:
         console.print(f"  {row['action']:<28} {row['spec']:<12} {row['path']}")
     if remaining:
         console.print(f"[dim]still granted: {', '.join(remaining)}[/dim]")
     else:
         console.print("[dim]no zones left granted for this service user[/dim]")
+
+
+grants_app = typer.Typer(
+    context_settings={"help_option_names": ["-h", "--help"]},
+    help=(
+        "Inspect the grants issued to the graph service user.\n\n"
+        "The journal (~/.config/vesma/graph-grants.json) lives on the HOST home — "
+        "one ledger shared by every box and the host. `grants list` verifies each "
+        "recorded zone LIVE with getfacl: granted, MISSING or drifted (the perms "
+        "changed by other means), and the home traverse keystone is reported "
+        "alongside. The transport is chosen per environment — the command works "
+        "natively on the host and inside distrobox alike."
+    ),
+)
+
+
+@grants_app.command(name="list")
+def grants_list_cmd(
+    service_user: Annotated[
+        str, typer.Option("--service-user", help="The system user the vesma service runs as.")
+    ] = "vesma",
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Emit the grants state as JSON (for scripting).")
+    ] = False,
+    config: str = ConfigOption,
+) -> None:
+    """Show every issued grant as it stands NOW (owner directive
+    2026-12-11: «просматривать, какие доступы выданы»).
+
+    The journal records what was granted; getfacl verifies what still IS:
+    each zone is reported ``granted``, ``MISSING`` or ``drifted`` (the
+    perms changed by other means), and the home traverse keystone is
+    reported alongside. Works natively on the host and inside distrobox
+    (the transport is chosen per environment)."""
+    from vesma.codegraph.acl_grant import list_grants
+
+    result = list_grants(service_user=service_user)
+    if json_output:
+        console.print_json(json.dumps(result))
+        return
+    console.print(f"service user: {service_user} (uid {result['uid']})")
+    home_row = result["home"]
+    console.print(f"  {home_row['state']:<28} {home_row['spec']:<12} {home_row['path']}")
+    zones = result["zones"]
+    if not zones:
+        console.print("[dim]no zones recorded in the grants journal[/dim]")
+        return
+    for row in zones:
+        console.print(f"  {row['state']:<28} {row['spec']:<12} {row['path']}")
+
+
+graph_app.add_typer(grants_app, name="grants")

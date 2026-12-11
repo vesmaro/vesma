@@ -183,13 +183,28 @@ class TestExecutor:
 
 
 def test_in_container_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Card 3eb53a62 wave (owner report 2026-12-11): ``/run/host/etc/passwd``
+    alone is NOT container evidence — an OSTree host carries ``/run/host``
+    too, and the 6.19.0 host misfire ran ``distrobox-host-exec`` ON the
+    host because of it. Evidence = env markers + container marker files."""
+    # An OSTree host: /run/host/etc/passwd exists, no env, no markers.
     monkeypatch.setattr(
         "vesma.codegraph.acl_grant.os.path.exists", lambda p: p == "/run/host/etc/passwd"
     )
-    assert in_container() is True
-    monkeypatch.setattr("vesma.codegraph.acl_grant.os.path.exists", lambda p: False)
-    monkeypatch.delenv("DISTROBOX_ENTER_PATH", raising=False)
+    for var in ("DISTROBOX_ENTER_PATH", "DISTROBOX_ENTER_ENV", "CONTAINER_ID"):
+        monkeypatch.delenv(var, raising=False)
     assert in_container() is False
+
+    # A distrobox: the env marker decides, whatever /run/host says.
+    monkeypatch.setenv("DISTROBOX_ENTER_PATH", "/x")
+    assert in_container() is True
+    monkeypatch.delenv("DISTROBOX_ENTER_PATH", raising=False)
+
+    # A plain container: the marker files decide.
+    monkeypatch.setattr(
+        "vesma.codegraph.acl_grant.os.path.exists", lambda p: p == "/run/.containerenv"
+    )
+    assert in_container() is True
 
 
 class TestZoneModel:
