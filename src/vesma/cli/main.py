@@ -2458,6 +2458,30 @@ def mcp_server_cmd(config: str = ConfigOption) -> None:
     asyncio.run(mcp_main())
 
 
+# ── mcp-bridge ────────────────────────────────────────────────────────────────
+
+
+@app.command(name="mcp-bridge")
+def mcp_bridge_cmd(config: str = ConfigOption) -> None:
+    """Run the stdio<->HTTP MCP bridge (the plugin connector's front).
+
+    A thin identity carrier between a command-based MCP entry (the hub
+    plugin's vesma-connector.sh shim — but also any manual stdio entry) and
+    the canon HTTP injector plane: every MCP request the harness sends over
+    stdio is forwarded to the configured streamable-HTTP upstream
+    (VESMA_URL, default http://127.0.0.1:8789/mcp/) and the answer is
+    relayed back untouched — no auth of its own, no body mutation,
+    loopback-only target guard (the mcp_front discipline). The harness
+    token rides the VESMA_TOKEN env or VESMA_TOKEN_FILE (a VESMA_TOKEN=
+    line); never argv, never a file this command writes.
+    """
+    from vesma.mcp_bridge import main as bridge_main
+
+    settings = load_settings_or_exit(config)
+    setup_logging(settings, verbose=_verbose)
+    bridge_main()
+
+
 # ── migrate (M13) ──────────────────────────────────────────────────────────────
 # Subcommand tree:
 #   vesma migrate from-ai-brain   — migrate ai-brain data to Vesma format
