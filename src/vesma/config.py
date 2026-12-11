@@ -238,6 +238,11 @@ class LoggingConfig(BaseModel):
 
     Set ``log_file`` to an empty path (``Path("")``) to disable file logging
     and emit to stderr only.
+
+    ADR-0054 additions: the component level map (validated fail-fast),
+    the age-based retention knob (hard ceiling = the metrics TTL), the
+    hooks-ledger registry for the consolidated viewer, the JSON line
+    opt-in, and the masking knob (default-on).
     """
 
     level: str = "INFO"  # DEBUG | INFO | WARNING | ERROR
@@ -245,7 +250,21 @@ class LoggingConfig(BaseModel):
     max_file_size_mb: int = Field(default=10, ge=1, le=1024)
     backup_count: int = Field(default=3, ge=0, le=100)
     format: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-    date_format: str = "%Y-%m-%d %H:%M:%S"
+    date_format: str = "%Y-%m-%dT%H:%M:%S%z"  # UTC-shaped RFC3339 prefix
+    # ── ADR-0054 ────────────────────────────────────────────────────────
+    # Per-component levels: ``vesma.*`` namespaces are lazily validated
+    # (syntax + level), third-party names outside the allowlist warn.
+    components: dict[str, str] = Field(default_factory=dict)
+    # Age-based retention for ROTATED files; 0 disables; ceiling = the
+    # metrics TTL (ADR-0026) — one family of numbers at the ceiling.
+    retention_days: int = Field(default=14, ge=0, le=90)
+    # Hooks-ledger paths for `vesma service logs --source=hooks` (Q7 e).
+    hooks_ledgers: list[str] = Field(default_factory=list)
+    # Log line format: human text (default) or structured JSON opt-in.
+    format_kind: Literal["text", "json"] = "text"
+    # The masking choke — default-on; a benchmark breach may disable it
+    # temporarily (documented escape hatch, not a secret-gigiena change).
+    masking_enabled: bool = True
 
 
 class EmbeddingConfig(BaseModel):

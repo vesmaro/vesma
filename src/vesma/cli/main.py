@@ -2046,7 +2046,12 @@ def serve(
     if log_file is not None:
         settings.logging.log_file = log_file
         settings.resolve_paths()
-    setup_logging(settings, verbose=_verbose)
+    setup_logging(settings, verbose=_verbose, console_mode="auto")
+    # ADR-0054 node 2: the retention sweep runs at service start, then
+    # every 24h (daemon thread; the CLI never sweeps).
+    from vesma.logging_setup import start_retention_loop
+
+    start_retention_loop(settings)
     # Issue #445 — one INFO line when a newer release exists. Synchronous
     # by design: cache-first (24h sidecar), 3s HTTP cap, never raises.
     from vesma.updates import log_update_if_available

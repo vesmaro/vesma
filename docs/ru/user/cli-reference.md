@@ -1110,7 +1110,7 @@ vesma integration memory
 | Правило | Поведение |
 |---------|-----------|
 | `NAME` xor `--all` | Укажите что-то одно — оба вместе это отказ (exit 1) |
-| Голые вызовы никогда не делают массовых мутаций | `start` / `stop` / `restart` / `update` без цели громко отказывают со списком компонентов и подсказкой `--all`; голый `components install` показывает устанавливаемое и ничего не меняет (exit 0); голый `service logs` — ошибка использования (exit 2) |
+| Голые вызовы никогда не делают массовых мутаций | `start` / `stop` / `restart` / `update` без цели громко отказывают со списком компонентов и подсказкой `--all`; голый `components install` показывает устанавливаемое и ничего не меняет (exit 0); голый `service logs` читает консолидированные источники (ADR-0054 — read-only, exit 0; неизвестный `--source` — ошибка использования, exit 2) |
 | Коды выхода | `0` успех (включая информационные списки) · `1` отказ (неизвестный компонент, нет цели, супервизор недоступен) · `2` ошибка использования |
 | Оффлайн-реестр | `components status` / `components configs` читают состояние с диска и отвечают даже при выключенном супервизоре; live-колонка честно пишет «unknown» вместо падения всей команды |
 
@@ -1460,7 +1460,7 @@ vesma service health [component] [--socket PATH]
 vesma service start {component} | --all [--socket PATH]
 vesma service stop {component} | --all [--force] [--socket PATH]
 vesma service restart {component} | --all [--socket PATH]
-vesma service logs {component} [--follow] [--tail N] [--socket PATH]
+vesma service logs {component} | [--source core|journal|hooks|all] [--since DATE] [--follow] [--tail N] [--socket PATH]
 vesma service run [--socket PATH] [--config PATH]
 ```
 
@@ -1473,8 +1473,8 @@ vesma service run [--socket PATH] [--config PATH]
 | `start {component} \| --all` | Запустить компонент (идемпотентно) — или все установленные в порядке зависимостей (топо). |
 | `stop {component} \| --all` | Остановить (идемпотентно), `--force` — жёсткое убийство; `--all` — в ОБРАТНОМ порядке зависимостей. |
 | `restart {component} \| --all` | Перезапустить (по контракту НЕ идемпотентно) — `--all` в порядке зависимостей. |
-| `logs {component}` | Последние строки лога компонента (Text-safe рендеринг); `--follow` — поток. Канонический домен логов компонента с topology v2. |
-| `run` | Запустить службу в foreground: супервизор + control-сокет + in-process core. |
+| `logs` | Ring-buffer компонента через NAME; без NAME — консолидированные источники `--source core\|journal\|hooks\|all` (дефолт all: merge по ts, теги источников; каждая строка маскируется; пустой результат называет источники). Полный гайд: [logging.md](logging.md). |
+| `run` | Запустить службу в foreground: супервизор + control-сокет + in-process core (консоль замолкает при non-TTY stderr — лог ядра живёт в файле). |
 
 ### `service install`
 

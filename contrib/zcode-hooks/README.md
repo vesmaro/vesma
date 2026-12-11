@@ -41,6 +41,15 @@ Hard properties of both scripts (pinned by `tests/test_zcode_hook_assets.py`):
   optionally logs content-free failure lines (`VESMA_TURN_USAGE_LOG`);
 - **no secrets** — the Bearer token is read per call from the canonical
   ADR-0052 file (0600), never logged, never stored;
+- **emit-only citizens of the log architecture** (ADR-0054, Q7): the
+  scripts write the same line format into their tmpfs ledgers, never read
+  config or loggers; durability goes ONLY through `POST /signals` into the
+  service log (tmpfs is ephemeral by nature); the ledger paths live in
+  `logging.hooks_ledgers` (the consolidated viewer reads the registry, not
+  hardcoded paths); content-free failure lines (exception name only, no
+  URL/endpoint/response) are a NORM of the contract; ledger content never
+  enters prompts or URLs; a ledger is untrusted-append, not a security
+  boundary;
 - **idempotent** — the sender keeps a per-session tmpfs ledger of sent turn
   ids (server money-plane dedup is real, but the coverage INSERT is not —
   client-side dedup is what keeps `codemode_coverage` dup-free);

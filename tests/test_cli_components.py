@@ -401,13 +401,27 @@ class TestLifecycleBulk:
 
 
 class TestLogs:
-    def test_bare_is_a_click_usage_error(self, components_home: Path) -> None:
-        """`vesma service logs` keeps its component argument REQUIRED — bare
-        invocation stays the parser's usage error (exit 2), unchanged by the
-        topology v2 wave."""
+    def test_bare_invocation_reads_consolidated_sources(
+        self, components_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ADR-0054 node 1: bare `vesma service logs` (no NAME) reads the
+        consolidated sources (default --source=all) — the component-required
+        usage error is gone; an empty machine NAMES its sources (never
+        silence). The machine-level readers are stubbed: journald and the
+        tmpfs hook ledgers are real on this host and must not decide the
+        assertion."""
+        monkeypatch.setattr("vesma.cli.service._read_journal_source", lambda tail: [])
+        monkeypatch.setattr("vesma.cli.service._read_hooks_source", lambda settings, tail: [])
         result = runner.invoke(app, ["service", "logs"])
+        assert result.exit_code == 0, result.output
+        assert "no log lines available" in result.output
+        assert "checked:" in result.output
+
+    def test_unknown_source_is_a_usage_error(self, components_home: Path) -> None:
+        """A bogus --source is the parser's usage error (exit 2), loud."""
+        result = runner.invoke(app, ["service", "logs", "--source", "bogus"])
         assert result.exit_code == 2, result.output
-        assert "Missing argument" in result.output
+        assert "unknown --source" in result.output
 
     def test_empty_output_is_explicit(
         self, components_home: Path, monkeypatch: pytest.MonkeyPatch
