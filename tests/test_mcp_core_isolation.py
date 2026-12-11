@@ -32,7 +32,10 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parent.parent / "src" / "vesma"
 #: Force-included into the wheel OUTSIDE src/ (vesma/_zcode_hooks/).
 HOOKS = Path(__file__).resolve().parent.parent / "contrib" / "zcode-hooks"
-ALLOWED_FILES = {"mcp_server.py"}
+#: mcp_bridge.py joins the allow-list (one-organism wave, 2026-12-11): a
+#: transport module like mcp_server — the stdio<->HTTP bridge imports the
+#: SDK lazily inside its entry points, same ADR-0023 discipline.
+ALLOWED_FILES = {"mcp_server.py", "mcp_bridge.py"}
 
 
 def _mcp_import_files() -> list[str]:
