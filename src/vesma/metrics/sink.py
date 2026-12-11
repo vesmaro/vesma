@@ -58,6 +58,7 @@ from vesma.metrics.schema import (
     CODEMODE_COVERAGE_VERDICTS,
     CODEMODE_EVENT_KINDS,
     CODEMODE_RULE_NAMES,
+    HEALTH_CHECK_STATUSES,
     RETENTION_DAYS,
     SCHEMA_SQL,
     TABLE_NAMES,
@@ -73,6 +74,9 @@ from vesma.metrics.schema import (
 )
 from vesma.metrics.schema import (
     validate_codemode_meta as validate_codemode_meta,  # re-export: sink contract
+)
+from vesma.metrics.schema import (
+    validate_health_metrics as validate_health_metrics,  # re-export: sink contract
 )
 from vesma.metrics.schema import (
     validate_meta as validate_meta,  # re-export: part of the sink contract
@@ -1292,6 +1296,139 @@ class MetricsStore(VerbLedgerMixin):
         except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
             self._fail("channel_reconcile_window", exc)
             return {"n": 0, "transport_errors": 0, "m": 0, "max_seq": None, "reasons": reasons}
+
+    # ── Health-check wave (card 5a3651de, Leg B): the run history plane ───
+
+    def record_health_check_run(
+        self,
+        *,
+        run_id: str,
+        probe_id: str,
+        surface: str,
+        status: str,
+        latency_ms: float,
+        detail: str,
+        metrics: dict[str, Any] | None = None,
+    ) -> int | None:
+        """Record one probe result of one health-check run. Non-fatal; id or None.
+
+        The ``record_awareness_event`` discipline over the
+        ``health_check_runs`` table: ``status`` checked against the
+        born-final four-state enum BEFORE the write, correlation/surface
+        slugs shape-checked (short single-line strings), ``latency_ms``
+        a finite number >= 0, ``metrics`` through the structural
+        fail-closed gate
+        (:func:`vesma.metrics.schema.validate_health_metrics`) and
+        ``detail`` a single bounded line — a refused input logs a warning
+        and the WHOLE write is refused, never silently dropped, never
+        raised into the host (the guest contract: a broken history plane
+        must never break the health check itself).
+        """
+        try:
+            if status not in HEALTH_CHECK_STATUSES:
+                raise ValueError(f"health check status not allowed: {status!r}")
+            for name, sval in (
+                ("run_id", run_id),
+                ("probe_id", probe_id),
+                ("surface", surface),
+                ("detail", detail),
+            ):
+                if not isinstance(sval, str) or not sval or len(sval) > 256 or "\n" in sval:
+                    raise ValueError(f"{name} must be a non-empty single-line string")
+            if (
+                isinstance(latency_ms, bool)
+                or not isinstance(latency_ms, (int, float))
+                or not math.isfinite(float(latency_ms))
+                or latency_ms < 0
+            ):
+                raise ValueError(f"latency_ms must be a finite number >= 0, got {latency_ms!r}")
+            clean_metrics = validate_health_metrics(metrics)
+            if clean_metrics is None:
+                raise ValueError("metrics refused by the health-check structural gate")
+            conn = self._conn()
+            if conn is None:
+                return None
+            cur = conn.execute(
+                "INSERT INTO health_check_runs (ts, run_id, probe_id, surface, status,"
+                " latency_ms, metrics_json, detail) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    datetime.now(UTC).timestamp(),
+                    run_id,
+                    probe_id,
+                    surface,
+                    status,
+                    float(latency_ms),
+                    None if not clean_metrics else json.dumps(clean_metrics, separators=(",", ":")),
+                    detail,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+        except (sqlite3.Error, ValueError, TypeError, AttributeError, OSError) as exc:
+            self._fail("record_health_check_run", exc)
+            conn = getattr(self._local, "conn", None)
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.rollback()
+            return None
+
+    def health_check_history(
+        self, limit: int = 200, probe_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Read the newest health-check probe rows, newest first.
+
+        Returns up to ``limit`` (clamped to ``[1, 1000]``) dicts with keys
+        ``ts`` (epoch seconds UTC), ``run_id``, ``probe_id``, ``surface``,
+        ``status``, ``latency_ms``, ``metrics`` (the parsed
+        ``metrics_json`` — a corrupt payload degrades that row's map to
+        ``{}``, the row itself survives) and ``detail``. ``probe_id``
+        optionally narrows the reader to one probe's history. Read-only;
+        every failure degrades to an empty list — trends rendering must
+        never break because the sidecar is unavailable.
+        """
+        try:
+            conn = self._conn()
+            if conn is None:
+                return []
+            limit = max(1, min(int(limit), 1000))
+            if probe_id is not None:
+                rows = conn.execute(
+                    "SELECT ts, run_id, probe_id, surface, status, latency_ms,"
+                    " metrics_json, detail FROM health_check_runs WHERE probe_id = ?"
+                    " ORDER BY ts DESC, id DESC LIMIT ?",
+                    (probe_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT ts, run_id, probe_id, surface, status, latency_ms,"
+                    " metrics_json, detail FROM health_check_runs"
+                    " ORDER BY ts DESC, id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                try:
+                    metrics = json.loads(row[6]) if row[6] else {}
+                    if not isinstance(metrics, dict):
+                        metrics = {}
+                except ValueError:
+                    metrics = {}
+                out.append(
+                    {
+                        "ts": float(row[0]),
+                        "run_id": str(row[1]),
+                        "probe_id": str(row[2]),
+                        "surface": str(row[3]),
+                        "status": str(row[4]),
+                        "latency_ms": float(row[5]),
+                        "metrics": metrics,
+                        "detail": str(row[7] or ""),
+                    }
+                )
+            return out
+        except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
+            self._fail("health_check_history", exc)
+            return []
 
     # ── Retention (C4: nightly DELETE + VACUUM; refusal to run = alert) ──
 
