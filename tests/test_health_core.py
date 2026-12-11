@@ -332,6 +332,36 @@ class TestRunner:
         assert skipped.latency_ms == 0.0
         assert skipped.metrics == {}
 
+    def test_explicit_selection_all_toggled_off_is_ordered_skip_rows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The explicit-subset boundary: EVERY requested id toggled off →
+        each requested id answers as a SKIP row in registry order with
+        the exact toggle detail, NO manager is built (nothing runs —
+        pinned by counting ``_manager_for`` calls), and the report is
+        non-empty (the downstream "no probes ran" honesty never fires)."""
+        settings = _runner_settings(tmp_path, probes={s.id: False for s in PROBES})
+        calls = {"manager_for": 0}
+
+        def counting_manager_for(_settings: object) -> _FakeMgr:
+            calls["manager_for"] += 1
+            return _FakeMgr()
+
+        monkeypatch.setattr(runner_mod, "_manager_for", counting_manager_for)
+        report = runner_mod.run_probes(
+            settings,
+            probe_ids=["hooks_wiring", "store_roundtrip", "transport"],
+        )
+        assert [r.probe_id for r in report.results] == [
+            "store_roundtrip",
+            "transport",
+            "hooks_wiring",
+        ]
+        assert all(r.status is ProbeStatus.SKIP for r in report.results)
+        assert all(r.detail == "disabled by health_check.probes toggle" for r in report.results)
+        assert report.summary == {"ok": 0, "warn": 0, "fail": 0, "skip": 3}
+        assert calls["manager_for"] == 0
+
     def test_default_run_covers_registry_in_order(self, tmp_path: Path) -> None:
         """run_probes without probe_ids covers EVERY registry probe, in
         registry order — presence+order is the contract (statuses vary:
@@ -359,6 +389,12 @@ class TestRunner:
     def test_project_tag_defaults_to_config_snapshot_project(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """project_tag falls back to ``health_check.snapshot_project``.
+
+        A NON-default slug pins the flow-through: asserting against the
+        default "vesma" would false-pass a runner hardcoding the same
+        literal.
+        """
         captured: dict[str, object] = {}
 
         def fake_probe(_mgr: object, **kwargs: object) -> ProbeResult:
@@ -373,9 +409,9 @@ class TestRunner:
             )
 
         monkeypatch.setitem(PROBE_FUNCS, "store_roundtrip", fake_probe)
-        settings = _runner_settings(tmp_path)
+        settings = _runner_settings(tmp_path, snapshot_project="custom")
         runner_mod.run_probes(settings, probe_ids=["store_roundtrip"], _manager=_FakeMgr())  # type: ignore[arg-type]
-        assert captured["project_tag"] == settings.health_check.snapshot_project == "vesma"
+        assert captured["project_tag"] == settings.health_check.snapshot_project == "custom"
 
     def test_disabled_surface_yields_empty_report(self, tmp_path: Path) -> None:
         settings = _runner_settings(tmp_path, enabled=False)

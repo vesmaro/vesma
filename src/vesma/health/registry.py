@@ -37,23 +37,6 @@ __all__ = [
 ]
 
 
-#: The headline-metric preference per probe, carried ON the registry
-#: entry (single point of truth): both renderers (:mod:`vesma.health.report`
-#: text table, :mod:`vesma.health.snapshot` card) consume
-#: ``ProbeSpec.key_metrics`` — first PRESENT key wins, per probe result.
-#: The metrics themselves stay owned by the probes; this is display
-#: preference only.
-_PROBE_KEY_METRICS: dict[str, tuple[str, ...]] = {
-    "store_roundtrip": ("chars_written",),
-    "compress_retrieve": ("reduction_pct",),
-    "assemble_usage": ("blocks_included",),
-    "graph_status": ("fresh_pct", "projects"),
-    "recall_recency": ("top_age_days",),
-    "transport": ("api_port",),
-    "hooks_wiring": ("lifecycle_hooks",),
-}
-
-
 #: The audit/attribution agent slug every probe acts under (PG7-style
 #: attribution for the graph reads; the ``agent:`` tag on the probe's own
 #: memory row). A slug, not a secret.

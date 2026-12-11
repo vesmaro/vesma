@@ -71,7 +71,12 @@ def _key_metric(result: ProbeResult) -> str:
 
 
 def render_text(report: HealthReport) -> str:
-    """Plain fixed-width table (one row per probe) + the summary line."""
+    """Plain fixed-width table (one row per probe) + the summary line.
+
+    The DETAIL column is rich-markup-escaped: the CLI prints this table
+    through a markup-enabled Console, and a detail carrying a ``[...]``
+    sequence must not be parsed as markup.
+    """
     lines: list[str] = []
     header = f"{'PROBE':<20} {'SURFACE':<11} {'STATUS':<6} {'MS':>8}  KEY METRIC"
     lines.append(header)
@@ -79,6 +84,12 @@ def render_text(report: HealthReport) -> str:
     for r in report.results:
         mark = _STATUS_MARKS[r.status.value]
         detail = r.detail if len(r.detail) <= 72 else r.detail[:69] + "…"
+        # Rich markup escape, DETAIL column only (every other column is
+        # registry-controlled — ids, surfaces, metric keys): the CLI's
+        # Console has markup enabled, so a hostile ``[``-sequence in the
+        # detail would raise a MarkupError mid-report or spoof styling.
+        # Truncate first so the bound never cuts an escape pair in half.
+        detail = detail.replace("[", "\\[")
         row = f"{r.probe_id:<20} {r.surface:<11} {mark:<6} {r.latency_ms:>8.1f}  {_key_metric(r)}"
         lines.append(row)
         lines.append(f"{'':<20} {'':<11} {'':<6} {'':>8}  {detail}")

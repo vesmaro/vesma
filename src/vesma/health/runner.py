@@ -91,13 +91,21 @@ def _run_one(
         )
     except Exception as exc:
         logger.warning("health probe %s raised: %s", probe_id, exc, exc_info=True)
+        # Bound and sanitize at the SOURCE (the trends-store idiom):
+        # control characters become spaces and the detail stays under
+        # the sink's 256-char gate — an over-long crash row would be
+        # silently dropped from trends history. The exception TYPE name
+        # leads the string and always survives the bound; the message
+        # may carry config paths, never secret material.
+        crash = f"probe crashed: {type(exc).__name__}: {exc}"
+        detail = "".join(c if c.isprintable() else " " for c in crash)[:200]
         return ProbeResult(
             probe_id=probe_id,
             surface=spec.surface,
             status=ProbeStatus.FAIL,
             latency_ms=round((time.monotonic() - t0) * 1000, 2),
             metrics={},
-            detail=f"probe crashed: {type(exc).__name__}: {exc}",
+            detail=detail,
         )
     finally:
         # Do NOT join a hung probe thread (shutdown(wait=False)): the

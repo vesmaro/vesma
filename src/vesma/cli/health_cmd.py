@@ -205,6 +205,12 @@ def _run_check(
         code = report_exit_code(report)
         if code != 0:
             console.print("[red]✗ One or more probes failed — see above.[/red]")
+        elif report.results and report.summary["skip"] == len(report.results):
+            # Everything answered SKIP (e.g. every explicitly requested
+            # probe is toggled off on this installation): the green
+            # "All probes passed" would be the green lie again — say
+            # what actually happened. Exit code stays 0 (no FAIL).
+            console.print("no FAIL — all probes skipped (not run on this installation)")
         elif report.results:
             console.print("[green]All probes passed (warnings/skips allowed).[/green]")
     raise typer.Exit(report_exit_code(report))

@@ -428,6 +428,17 @@ def test_all_toggled_off_bare_check_is_honest(patched_runner) -> None:
     assert "no probes ran" in result.stderr
 
 
+def test_all_skip_report_is_not_a_green_pass(patched_runner) -> None:
+    """A NON-empty report where every probe answered SKIP (an explicit
+    selection fully toggled off) still exits 0, but the green "All
+    probes passed" line is replaced by the honest all-skipped note."""
+    patched_runner["set"](_report([ProbeStatus.SKIP]))
+    result = runner.invoke(app, ["health", "check", "--no-store"])
+    assert result.exit_code == 0
+    assert "All probes passed" not in result.output
+    assert "no FAIL — all probes skipped (not run on this installation)" in result.output
+
+
 def test_snapshot_config_default_writes_the_card(
     patched_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
