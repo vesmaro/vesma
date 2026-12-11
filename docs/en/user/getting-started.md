@@ -310,6 +310,13 @@ Three subcommands:
 > **Legacy spelling.** The old `vesma doctor --fix` flag is still accepted but prints a
 > deprecation hint — since 5.6.2 the canon is `vesma doctor fix` (a subcommand).
 
+The full developer gate (contributors only): clone the repository,
+`uv sync --extra dev`, then `make verify` — ruff + mypy `--strict` +
+bandit + pip-audit + the test suite. If `pip-audit` complains about a pinned CVE,
+see the [dependency update runbook](../admin/runbooks/dependency-updates.md).
+
+---
+
 ## Health check
 
 Where `vesma doctor` answers "is the installation intact", `vesma health check`
@@ -319,11 +326,6 @@ transport, hooks wiring) with a text or JSON report and exit codes 0/1/2. Every
 run with history on writes into the metrics sidecar; `vesma health trends --out
 health.html` renders the accumulated picture as a self-contained offline HTML
 page. Details in the [CLI reference](cli-reference.md#health).
-
-The full developer gate (contributors only): clone the repository,
-`uv sync --extra dev`, then `make verify` — ruff + mypy `--strict` +
-bandit + pip-audit + the test suite. If `pip-audit` complains about a pinned CVE,
-see the [dependency update runbook](../admin/runbooks/dependency-updates.md).
 
 ---
 

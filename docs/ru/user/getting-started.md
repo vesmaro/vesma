@@ -310,6 +310,13 @@ vesma doctor
 > **Легаси-написание.** Старый флаг `vesma doctor --fix` ещё принимается, но печатает
 > подсказку deprecation — канон с 5.6.2: `vesma doctor fix` (подкоманда).
 
+Полный девелоперский гейт (только для контрибьюторов): клонируйте репозиторий,
+`uv sync --extra dev`, затем `make verify` — ruff + mypy `--strict` +
+bandit + pip-audit + набор тестов. Если `pip-audit` жалуется на закреплённую CVE,
+см. [ранбук по обновлению зависимостей](../admin/runbooks/dependency-updates.md).
+
+---
+
 ## Health check
 
 Если `vesma doctor` отвечает на вопрос «цела ли установка», то `vesma health check`
@@ -319,11 +326,6 @@ compress/retrieve, assemble/usage, статус графов, свежесть r
 историей пишет в metrics sidecar; `vesma health trends --out health.html`
 отрисовывает накопленные тренды в автономный офлайн HTML. Подробности — в
 [CLI-справочнике](cli-reference.md#health).
-
-Полный девелоперский гейт (только для контрибьюторов): клонируйте репозиторий,
-`uv sync --extra dev`, затем `make verify` — ruff + mypy `--strict` +
-bandit + pip-audit + набор тестов. Если `pip-audit` жалуется на закреплённую CVE,
-см. [ранбук по обновлению зависимостей](../admin/runbooks/dependency-updates.md).
 
 ---
 

@@ -16,6 +16,7 @@ For a step-by-step first run, see [getting-started.md](getting-started.md). For 
 
 ```text
 vesma [GLOBAL-OPTIONS] SUBCOMMAND [SUBCOMMAND-OPTIONS] [ARGS]
+# options go AFTER the subcommand word (before it they are ignored)
 ```
 
 | Subcommand | Purpose |
