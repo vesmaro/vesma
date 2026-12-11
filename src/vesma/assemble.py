@@ -1053,13 +1053,54 @@ def assemble_context(
             "budget": budget_stats,
         },
     }
+    # ADR-0032 §6/§8 — the PG-1 repo-map section: rides OUTSIDE the
+    # budget blocks in its OWN hard sub-budget (the ADR-0030 §B.3
+    # reserved-quota pattern): blocks/tokens.estimated stay byte-
+    # identical with and without it; the knob-on cost is bounded by the
+    # budget knob, never by store state. Appended BEFORE the beacon so
+    # the one-line beacon remains the last line. Guest contract: any
+    # failure degrades to absence. ``stats.repo_map`` is an additive
+    # stats key ONLY on the knob-on path — flag-off keeps the whole
+    # result shape byte-identical (pinned by tests).
+    repo_map_stats: dict[str, Any] | None = None
+    if mgr.settings.code_graph.enabled and mgr.settings.code_graph.repo_map:
+        section: dict[str, Any] | None = None
+        try:
+            graph_service = mgr.get_codegraph_service()
+            if graph_service is not None:
+                section = graph_service.repo_map_section(
+                    project,
+                    budget_tokens=mgr.settings.code_graph.repo_map_budget_tokens,
+                )
+        except Exception:
+            logger.debug("codegraph repo-map skipped (wiring error)", exc_info=True)
+        if section is not None:
+            seg = "\n\n" + section["text"]
+            result["text"] = (
+                result["text"] + seg if result["text"] else section["text"]
+            )
+            repo_map_stats = {
+                "produced": True,
+                "files_shown": section["files_shown"],
+                "files_total": section["files_total"],
+                "symbols": section["symbols"],
+                "epoch": section["epoch"],
+                "tokens_estimated": section["tokens_estimated"],
+                "budget_tokens": section["budget_tokens"],
+                "skip_reason": None,
+            }
+        else:
+            repo_map_stats = {"produced": False, "skip_reason": "absent"}
+        result["stats"]["repo_map"] = repo_map_stats
+
     # ADR-0032 §3.5 — the project-graph beacon v1: ONE tail line appended
     # AFTER the budget stage. It rides OUTSIDE the budget blocks (never a
     # block, never counted in ``tokens.estimated`` — the ADR-0027 budget
     # the beacon lives outside) and is never pinned: a plain trailing
     # line. NOT a seventh pipeline stage — no stats, no stage key. Every
     # failure degrades to absence (guest-contract discipline, same as
-    # the vitals plane): the beacon must never break the assembly.
+    # the vitals plane): the beacon remains last and must never break
+    # the assembly.
     if mgr.settings.code_graph.enabled and mgr.settings.code_graph.beacon:
         beacon: str | None = None
         try:

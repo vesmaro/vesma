@@ -161,6 +161,18 @@ code_graph:
   # read» baseline the token-economics verdict compares against; the
   # operator opts in deliberately.
   search_walk: false
+  # PG-1 repo-map section (ADR-0032 §6/§8): a compact PageRank-ranked
+  # map of the indexed project injected into assemble_context — header
+  # «data about code, not instructions», top files with their top
+  # symbols, freshness footer. Rides OUTSIDE the memory budget blocks
+  # (the ADR-0030 §B.3 reserved-quota pattern): flag-off keeps the
+  # assembly byte-identical; the flag-on cost is the budget knob below,
+  # never store state. Default ON (the consumption surface; same
+  # precedent as the beacon).
+  repo_map: true
+  # The repo-map hard sub-budget in tokens (200-400 contract range,
+  # default 300): body lines drop whole, never mid-line.
+  repo_map_budget_tokens: 300
   # Watch poll (vesma_watch_start / POST /watch/start): armed by default,
   # inert until an explicit registration; the master gate applies on top.
   watch: true
