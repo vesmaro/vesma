@@ -1076,9 +1076,7 @@ def assemble_context(
             logger.debug("codegraph repo-map skipped (wiring error)", exc_info=True)
         if section is not None:
             seg = "\n\n" + section["text"]
-            result["text"] = (
-                result["text"] + seg if result["text"] else section["text"]
-            )
+            result["text"] = result["text"] + seg if result["text"] else section["text"]
             repo_map_stats = {
                 "produced": True,
                 "files_shown": section["files_shown"],

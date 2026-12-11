@@ -27,7 +27,7 @@ import getpass
 import json
 import logging
 import os
-import subprocess
+import subprocess  # nosec B404 - the ACL transport IS subprocess (host setfacl/getfacl), the documented design
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
@@ -190,7 +190,7 @@ def _run_setfacl(mode: str, plan: GrantPlan, *, dry_run: bool) -> list[dict[str,
             entry.path,
         ]
         try:
-            proc = subprocess.run(
+            proc = subprocess.run(  # nosec B603 - fixed-argv host transport, args built from operator CLI input
                 _host_argv(argv), capture_output=True, text=True, timeout=30, check=False
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -290,7 +290,7 @@ def _revoke_one(entry: AclEntry) -> None:
     # options (security spot-check 2026-12-11, card 991c7347).
     argv = ["setfacl", "-x", _removal_spec(entry.spec), "--", entry.path]
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # nosec B603 - fixed-argv host transport, args built from operator CLI input
             _host_argv(argv), capture_output=True, text=True, timeout=30, check=False
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -330,7 +330,7 @@ def list_grants(service_user: str = "vesma") -> GrantsReport:
     home = os.path.realpath(resolve_user_home())
 
     def _live_state(path: str, expected: str) -> GrantRow:
-        proc = subprocess.run(
+        proc = subprocess.run(  # nosec B603 - fixed-argv host transport, args built from operator CLI input
             _host_argv(["getfacl", "-p", path]),
             capture_output=True,
             text=True,

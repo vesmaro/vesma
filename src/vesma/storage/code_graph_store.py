@@ -736,14 +736,22 @@ class CodeGraphStore:
         if not paths:
             return {}
         degrees: dict[tuple[str, str], int] = {}
-        for join_col in ("from_id", "to_id"):
-            placeholders = ",".join("?" for _ in paths)
-            sql = (
-                "SELECT n.path AS p, n.name AS nm, COUNT(*) AS d "
-                "FROM project_edges e JOIN project_nodes n ON n.id = e." + join_col + " "
-                "WHERE n.project = ? AND n.path IN (" + placeholders + ") "
-                "GROUP BY n.path, n.name"
-            )
+        placeholders = ",".join("?" for _ in paths)
+        # Two FULL literal statements (B608: no string-built SQL — the only
+        # difference between the legs is the fixed join column).
+        sql_out = (
+            "SELECT n.path AS p, n.name AS nm, COUNT(*) AS d "
+            "FROM project_edges e JOIN project_nodes n ON n.id = e.from_id "
+            f"WHERE n.project = ? AND n.path IN ({placeholders}) "  # nosec B608 - interpolation carries only ? placeholders; values are parameter-bound
+            "GROUP BY n.path, n.name"
+        )
+        sql_in = (
+            "SELECT n.path AS p, n.name AS nm, COUNT(*) AS d "
+            "FROM project_edges e JOIN project_nodes n ON n.id = e.to_id "
+            f"WHERE n.project = ? AND n.path IN ({placeholders}) "  # nosec B608 - interpolation carries only ? placeholders; values are parameter-bound
+            "GROUP BY n.path, n.name"
+        )
+        for sql in (sql_out, sql_in):
             for row in self._conn().execute(sql, [project, *paths]).fetchall():
                 key = (str(row["p"]), str(row["nm"]))
                 degrees[key] = degrees.get(key, 0) + int(row["d"])

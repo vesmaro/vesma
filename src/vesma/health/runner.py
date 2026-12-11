@@ -201,7 +201,7 @@ def run_probes(
                     )
                 )
                 continue
-            assert mgr is not None  # runnable non-empty guarantees a manager
+            assert mgr is not None  # nosec B101 - runnable non-empty guarantees a manager (invariant, not validation)
             results.append(
                 _run_one(
                     probe_id,

@@ -79,7 +79,9 @@ def _spec(probe_id: str) -> ProbeSpec:
     from vesma.health.registry import get_probe_spec
 
     found = get_probe_spec(probe_id)
-    assert found is not None, f"probe {probe_id} missing from PROBES registry"
+    assert found is not None, (  # nosec B101 - invariant guard after the registry lookup, never user-reachable
+        f"probe {probe_id} missing from PROBES registry"
+    )
     return found
 
 

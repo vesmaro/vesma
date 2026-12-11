@@ -1112,12 +1112,8 @@ class CodeGraphService:
             total = report.total_files
             stale = len(report.changed_files)
             fresh = max(total - stale, 0)
-            adjacency = self._store.file_adjacency(
-                key, limit=repo_map_mod.MAX_ADJACENCY_PAIRS
-            )
-            chosen = repo_map_mod.rank_files(
-                adjacency, max_files=repo_map_mod.MAX_FILES_SHOWN
-            )
+            adjacency = self._store.file_adjacency(key, limit=repo_map_mod.MAX_ADJACENCY_PAIRS)
+            chosen = repo_map_mod.rank_files(adjacency, max_files=repo_map_mod.MAX_FILES_SHOWN)
             if not chosen:
                 return None  # empty adjacency — nothing to map honestly
             degrees = self._store.symbol_degrees(key, chosen)

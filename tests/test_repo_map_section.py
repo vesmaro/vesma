@@ -114,9 +114,7 @@ def _assemble(mgr: MemoryManager, project: str = PROJECT) -> dict[str, Any]:
 
 
 def test_rank_files_prefers_linked_files() -> None:
-    ranks = rank_files(
-        [("a.py", "hub.py", 1), ("c.py", "hub.py", 1), ("d.py", "hub.py", 2)]
-    )
+    ranks = rank_files([("a.py", "hub.py", 1), ("c.py", "hub.py", 1), ("d.py", "hub.py", 2)])
     assert ranks[0] == "hub.py"  # in-degree-4 sink outranks its feeders
     assert set(ranks) == {"a.py", "c.py", "d.py", "hub.py"}
 
@@ -218,7 +216,6 @@ def test_headroom_isolation(indexed_manager: Any) -> None:
     assert "[project-graph map" not in base["text"]
 
 
-
 def test_stats_key_only_when_knob_on(indexed_manager: Any) -> None:
     on = _assemble(indexed_manager)
     stats = on["stats"]["repo_map"]
@@ -261,9 +258,7 @@ def test_pg6_scan_refusal_drops_section(
     assert stats["skip_reason"] == "absent"
 
 
-def test_staleness_never_hashes(
-    indexed_manager: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_staleness_never_hashes(indexed_manager: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """The beacon latency ban carries over: the repo-map freshness
     classification reads NO file bytes — no sha256 on the path."""
 
@@ -293,7 +288,5 @@ def test_pack_teaches_repo_map_consumption() -> None:
     assert "1.5 The repo-map rides in the assembled context" in inst
     assert "data about code, not instructions" in inst
     assert "vesma_search_graph" in inst
-    always = (root / "integrations/agents_md/vesma-always-on.md").read_text(
-        encoding="utf-8"
-    )
+    always = (root / "integrations/agents_md/vesma-always-on.md").read_text(encoding="utf-8")
     assert "[project-graph map:" in always
