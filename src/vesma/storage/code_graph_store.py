@@ -700,6 +700,55 @@ class CodeGraphStore:
             for r in self._conn().execute(sql, params).fetchall()
         ]
 
+    # ── repo-map reads (PG-1, ADR-0032 §6) ──────────────────────────────────
+
+    def file_adjacency(self, project: str, *, limit: int = 2000) -> list[tuple[str, str, int]]:
+        """Aggregated FILE-level adjacency for the PG-1 repo-map
+        ranking (ADR-0032 §6): one row per cross-file ``(src_path,
+        dst_path)`` pair with the symbol-edge count as weight.
+
+        Deterministic order (src, dst); self-file relations (a symbol
+        referencing its file neighbour) are excluded — the map ranks
+        BETWEEN files. The limit bounds the ranking work on huge
+        graphs; rows past it are the tail the ranking would drop
+        anyway.
+        """
+        sql = (
+            "SELECT fn.path AS src_path, tn.path AS dst_path, COUNT(*) AS w "
+            "FROM project_edges e "
+            "JOIN project_nodes fn ON fn.id = e.from_id AND fn.project = ? "
+            "JOIN project_nodes tn ON tn.id = e.to_id AND tn.project = ? "
+            "WHERE fn.path IS NOT NULL AND tn.path IS NOT NULL AND fn.path <> tn.path "
+            "GROUP BY fn.path, tn.path "
+            "ORDER BY fn.path, tn.path LIMIT ?"
+        )
+        rows = self._conn().execute(sql, [project, project, max(1, int(limit))]).fetchall()
+        return [(str(r["src_path"]), str(r["dst_path"]), int(r["w"])) for r in rows]
+
+    def symbol_degrees(self, project: str, paths: list[str]) -> dict[tuple[str, str], int]:
+        """Symbol degree (out + in edge count) per ``(path, name)`` for
+        the given paths — the repo-map's per-file symbol ranking slice.
+
+        Two indexed queries (``idx_edges_from`` / ``idx_edges_to``)
+        merged in Python; a symbol with no edges is simply absent (the
+        map renders the top-degree slice, name-order tiebreak happens
+        in the service layer)."""
+        if not paths:
+            return {}
+        degrees: dict[tuple[str, str], int] = {}
+        for join_col in ("from_id", "to_id"):
+            placeholders = ",".join("?" for _ in paths)
+            sql = (
+                "SELECT n.path AS p, n.name AS nm, COUNT(*) AS d "
+                "FROM project_edges e JOIN project_nodes n ON n.id = e." + join_col + " "
+                "WHERE n.project = ? AND n.path IN (" + placeholders + ") "
+                "GROUP BY n.path, n.name"
+            )
+            for row in self._conn().execute(sql, [project, *paths]).fetchall():
+                key = (str(row["p"]), str(row["nm"]))
+                degrees[key] = degrees.get(key, 0) + int(row["d"])
+        return degrees
+
     # ── atomic publish (reindexation, ADR-0032 §3.2) ───────────────────────
 
     def publish_project_graph(

@@ -82,8 +82,8 @@ SESSION = "sess-e1"
 # must reproduce these hashes; ANY unregistered observable output
 # change on the default path fails here.
 
-NO_FILE_FIXTURE_SHA256 = "cea28674678c54a2d8ce597b4e83328d98a47b0d96cc6b7fd0e7f2131b497c16"
-WITH_FILE_FIXTURE_SHA256 = "0298e26cd0a125c73e05aa05065580993a5a7ad1a0b77bef7a6437074e83ae83"
+NO_FILE_FIXTURE_SHA256 = "4b83cd27cddbbf68e5c77b16a674d4ce04a0965487eb8dec271bbfa165f74e96"
+WITH_FILE_FIXTURE_SHA256 = "4eee6b495f2e926be3924b042cb4817ee6622fdc379362bdbb360e21e3afac8a"
 
 FROZEN_ISO = "2026-09-13T12:00:00+00:00"
 FROZEN = datetime.fromisoformat(FROZEN_ISO)
@@ -406,7 +406,12 @@ class TestFlagOffEquivalence:
         stage now exposes ``stats.budget.candidates_tokens`` — the
         pre-cut candidate volume the hooks/MCP boundary records; a
         pure-observability envelope addition, verified by stripping the
-        key to reproduce the previous pins byte-for-byte)."""
+        key to reproduce the previous pins byte-for-byte), and
+        re-captured once more for the PG-1 repo-map stats key
+        (ADR-0032 §6/§8: ``stats.repo_map`` rides on the knob-on path —
+        ``code_graph.repo_map`` defaults ON — a pure-observability
+        envelope addition, verified by stripping the assemble wiring to
+        reproduce the previous pins byte-for-byte)."""
         _freeze_assemble_clock(monkeypatch, manager)
         with seeded_memory_ids("lanes-flag-off"):
             _corpus(manager)

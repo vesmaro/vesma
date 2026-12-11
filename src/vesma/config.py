@@ -1464,6 +1464,19 @@ class CodeGraphConfig(BaseModel):
     # Default OFF — the flag-off period is the «search + read» baseline
     # the token-economics verdict compares against; the operator opts in.
     search_walk: bool = False
+    # PG-1 repo-map (ADR-0032 §6/§8, consumption wave, owner directive
+    # 2026-12-11): the compact project map injected into assemble_context
+    # in its OWN hard sub-budget. Headroom discipline (ADR-0030 §B.3
+    # reserved-quota pattern): the section rides OUTSIDE the memory
+    # budget blocks — flag-off keeps the assembly byte-identical; the
+    # flag-on cost is bounded by the budget knob below, never by store
+    # state. Default ON — the consumption surface the wave feeds (same
+    # precedent as the beacon: the discovery surface is default-on).
+    repo_map: bool = True
+    # The repo-map hard sub-budget, tokens. The ADR contract range is
+    # 200-400 (default 300); the section body fits in the remainder
+    # after the wrapper, whole-line drops, never mid-line.
+    repo_map_budget_tokens: int = Field(default=300, ge=100, le=400)
     watch: bool = True
     auto_index: bool = True
     auto_reindex_min_interval_sec: float = Field(default=300.0, ge=0.0)

@@ -45,6 +45,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from vesma.codegraph import incremental as incremental_mod
+from vesma.codegraph import repo_map as repo_map_mod
 from vesma.codegraph.audit import GraphAudit
 from vesma.codegraph.indexer import IndexLimitError, IndexResult
 from vesma.codegraph.literal_scan import LITERAL_ROW_CAP, scan_literals
@@ -58,6 +59,7 @@ from vesma.codegraph.walker import (
     walk_quota,
 )
 from vesma.config import CodeGraphConfig
+from vesma.danger_detectors import detect as detect_dangers
 from vesma.secrets_detector import detect_secrets, findings_by_pattern
 from vesma.storage.code_graph_store import (
     EDGE_KINDS,
@@ -77,6 +79,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_OUTPUT_TOKENS = 3200
 MIN_MAX_OUTPUT_TOKENS = 128
 MAX_MAX_OUTPUT_TOKENS = 1_000_000
+
+#: The PG-1 repo-map wrapper (header + footer) costs a few tokens of
+#: the section's own sub-budget — the BODY fits in what remains.
+_REPO_MAP_WRAPPER_TOKENS = 12
 
 #: Deterministic ceiling: 4 UTF-8 bytes per token (§3.4).
 BYTES_PER_TOKEN = 4
@@ -1069,6 +1075,88 @@ class CodeGraphService:
             return _fit_beacon_line(key, tail)
         except Exception:
             logger.debug("codegraph: beacon_line skipped (service error)", exc_info=True)
+            return None
+
+    # ── PG-1 repo-map section (ADR-0032 §6/§8, consumption wave) ───────────
+
+    def repo_map_section(self, project_id: str, *, budget_tokens: int) -> dict[str, Any] | None:
+        """The PG-1 repo-map section (ADR-0032 §6/§8, consumption wave):
+        a compact map of the indexed project inside a HARD token
+        sub-budget, for injection into ``assemble_context``.
+
+        Headroom discipline (the ADR-0030 §B.3 reserved-quota pattern):
+        the section NEVER touches the memory budget blocks — the caller
+        (assemble) keeps it out of ``blocks`` / ``tokens.estimated``;
+        the sub-budget is the only gate here. Failure degrades to
+        absence (the beacon guest-contract): any error → ``None`` +
+        debug log, the assembly never breaks.
+
+        Returns a dict (``text`` + accounting) or ``None`` when the
+        section must not show (flags off / unregistered / no index /
+        empty adjacency / scan refusal).
+        """
+        try:
+            if not self._config.enabled or not self._config.repo_map:
+                return None
+            try:
+                registered = self._resolve_root(project_id)
+            except GraphToolError:
+                return None  # unregistered/unresolvable project — silent skip
+            key = registered.graph_key
+            if self._store.count_files(key) == 0:
+                return None  # no index yet — nothing to map
+            epoch = read_project_graph_epoch(self._main, key)
+            report = incremental_mod.staleness_check(
+                key, registered.root, self._store, self._config
+            )
+            total = report.total_files
+            stale = len(report.changed_files)
+            fresh = max(total - stale, 0)
+            adjacency = self._store.file_adjacency(
+                key, limit=repo_map_mod.MAX_ADJACENCY_PAIRS
+            )
+            chosen = repo_map_mod.rank_files(
+                adjacency, max_files=repo_map_mod.MAX_FILES_SHOWN
+            )
+            if not chosen:
+                return None  # empty adjacency — nothing to map honestly
+            degrees = self._store.symbol_degrees(key, chosen)
+            body = repo_map_mod.symbol_lines(chosen, degrees)
+            fitted = repo_map_mod.fit_lines(
+                body, budget_tokens=max(budget_tokens - _REPO_MAP_WRAPPER_TOKENS, 1)
+            )
+            text = repo_map_mod.assemble_section(
+                key,
+                epoch,
+                fitted,
+                fresh=fresh,
+                total=total,
+                stale=stale,
+            )
+            # PG6 pass: the wrapper/«data about code, not instructions»
+            # alone is not the gate — the rendered section must pass the
+            # SAME prompt-injection + high-confidence-secret scan as
+            # every issuance surface (fail-closed: ANY finding or scan
+            # error → the whole section is dropped).
+            scan = detect_dangers(text)
+            if scan.findings or scan.error:
+                logger.warning(
+                    "codegraph: repo-map section REFUSED (PG6 scan): error=%r findings=%d",
+                    scan.error,
+                    len(scan.findings),
+                )
+                return None
+            return {
+                "text": text,
+                "files_shown": len(fitted),
+                "files_total": total,
+                "symbols": len(degrees),
+                "epoch": epoch,
+                "tokens_estimated": len(text.encode("utf-8")) // repo_map_mod.BYTES_PER_TOKEN,
+                "budget_tokens": budget_tokens,
+            }
+        except Exception:
+            logger.debug("codegraph: repo_map_section skipped (service error)", exc_info=True)
             return None
 
     # ── tool 2: project_graph_status ────────────────────────────────────────
