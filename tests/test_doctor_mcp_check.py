@@ -453,3 +453,57 @@ def test_no_carrier_no_carrier_note(fake_home: Path) -> None:
     result = _check_mcp_server()
     assert result.status == CheckStatus.PASS
     assert "plugin carrier" not in result.detail
+
+
+# ── zcode-family plugin carrier (one-organism wave, 2026-12-11) ──────────────
+
+
+def test_zcode_carrier_note_when_carrier_present(fake_home: Path) -> None:
+    """The zcode cache carrier surfaces in the MCP check (report-only note)."""
+    vesma = fake_home / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+    (vesma / "6.19.0" / ".zcode-plugin").mkdir(parents=True)
+    (vesma / "6.19.0" / ".zcode-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "vesma", "version": "6.19.0"}), encoding="utf-8"
+    )
+    result = _check_mcp_server()
+    assert (
+        "zcode: plugin carrier detected (agent-plugins/vesma, v6.19.0) — harness MCP not written"
+    ) in result.detail
+    assert "both zcode plugin carrier" not in result.detail
+
+
+def test_zcode_carrier_reconciliation_flag_when_stale_entry(fake_home: Path) -> None:
+    """Carrier + a stale vesma record in the zcode harness config → the
+    reconciliation flag (report-only; the entry is never auto-removed)."""
+    vesma = fake_home / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+    (vesma / "6.19.0" / ".zcode-plugin").mkdir(parents=True)
+    (vesma / "6.19.0" / ".zcode-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "vesma", "version": "6.19.0"}), encoding="utf-8"
+    )
+    dest = fake_home / ".zcode" / "cli" / "config.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(
+        json.dumps({"mcp": {"servers": {"vesma": {"command": "vesma", "args": ["mcp-server"]}}}}),
+        encoding="utf-8",
+    )
+    result = _check_mcp_server()
+    assert result.status == CheckStatus.PASS
+    assert "zcode: plugin carrier detected" in result.detail
+    assert (
+        "both zcode plugin carrier and a harness-config vesma entry present — "
+        "consider `vesma integration update` reconciliation"
+    ) in result.detail
+
+
+def test_zcode_carrier_silent_when_absent(fake_home: Path) -> None:
+    """No zcode cache carrier → no carrier note at all."""
+    dest = fake_home / ".zcode" / "cli" / "config.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(
+        json.dumps({"mcp": {"servers": {"vesma": {"command": "vesma", "args": ["mcp-server"]}}}}),
+        encoding="utf-8",
+    )
+    result = _check_mcp_server()
+    assert result.status == CheckStatus.PASS
+    assert "zcode: plugin carrier detected" not in result.detail
+    assert "both zcode" not in result.detail

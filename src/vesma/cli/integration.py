@@ -255,6 +255,30 @@ PLUGIN_CARRIER_MCP_NOTE = (
     "MCP handled by plugin carrier (agent-plugins/vesma) — user config not duplicated"
 )
 
+#: Root of the zcode harness plugin cache (hub ``agent-plugins`` installs):
+#: the vesma plugin carrier for the zcode-family targets lives under
+#: ``~/.zcode/cli/plugins/cache/agent-plugins/vesma/<version>/`` — the same
+#: bootstrap-plugin design as the copilot carrier (owner-ratified
+#: 2026-12-08; one-organism wave 2026-12-11).
+ZCODE_CARRIER_ROOT = ".zcode/cli/plugins/cache/agent-plugins"
+
+#: ``register_mcp`` note when the zcode plugin carrier replaces the harness
+#: config write for the zcode-family targets: any vesma MCP record outside
+#: the plugin is the vestige class of the zcode dedup (canon wave-3,
+#: 2026-12-11) — minting it back while the carrier is installed resurrects
+#: the record the owner demolished (incident 9e3d363f).
+ZCODE_CARRIER_MCP_NOTE = (
+    "MCP handled by the zcode plugin carrier (agent-plugins/vesma) — harness config not duplicated"
+)
+
+#: Target names whose MCP registration is owned by the zcode plugin carrier
+#: when one is installed: the ``zcode`` harness config itself and the
+#: generic ``agents`` compat layer (both were demolished as vestiges by the
+#: zcode dedup). Keyed by TARGET NAME, not ``mcp_format`` — the ``agents``
+#: format is shared with cursor/claude-code/windsurf, which have no zcode
+#: plugin carrier and keep their own registration story.
+ZCODE_CARRIER_TARGETS = frozenset({"zcode", "agents"})
+
 
 @dataclass(frozen=True)
 class PluginCarrier:
@@ -302,6 +326,62 @@ def find_plugin_carrier(home: Path) -> PluginCarrier | None:
             if depth + 1 < PLUGIN_CARRIER_MAX_DEPTH:
                 stack.append((child, depth + 1))
     return None
+
+
+def _version_sort_key(version: str) -> tuple[int, ...]:
+    """Dotted-version sort key — numeric chunks compare as ints, garbage low."""
+    key: list[int] = []
+    for chunk in version.replace("-", ".").split("."):
+        digits = "".join(ch for ch in chunk if ch.isdigit())
+        key.append(int(digits) if digits else -1)
+    return tuple(key)
+
+
+def find_zcode_plugin_carrier(home: Path) -> PluginCarrier | None:
+    """Locate an installed vesma plugin carrier in the zcode harness cache.
+
+    Scans ``<home>/.zcode/cli/plugins/cache/agent-plugins/vesma`` — the
+    layout the zcode harness produces when the hub ``agent-plugins``
+    marketplace installs or updates the plugin (version directories like
+    ``6.19.0/``, each carrying ``.zcode-plugin/plugin.json``; flat layouts
+    with a manifest directly in the ``vesma`` directory are honoured too).
+    Pure filesystem, no network; when several version directories carry
+    readable manifests, the highest one wins (dotted-numeric compare, a
+    manifest without a version field falls back to its directory name).
+
+    Same presence contract as :func:`find_plugin_carrier`: the version is
+    display metadata, PRESENCE is the carrier signal — a harness-managed
+    ``vesma`` cache directory whose manifests are unreadable still counts
+    (``version=None``), so a corrupt cache never re-opens the vestige-mint
+    window. The zcode-family targets (:data:`ZCODE_CARRIER_TARGETS`) treat
+    this carrier as the MCP owner — the CLI never mints harness-config
+    records beside it (one-organism wave, 2026-12-11; zcode dedup canon
+    wave-3, incident 9e3d363f).
+    """
+    vesma = home / ZCODE_CARRIER_ROOT / PLUGIN_CARRIER_DIR_NAME
+    if not vesma.is_dir():
+        return None
+    for flat in (
+        vesma / ".zcode-plugin" / PLUGIN_CARRIER_MANIFEST,
+        vesma / PLUGIN_CARRIER_MANIFEST,
+    ):
+        if flat.is_file():
+            return PluginCarrier(root=vesma, version=_read_plugin_version(flat))
+    try:
+        children = sorted(vesma.iterdir())
+    except OSError:
+        return PluginCarrier(root=vesma, version=None)
+    versions: list[tuple[tuple[int, ...], str]] = []
+    for child in children:
+        manifest = child / ".zcode-plugin" / PLUGIN_CARRIER_MANIFEST
+        if not (child.is_dir() and manifest.is_file()):
+            continue
+        version = _read_plugin_version(manifest) or child.name
+        versions.append((_version_sort_key(version), version))
+    if not versions:
+        return PluginCarrier(root=vesma, version=None)
+    versions.sort(key=lambda item: item[0])
+    return PluginCarrier(root=vesma, version=versions[-1][1])
 
 
 def _read_plugin_version(manifest: Path) -> str | None:
@@ -2041,6 +2121,17 @@ class IntegrationManager:
         when present, else user config; installation order is irrelevant —
         setup re-run after installing the carrier just stops writing).
 
+        zcode-family carrier shift (one-organism wave, 2026-12-11): the
+        same rule extends to the ``zcode`` and ``agents`` targets — when a
+        vesma plugin carrier is installed in the zcode harness cache
+        (:func:`find_zcode_plugin_carrier`), those harness configs are the
+        vestige class of the zcode dedup (incident 9e3d363f, canon
+        wave-3): the CLI never mints a record beside the carrier, so a
+        setup/doctor-fix re-run can no longer resurrect the demolished
+        stdio entry. Carriers own registration per TARGET NAME (the
+        ``agents`` mcp_format is shared with cursor/claude-code/windsurf,
+        which have no zcode carrier).
+
         Second-home guard (2026-12 split-brain incident, card 86cf6972):
         the integration flow serves ONLY its own home — when the target
         home differs from this process's ``$HOME``, the whole MCP leg is
@@ -2074,6 +2165,16 @@ class IntegrationManager:
             # plugin is the MCP carrier for the Copilot harness — the user
             # config entry would be a duplicate. Before the JSON merge write.
             return True, PLUGIN_CARRIER_MCP_NOTE
+        if (
+            target is not None
+            and target.name in ZCODE_CARRIER_TARGETS
+            and find_zcode_plugin_carrier(self.home) is not None
+        ):
+            # zcode-family carrier shift: the installed hub plugin owns MCP
+            # registration for the zcode and agents targets — minting a
+            # harness-config record beside it resurrects the vestige the
+            # zcode dedup demolished (incident 9e3d363f).
+            return True, ZCODE_CARRIER_MCP_NOTE
         if target is not None and target.mcp_format == "pi":
             return self._register_mcp_pi(target)
         if target is not None and target.mcp_format == "codex":

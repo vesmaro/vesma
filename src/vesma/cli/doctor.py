@@ -420,7 +420,12 @@ def _check_mcp_server() -> CheckResult:
     has no server key — its deployed TypeScript bridge IS the
     registration. Report-only: this check never writes or migrates configs.
     """
-    from vesma.cli.integration import MCP_SERVER_KEY, find_plugin_carrier, load_targets
+    from vesma.cli.integration import (
+        MCP_SERVER_KEY,
+        find_plugin_carrier,
+        find_zcode_plugin_carrier,
+        load_targets,
+    )
 
     try:
         cfg = load_targets()
@@ -432,11 +437,14 @@ def _check_mcp_server() -> CheckResult:
     vesma_seen = False
     legacy_seen = False
     mcp_surfaces = 0
+    zcode_cfg_path: Path | None = None
     for target in cfg.targets:
         if target.mcp_config is None:
             continue
         mcp_surfaces += 1
         path = target.mcp_config
+        if target.name == "zcode":
+            zcode_cfg_path = target.mcp_config
         if target.mcp_format == "pi":
             # The TypeScript bridge is the registration itself — presence
             # is the wiring, there is no server key inside.
@@ -540,6 +548,30 @@ def _check_mcp_server() -> CheckResult:
             notes.append(
                 "both plugin carrier and user entry present — consider "
                 "`vesma integration update` reconciliation"
+            )
+
+    # zcode-family carrier (one-organism wave, 2026-12-11): the hub plugin in
+    # the zcode harness cache owns MCP registration for the zcode and agents
+    # targets — any vesma record in their harness configs is the vestige class
+    # of the zcode dedup (incident 9e3d363f). Report-only, same semantics as
+    # the copilot carrier note above: presence + a reconciliation flag when a
+    # stale harness entry coexists with the carrier. Never auto-removed here.
+    zcode_carrier = find_zcode_plugin_carrier(Path.home())
+    if zcode_carrier is not None:
+        zversion = f", v{zcode_carrier.version}" if zcode_carrier.version else ""
+        notes.append(
+            f"zcode: plugin carrier detected (agent-plugins/vesma{zversion}) "
+            "— harness MCP not written"
+        )
+        zcode_cfg = (
+            zcode_cfg_path
+            if zcode_cfg_path is not None
+            else Path.home() / ".zcode" / "cli" / "config.json"
+        )
+        if zcode_cfg.exists() and MCP_SERVER_KEY in (_mcp_keys_seen(zcode_cfg, "zcode") or ()):
+            notes.append(
+                "both zcode plugin carrier and a harness-config vesma entry "
+                "present — consider `vesma integration update` reconciliation"
             )
 
     if vesma_seen:
