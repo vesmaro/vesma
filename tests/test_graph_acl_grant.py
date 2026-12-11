@@ -7,6 +7,7 @@ home itself."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,10 +16,12 @@ import pytest
 from vesma.codegraph.acl_grant import (
     GrantError,
     apply_grant,
+    grant_zones,
     in_container,
     plan_grant,
     resolve_service_uid,
     revoke_grant,
+    revoke_zones,
 )
 
 
@@ -171,7 +174,9 @@ class TestExecutor:
         monkeypatch.setattr("vesma.codegraph.acl_grant.in_container", lambda: False)
         rows = revoke_grant(plan)
         assert [r["action"] for r in rows] == ["revoked", "revoked"]
-        assert calls[0] == ["setfacl", "-x", "u:954:--x", home]
+        # Removal takes the NAME-ONLY spec (the permission triad is an
+        # invalid -x argument — live-host fact).
+        assert calls[0] == ["setfacl", "-x", "u:954", home]
 
 
 def test_in_container_detection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -182,3 +187,86 @@ def test_in_container_detection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("vesma.codegraph.acl_grant.os.path.exists", lambda p: False)
     monkeypatch.delenv("DISTROBOX_ENTER_PATH", raising=False)
     assert in_container() is False
+
+
+class TestZoneModel:
+    """The zone redesign (owner verdict: «нативно видеть любые проекты»):
+    one command per top-level directory; the home --x keystone is shared;
+    revoke is multi-zone safe via the state file."""
+
+    def test_grant_zones_records_state(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _with_home(monkeypatch, tmp_path)
+        monkeypatch.setattr(
+            "vesma.codegraph.acl_grant._state_path",
+            lambda: str(tmp_path / "cfg" / "graph-grants.json"),
+        )
+        zone = tmp_path / "LABs"
+        zone.mkdir()
+        calls: list[list[str]] = []
+        _stub_setfacl(monkeypatch, calls)
+        monkeypatch.setattr("vesma.codegraph.acl_grant.in_container", lambda: False)
+        rows = grant_zones([str(zone)], service_user="vesma")
+        assert rows and all(r["action"] == "granted" for r in rows)
+        state = json.loads((tmp_path / "cfg" / "graph-grants.json").read_text(encoding="utf-8"))
+        assert state == {"954": [str(zone.resolve())]}
+
+    def test_revoke_keeps_shared_home_keystone(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _with_home(monkeypatch, tmp_path)
+        state_file = tmp_path / "cfg" / "graph-grants.json"
+        monkeypatch.setattr("vesma.codegraph.acl_grant._state_path", lambda: str(state_file))
+        labs = tmp_path / "LABs"
+        work = tmp_path / "WORK"
+        labs.mkdir()
+        work.mkdir()
+        calls: list[list[str]] = []
+        _stub_setfacl(monkeypatch, calls)
+        monkeypatch.setattr("vesma.codegraph.acl_grant.in_container", lambda: False)
+        grant_zones([str(labs), str(work)], service_user="vesma")
+        calls.clear()
+        rows, remaining = revoke_zones([str(labs)], service_user="vesma")
+        # The home --x is LABS's and WORK's shared keystone: LABS's revoke keeps it.
+        assert any(r["action"].startswith("kept") for r in rows)
+        assert remaining == [str(work.resolve())]
+        # Only the zone's own r-x goes (name-only spec); the shared home
+        # keystone stays untouched.
+        assert calls == [["setfacl", "-x", "u:954", str(labs.resolve())]]
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        assert state == {"954": [str(work.resolve())]}
+
+    def test_revoke_last_zone_removes_chain(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _with_home(monkeypatch, tmp_path)
+        state_file = tmp_path / "cfg" / "graph-grants.json"
+        monkeypatch.setattr("vesma.codegraph.acl_grant._state_path", lambda: str(state_file))
+        zone = tmp_path / "LABs"
+        zone.mkdir()
+        calls: list[list[str]] = []
+        _stub_setfacl(monkeypatch, calls)
+        monkeypatch.setattr("vesma.codegraph.acl_grant.in_container", lambda: False)
+        grant_zones([str(zone)], service_user="vesma")
+        calls.clear()
+        rows, remaining = revoke_zones([str(zone)], service_user="vesma")
+        assert remaining == []
+        revoked = [r for r in rows if r["action"] == "revoked"]
+        assert len(revoked) == len(rows)  # nothing shared left — the chain goes too
+        assert state_file.read_text(encoding="utf-8").strip() == "{}"
+
+    def test_dry_run_leaves_state_untouched(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _with_home(monkeypatch, tmp_path)
+        state_file = tmp_path / "cfg" / "graph-grants.json"
+        monkeypatch.setattr("vesma.codegraph.acl_grant._state_path", lambda: str(state_file))
+        zone = tmp_path / "LABs"
+        zone.mkdir()
+        calls: list[list[str]] = []
+        _stub_setfacl(monkeypatch, calls)
+        rows = grant_zones([str(zone)], service_user="vesma", dry_run=True)
+        assert all(r["action"] == "dry-run" for r in rows)
+        assert calls == []
+        assert not state_file.exists()

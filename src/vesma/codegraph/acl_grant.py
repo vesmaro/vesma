@@ -24,6 +24,7 @@ plan names."""
 from __future__ import annotations
 
 import getpass
+import json
 import logging
 import os
 import subprocess
@@ -153,11 +154,18 @@ def _host_argv(argv: list[str]) -> list[str]:
     return list(argv)
 
 
+def _removal_spec(spec: str) -> str:
+    """``setfacl -x`` takes the entry NAME only — a spec carrying the
+    permission triad (``u:954:--x``) is an invalid removal argument
+    (live-host fact, card 991c7347): strip the triad for removals."""
+    parts = spec.split(":")
+    return ":".join(parts[:2])
+
+
 def _run_setfacl(mode: str, plan: GrantPlan, *, dry_run: bool) -> list[dict[str, str]]:
-    """Shared executor: ``setfacl -m`` applies, ``setfacl -x`` removes;
-    the verb never changes the plan (revoke removes exactly what grant
-    added). Idempotent by nature — re-granting an existing entry is a
-    no-op on the host."""
+    """Shared executor: ``setfacl -m`` applies, ``setfacl -x`` removes
+    (name-only spec, see :func:`_removal_spec`). Idempotent by nature —
+    re-granting an existing entry is a no-op on the host."""
     verb = "-m" if mode == "grant" else "-x"
     action = "granted" if mode == "grant" else "revoked"
     rows: list[dict[str, str]] = []
@@ -165,7 +173,12 @@ def _run_setfacl(mode: str, plan: GrantPlan, *, dry_run: bool) -> list[dict[str,
         if dry_run:
             rows.append({"path": entry.path, "spec": entry.spec, "action": "dry-run"})
             continue
-        argv = ["setfacl", verb, entry.spec, entry.path]
+        argv = [
+            "setfacl",
+            verb,
+            entry.spec if mode == "grant" else _removal_spec(entry.spec),
+            entry.path,
+        ]
         try:
             proc = subprocess.run(
                 _host_argv(argv), capture_output=True, text=True, timeout=30, check=False
@@ -192,13 +205,132 @@ def revoke_grant(plan: GrantPlan, *, dry_run: bool = False) -> list[dict[str, st
     return _run_setfacl("revoke", plan, dry_run=dry_run)
 
 
-def revoke_plan_for(root: str, service_uid: int) -> GrantPlan:
-    """Revoke reuses the same plan shape — the entries grant would add
-    are exactly the entries revoke removes (no state file needed)."""
-    return plan_grant(root, service_uid)
-
-
 def home_for_plan() -> str:
     """The home the plans are computed against (test seam, mirrors
     ``plan_grant``'s resolve)."""
     return str(Path(os.path.realpath(os.path.expanduser("~"))))
+
+
+# ── ZONE model (card 991c7347 redesign, owner directive 2026-12-11) ──────────
+#
+# The owner's verdict on per-project grants: «не нравится — надо
+# нативно видеть любые проекты». The grant is therefore ZONE-scoped:
+# one command per TOP-LEVEL directory (~/LABs, ~/WORK, …) — everything
+# under a granted zone is natively visible, because project trees are
+# world-readable by default; only the private home itself (mode 700)
+# is the wall, and its traverse-only (--) entry is the unavoidable
+# keystone EVERY zone's plan carries. A small state file records the
+# granted zones, so revoke removes a shared chain entry only when the
+# LAST zone using it is revoked.
+
+
+def _state_path() -> str:
+    return os.path.expanduser("~/.config/vesma/graph-grants.json")
+
+
+def _load_zones() -> dict[int, list[str]]:
+    try:
+        with open(_state_path(), encoding="utf-8") as handle:
+            raw = json.load(handle)
+        return {int(uid): [str(root) for root in roots] for uid, roots in raw.items()}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_zones(zones: dict[int, list[str]]) -> None:
+    path = _state_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True, mode=0o700)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump({str(uid): roots for uid, roots in sorted(zones.items())}, handle, indent=1)
+    os.replace(tmp, path)
+
+
+def _zone_key(root: str) -> str:
+    return os.path.realpath(os.path.expanduser(root.strip()))
+
+
+def _revoke_one(entry: AclEntry) -> None:
+    argv = ["setfacl", "-x", _removal_spec(entry.spec), entry.path]
+    try:
+        proc = subprocess.run(
+            _host_argv(argv), capture_output=True, text=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GrantError(f"setfacl could not run for {entry.path}: {exc}") from exc
+    if proc.returncode != 0:
+        raise GrantError(
+            f"setfacl failed for {entry.path} ({entry.spec}): "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    logger.info("codegraph: ACL revoked %s on %s", entry.spec, entry.path)
+
+
+def grant_zones(
+    roots: list[str], service_user: str = "vesma", *, dry_run: bool = False
+) -> list[dict[str, str]]:
+    """Grant one or more zones; record them in the state file (skip the
+    record on ``dry_run``). Per-entry rows for the CLI output."""
+    uid = resolve_service_uid(service_user=service_user)
+    plans = [plan_grant(root, uid) for root in roots]
+    rows: list[dict[str, str]] = []
+    for plan in plans:
+        rows.extend(apply_grant(plan, dry_run=dry_run))
+    if not dry_run:
+        zones = _load_zones()
+        granted = set(zones.get(uid, []))
+        granted.update(_zone_key(root) for root in roots)
+        zones[uid] = sorted(granted)
+        _save_zones(zones)
+    return rows
+
+
+def revoke_zones(
+    roots: list[str], service_user: str = "vesma", *, dry_run: bool = False
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Revoke zones, multi-zone safe: an entry another still-granted
+    zone needs is KEPT (row action says so); the chain is removed only
+    when the last zone using it goes away. With no state file the full
+    chain of the named zones is removed (legacy behavior) — re-grant
+    other zones afterwards if there were any. Returns the rows and the
+    remaining granted zones for the CLI output."""
+    uid = resolve_service_uid(service_user=service_user)
+    revoked_keys = {_zone_key(root) for root in roots}
+    plans = [plan_grant(root, uid) for root in roots]
+    zones = _load_zones()
+    remaining = set(zones.get(uid, [])) - revoked_keys
+    # ``setfacl -x u:<uid>`` removes the user's WHOLE entry on a path —
+    # perms and all (live-host fact, card 991c7347). The keep-decision is
+    # therefore PATH-based: if any still-granted zone plans an entry on
+    # that path at all, the entry must survive, whatever its triad.
+    kept_paths: set[str] = set()
+    for zone in sorted(remaining):
+        try:
+            for entry in plan_grant(zone, uid).entries:
+                kept_paths.add(entry.path)
+        except GrantError:
+            continue  # a vanished zone contributes nothing to keep
+    rows: list[dict[str, str]] = []
+    for plan in plans:
+        for entry in plan.entries:
+            if entry.path in kept_paths:
+                rows.append(
+                    {
+                        "path": entry.path,
+                        "spec": entry.spec,
+                        "action": "kept (another zone needs it)",
+                    }
+                )
+                continue
+            if dry_run:
+                rows.append({"path": entry.path, "spec": entry.spec, "action": "dry-run"})
+                continue
+            _revoke_one(entry)
+            rows.append({"path": entry.path, "spec": entry.spec, "action": "revoked"})
+    if not dry_run:
+        if remaining:
+            zones[uid] = sorted(remaining)
+        else:
+            zones.pop(uid, None)  # no leftover empty keys in the state
+        _save_zones(zones)
+    return rows, sorted(remaining)

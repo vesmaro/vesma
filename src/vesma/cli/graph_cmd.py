@@ -221,8 +221,15 @@ def delete_cmd(
 
 @graph_app.command(name="grant")
 def grant_cmd(
-    root: Annotated[
-        str, typer.Argument(help="Absolute path of the tree to open for the service user.")
+    roots: Annotated[
+        list[str],
+        typer.Argument(
+            help=(
+                "One or more ZONES to open for the service user — top-level "
+                "directories such as ~/LABs: everything under a granted zone is "
+                "natively visible to the graph."
+            )
+        ),
     ],
     service_user: Annotated[
         str, typer.Option("--service-user", help="The system user the vesma service runs as.")
@@ -232,42 +239,40 @@ def grant_cmd(
     ] = False,
     config: str = ConfigOption,
 ) -> None:
-    """Open the traversal chain to ROOT for the graph service user
-    (card 991c7347, owner directive 2026-12-11).
+    """Open one or more ZONES for the graph service user (card 991c7347,
+    owner directive 2026-12-11: «нативно видеть любые проекты»).
 
-    The isolated service cannot traverse a private home, so graphs on
-    user trees refuse. This grants MINIMAL POSIX ACLs — traverse-only
-    (--x) on every ancestor from your home down, read (r-x) on the root
-    itself. No sudo: you own these directories. Honest trade-off: after
-    the grant the service user can read every world-readable file under
-    your home; private files (0600/0700) stay private. Revert with
-    `vesma graph revoke <root>`.
+    Grant TOP-LEVEL directories (~/LABs, ~/WORK, …) — every project tree
+    under a granted zone works natively, no per-project grants. The
+    private home itself (mode 700) is the only wall, so its traverse-only
+    (--) entry is part of every plan: that is what lets the service reach
+    the zone at all. No sudo; revoke is multi-zone safe (a shared chain
+    entry stays until the last zone using it is revoked). Honest
+    trade-off: the service user can read world-readable files under your
+    home; private files (0600/0700) stay private.
     """
-    from vesma.codegraph.acl_grant import (
-        GrantError,
-        apply_grant,
-        plan_grant,
-        resolve_service_uid,
-    )
+    from vesma.codegraph.acl_grant import GrantError, grant_zones
 
     try:
-        uid = resolve_service_uid(service_user=service_user)
-        plan = plan_grant(root, uid)
+        rows = grant_zones(roots, service_user=service_user, dry_run=dry_run)
     except GrantError as exc:
         _refused(exc)
-    console.print(f"service user {service_user!r} uid={uid}")
-    for row in apply_grant(plan, dry_run=dry_run):
-        console.print(f"  {row['action']:<9} {row['spec']:<12} {row['path']}")
+    console.print("zones: " + ", ".join(roots))
+    for row in rows:
+        console.print(f"  {row['action']:<28} {row['spec']:<12} {row['path']}")
     console.print(
         "[dim]note: the service user can now read world-readable files under your home; "
         "private files (0600/0700) stay private[/dim]"
     )
-    console.print(f"[dim]revert: vesma graph revoke {root}[/dim]")
+    console.print(f"[dim]revert: vesma graph revoke {' '.join(roots)}[/dim]")
 
 
 @graph_app.command(name="revoke")
 def revoke_cmd(
-    root: Annotated[str, typer.Argument(help="Absolute path of the tree to close again.")],
+    roots: Annotated[
+        list[str],
+        typer.Argument(help="The zone(s) to close again (the ones you granted)."),
+    ],
     service_user: Annotated[
         str, typer.Option("--service-user", help="The system user the vesma service runs as.")
     ] = "vesma",
@@ -276,20 +281,18 @@ def revoke_cmd(
     ] = False,
     config: str = ConfigOption,
 ) -> None:
-    """Remove exactly the ACL entries `vesma graph grant <root>` added
-    (the same traversal chain, reversed)."""
-    from vesma.codegraph.acl_grant import (
-        GrantError,
-        plan_grant,
-        resolve_service_uid,
-        revoke_grant,
-    )
+    """Revoke zone grants, multi-zone safe: entries another granted zone
+    still needs stay until its own revoke."""
+    from vesma.codegraph.acl_grant import GrantError, revoke_zones
 
     try:
-        uid = resolve_service_uid(service_user=service_user)
-        plan = plan_grant(root, uid)
+        rows, remaining = revoke_zones(roots, service_user=service_user, dry_run=dry_run)
     except GrantError as exc:
         _refused(exc)
-    console.print(f"service user {service_user!r} uid={uid}")
-    for row in revoke_grant(plan, dry_run=dry_run):
-        console.print(f"  {row['action']:<9} {row['spec']:<12} {row['path']}")
+    console.print("zones: " + ", ".join(roots))
+    for row in rows:
+        console.print(f"  {row['action']:<28} {row['spec']:<12} {row['path']}")
+    if remaining:
+        console.print(f"[dim]still granted: {', '.join(remaining)}[/dim]")
+    else:
+        console.print("[dim]no zones left granted for this service user[/dim]")

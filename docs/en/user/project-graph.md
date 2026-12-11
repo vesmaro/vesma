@@ -369,13 +369,15 @@ vesma graph repoint <project> <new-root>
 
 ### Grant the service access to your tree (card 991c7347)
 
-When the tree EXISTS but the service cannot traverse your private home
-(`root_state: "unreadable"`), open the traversal chain with minimal
-POSIX ACLs — your own directories, no sudo, reversible:
+When the trees EXIST but the service cannot traverse your private home
+(`root_state: "unreadable"`), grant a ZONE — a top-level directory such
+as `~/LABs`: everything under it is natively visible to the graph, one
+command per code zone, no per-project grants:
 
 ```bash
-vesma graph grant /path/to/your/tree   # --dry-run prints the plan first
-vesma graph revoke /path/to/your/tree  # removes exactly those entries
+vesma graph grant ~/LABs ~/WORK   # --dry-run prints the plan first
+vesma graph revoke ~/LABs         # multi-zone safe: entries another
+                                  # granted zone needs stay
 ```
 
 The grant gives the service user traverse-only (`--x`) on every ancestor
