@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Health-check history accumulation and offline trend rendering** (card 5a3651de, leg B) (`src/vesma/health/store.py`, `src/vesma/health/trends.py`, additive `health_check_runs` table in `src/vesma/metrics/schema.py` + `MetricsStore.record_health_check_run`/`health_check_history` in `src/vesma/metrics/sink.py`) — every health-check run with history storage on lands one born-final sidecar row per probe (run_id-grouped, 90-day retention piggybacking the existing nightly TTL pass), and the trends renderer turns the history into a self-contained static page (inline CSS + inline SVG sparklines, status strip, per-run counts, capped data table) that renders offline with zero network; all dynamic strings are HTML-escaped and probe metrics pass a fail-closed structural gate before storage.
+
 ## [6.19.0] — 2026-12-11
 
 ### Added
