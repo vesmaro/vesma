@@ -91,9 +91,11 @@ def _print_update_hint() -> None:
     if info is not None and info.update_available:
         # Canonical spelling since wave 61: the application self-update
         # family lives under `vesma self-update` (top-level `vesma update`
-        # is the component-manifest verb now).
+        # is the component-manifest verb now). Since the one-command wave
+        # (card 59644749) the BARE form is the door: it prints the plan and
+        # asks in a TTY — no flag needed to see what is pending.
         print(
-            f"update available: {info.latest} (run 'vesma self-update --check')",
+            f"update available: {info.latest} (run 'vesma self-update')",
             file=sys.stderr,
         )
 

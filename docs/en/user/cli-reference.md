@@ -1211,6 +1211,18 @@ the rollback plan says so.
 A second run started while one is in progress is refused by a lock and
 changes nothing.
 
+### What the system leg executes
+
+The system-profile and service legs run `sudo -n <console-script> vesma
+system update` — and that console script lives in **your user venv**, so
+root executes code from a user-writable tree. This is the same trust
+boundary as the manual ritual that preceded the one command (on a machine
+where `sudo` works non-interactively you already hold root; the
+materialization itself runs as root over pinned requirements), stated here
+so it is a written contract, not a surprise. Vesma targets single-user
+machines; on a shared host the hardening option is a root-owned staging
+copy of the target version (a possible future change, card f2ba397e).
+
 ### Subcommands
 
 | Subcommand | Description |
