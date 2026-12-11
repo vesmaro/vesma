@@ -1,0 +1,324 @@
+"""Wave 5a3651de — the `vesma health` CLI surface (pins).
+
+Covers the command contract over the live Typer tree:
+
+* `vesma health` (bare) and `vesma health check` — the same pass;
+* text report + summary line; `--json` prints the pinned
+  vesma.health.v1 payload INSTEAD of text (pure stdout);
+* exit codes: 0 no FAIL, 1 at least one FAIL, 2 config/usage error
+  (unknown --probe id, disabled surface, invalid config);
+* `--snapshot` writes ONE memory card tagged `health-check` through the
+  manager (forced per run);
+* the runner seam is monkeypatched for the report-shape pins — the
+  probe semantics live in test_health_probes.py, the pass-through
+  wiring is what is pinned here.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from vesma.cli._manager import reset_manager
+from vesma.cli.main import app
+from vesma.health.protocol import HealthReport, ProbeResult, ProbeStatus
+
+runner = CliRunner()
+
+
+def _result(
+    probe_id: str,
+    status: ProbeStatus,
+    *,
+    detail: str = "one line",
+    metrics: dict[str, int | float | str] | None = None,
+) -> ProbeResult:
+    return ProbeResult(
+        probe_id=probe_id,
+        surface="memory",
+        status=status,
+        latency_ms=1.5,
+        metrics=metrics or {},
+        detail=detail,
+    )
+
+
+def _report(statuses: list[ProbeStatus]) -> HealthReport:
+    ids = [
+        "store_roundtrip",
+        "compress_retrieve",
+        "assemble_usage",
+        "graph_status",
+        "recall_recency",
+        "transport",
+        "hooks_wiring",
+    ]
+    return HealthReport(
+        started_at="2026-12-11T09:00:00+00:00",
+        duration_ms=12.0,
+        results=tuple(
+            _result(ids[i], status, metrics={"k": 1}) for i, status in enumerate(statuses)
+        ),
+    )
+
+
+@pytest.fixture
+def patched_runner(monkeypatch: pytest.MonkeyPatch):
+    """Patch the health_cmd runner seam; the fixture exposes:
+
+    * ``set(report)`` — install a fake runner answering ``report``;
+    * ``calls`` — the kwargs of the last fake ``run_probes`` call.
+    """
+    import vesma.cli.health_cmd as cmd
+
+    state: dict[str, object] = {"calls": {}}
+
+    def _set(report: HealthReport) -> None:
+        def fake_run_probes(_settings: object, **kwargs: object) -> HealthReport:
+            state["calls"] = dict(kwargs)
+            return report
+
+        monkeypatch.setattr(cmd, "run_probes", fake_run_probes)
+
+    state["set"] = _set
+    yield state
+    reset_manager()
+
+
+# ── help / registration ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("argv", [["health"], ["health", "check"]])
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_help_exits_zero(argv: list[str], flag: str) -> None:
+    result = runner.invoke(app, [*argv, flag])
+    assert result.exit_code == 0
+    assert "Usage:" in result.output
+
+
+def test_bare_health_equals_check(patched_runner) -> None:
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    bare = runner.invoke(app, ["health"])
+    via_sub = runner.invoke(app, ["health", "check"])
+    assert bare.exit_code == via_sub.exit_code == 0
+    # The only legitimate difference: the per-run history id
+    # (hc-<stamp>-<random>) minted fresh by each invocation.
+    import re
+
+    def normalize(text: str) -> str:
+        return re.sub(r"hc-[0-9TZ]+-[0-9a-f]{8}", "hc-<run-id>", text)
+
+    assert normalize(bare.output) == normalize(via_sub.output)
+
+
+# ── output shapes ─────────────────────────────────────────────────────────────
+
+
+def test_text_report_with_summary(patched_runner) -> None:
+    patched_runner["set"](_report([ProbeStatus.OK, ProbeStatus.WARN]))
+    result = runner.invoke(app, ["health", "check"])
+    assert result.exit_code == 0
+    assert "store_roundtrip" in result.output
+    assert "summary: ok=1 warn=1 fail=0 skip=0" in result.output
+
+
+def test_json_payload_replaces_text_and_is_pure(patched_runner) -> None:
+    patched_runner["set"](_report([ProbeStatus.OK, ProbeStatus.SKIP]))
+    result = runner.invoke(app, ["health", "check", "--json"])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert list(payload) == [
+        "schema",
+        "started_at",
+        "duration_ms",
+        "results",
+        "summary",
+        "exit_code",
+    ]
+    assert payload["schema"] == "vesma.health.v1"
+    assert payload["exit_code"] == 0
+    assert payload["summary"] == {"ok": 1, "warn": 0, "fail": 0, "skip": 1}
+
+
+def test_exit_code_one_on_fail(patched_runner) -> None:
+    patched_runner["set"](_report([ProbeStatus.OK, ProbeStatus.FAIL]))
+    result = runner.invoke(app, ["health", "check"])
+    assert result.exit_code == 1
+
+    result_json = runner.invoke(app, ["health", "check", "--json"])
+    assert json.loads(result_json.output)["exit_code"] == 1
+
+
+# ── usage errors (exit 2) ─────────────────────────────────────────────────────
+
+
+def test_unknown_probe_id_exits_two(patched_runner) -> None:
+    result = runner.invoke(app, ["health", "check", "--probe", "bogus_probe"])
+    assert result.exit_code == 2
+    assert "bogus_probe" in result.output + str(result.stderr_bytes or b"")
+
+
+def test_known_probe_id_accepted(patched_runner) -> None:
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    result = runner.invoke(app, ["health", "check", "--probe", "store_roundtrip"])
+    assert result.exit_code == 0
+
+
+def test_disabled_surface_exits_two(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reset_manager()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+        "health_check:\n"
+        "  enabled: false\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check"])
+        assert result.exit_code == 2
+    finally:
+        reset_manager()
+
+
+def test_invalid_config_exits_two_not_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reset_manager()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+        "health_check:\n"
+        "  probes:\n"
+        "    typo_probe: false\n"  # unknown probe id — loud config error
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check"])
+        assert result.exit_code == 2
+        assert "Traceback" not in (result.output or "")
+    finally:
+        reset_manager()
+
+
+# ── snapshot ──────────────────────────────────────────────────────────────────
+
+
+def test_snapshot_writes_one_health_check_card(
+    patched_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--snapshot forces ONE memory card; the store row carries the tags."""
+    patched_runner["set"](_report([ProbeStatus.OK, ProbeStatus.FAIL]))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check", "--snapshot"])
+        assert result.exit_code == 1  # the FAIL in the synthetic report
+        assert "snapshot written" in result.output
+
+        from vesma.cli._manager import get_manager
+
+        mgr = get_manager(str(cfg))
+        hits = mgr.search("health-check snapshot", tags=["health-check"], include_raw=True)
+        assert len(hits) == 1
+        card = hits[0].memory
+        assert "vesma:checkpoint" in card.tags
+        assert "counts: ok=1 warn=0 fail=1 skip=0" in card.content
+        # The attention section names the failing probe, not the OK one.
+        assert "compress_retrieve [fail]" in card.content
+        assert "store_roundtrip [fail]" not in card.content
+    finally:
+        reset_manager()
+
+
+# ── deep flag pass-through ────────────────────────────────────────────────────
+
+
+def test_deep_flag_reaches_the_runner(patched_runner) -> None:
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    default = runner.invoke(app, ["health", "check"])
+    deep = runner.invoke(app, ["health", "check", "--deep"])
+    assert default.exit_code == deep.exit_code == 0
+    calls: dict[str, object] = patched_runner["calls"]  # type: ignore[assignment]
+    assert calls.get("deep") is True
+
+
+# ── history wiring (Leg B's store plane, called from the CLI layer) ──────────
+
+
+@pytest.fixture
+def persist_spy(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """Capture persist_health_report calls (the CLI's lazy import resolves
+    the module attribute at call time, so patching the module works)."""
+    import vesma.health.store as store_mod
+
+    calls: list[dict[str, object]] = []
+
+    def fake_persist(store: object, report: object, **kwargs: object) -> str:
+        calls.append({"store": store, "report": report, **kwargs})
+        return "hc-fake-run-id"
+
+    monkeypatch.setattr(store_mod, "persist_health_report", fake_persist)
+    return calls
+
+
+def test_history_persisted_by_default(patched_runner, persist_spy) -> None:
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    result = runner.invoke(app, ["health", "check"])
+    assert result.exit_code == 0
+    assert len(persist_spy) == 1
+    assert "history persisted: hc-fake-run-id" in result.output
+
+
+def test_no_store_suppresses_history_for_this_run(patched_runner, persist_spy) -> None:
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    result = runner.invoke(app, ["health", "check", "--no-store"])
+    assert result.exit_code == 0
+    assert persist_spy == []
+    assert "history persisted" not in result.output
+
+
+def test_history_config_master_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """store_history=false in the config: even --store stays off (the
+    config section is the master; the flag only suppresses per run)."""
+    import vesma.health.store as store_mod
+
+    calls: list[object] = []
+
+    def fake_persist(*_a: object, **_k: object) -> str:
+        calls.append("persisted")
+        return "hc-fake-run-id"
+
+    monkeypatch.setattr(store_mod, "persist_health_report", fake_persist)
+    reset_manager()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+        "health_check:\n"
+        "  store_history: false\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check", "--store"])
+        assert result.exit_code == 0
+        assert calls == []
+        assert "history persisted" not in result.output
+    finally:
+        reset_manager()

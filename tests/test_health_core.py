@@ -1,0 +1,326 @@
+"""Wave 5a3651de core — health types, registry, renderers, config, runner.
+
+Covers the shared contract the brief pins:
+
+* ``protocol`` — ProbeStatus/ProbeResult/HealthReport shapes and the
+  four-key summary (pinned key set);
+* ``registry`` — the ordered 7-probe registry, id uniqueness, the
+  registry↔implementation consistency, loud unknown-id validation;
+* ``report`` — the pinned ``vesma.health.v1`` JSON schema (exact key
+  set and key order), the plain-text table, the 0/1 exit contract;
+* ``config`` — HealthCheckConfig defaults, ``gt=0`` timeout, unknown
+  probe-id refusal at validation time, root Settings wiring, env
+  override;
+* ``runner`` — probe exception → FAIL, timeout → FAIL, ``probe_ids``
+  filtering in registry order, per-probe config toggles (a toggled-off
+  probe is ABSENT, not SKIP), the never-raises-out guarantee.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from vesma.config import HealthCheckConfig, Settings
+from vesma.health import (
+    HEALTH_SCHEMA_VERSION,
+    PROBE_FUNCS,
+    PROBE_IDS,
+    PROBES,
+    HealthReport,
+    ProbeResult,
+    ProbeStatus,
+    get_probe_spec,
+    render_json,
+    render_text,
+    report_exit_code,
+    validate_probe_ids,
+)
+from vesma.health import runner as runner_mod
+
+# ── protocol ──────────────────────────────────────────────────────────────────
+
+
+class TestProtocol:
+    def test_status_vocabulary_is_pinned(self) -> None:
+        assert {s.value for s in ProbeStatus} == {"ok", "warn", "fail", "skip"}
+
+    def test_summary_counts_and_exact_keys(self) -> None:
+        report = HealthReport(
+            started_at="2026-12-11T00:00:00+00:00",
+            duration_ms=1.0,
+            results=(
+                _res("a", ProbeStatus.OK),
+                _res("b", ProbeStatus.WARN),
+                _res("c", ProbeStatus.FAIL),
+                _res("d", ProbeStatus.SKIP),
+                _res("e", ProbeStatus.OK),
+            ),
+        )
+        assert report.summary == {"ok": 2, "warn": 1, "fail": 1, "skip": 1}
+        assert list(report.summary) == ["ok", "warn", "fail", "skip"]
+
+    def test_result_is_frozen_and_json_safe_metrics(self) -> None:
+        r = _res("a", ProbeStatus.OK, metrics={"n": 1, "x": 0.5, "s": "v"})
+        with pytest.raises(Exception):  # noqa: B017 — frozen dataclass affinity
+            r.status = ProbeStatus.FAIL  # type: ignore[misc]
+        # int/float/str values serialize cleanly.
+        assert json.dumps(r.metrics) == '{"n": 1, "x": 0.5, "s": "v"}'
+
+
+def _res(
+    probe_id: str, status: ProbeStatus, *, metrics: dict[str, int | float | str] | None = None
+) -> ProbeResult:
+    return ProbeResult(
+        probe_id=probe_id,
+        surface="memory",
+        status=status,
+        latency_ms=1.0,
+        metrics=metrics or {},
+        detail="one line",
+    )
+
+
+# ── registry ──────────────────────────────────────────────────────────────────
+
+
+class TestRegistry:
+    def test_seven_probes_in_pinned_order(self) -> None:
+        assert [s.id for s in PROBES] == [
+            "store_roundtrip",
+            "compress_retrieve",
+            "assemble_usage",
+            "graph_status",
+            "recall_recency",
+            "transport",
+            "hooks_wiring",
+        ]
+
+    def test_ids_unique_and_surfaces_named(self) -> None:
+        assert len(PROBE_IDS) == len(PROBES)
+        for spec in PROBES:
+            assert spec.surface, f"{spec.id} carries no surface"
+            assert spec.description, f"{spec.id} carries no description"
+
+    def test_every_registry_entry_has_exactly_one_implementation(self) -> None:
+        assert set(PROBE_FUNCS) == PROBE_IDS, (
+            "PROBES registry and PROBE_FUNCS implementations drifted"
+        )
+
+    def test_get_probe_spec_roundtrip(self) -> None:
+        spec = get_probe_spec("compress_retrieve")
+        assert spec is not None and spec.surface == "ccr"
+        assert get_probe_spec("nope") is None
+
+    def test_unknown_ids_refused_loudly(self) -> None:
+        with pytest.raises(ValueError, match="bogus_probe"):
+            validate_probe_ids(["store_roundtrip", "bogus_probe"])
+
+
+# ── report ────────────────────────────────────────────────────────────────────
+
+
+class TestReport:
+    def _report(self) -> HealthReport:
+        return HealthReport(
+            started_at="2026-12-11T09:00:00+00:00",
+            duration_ms=42.5,
+            results=(
+                _res("store_roundtrip", ProbeStatus.OK, metrics={"chars_written": 100}),
+                _res("compress_retrieve", ProbeStatus.OK, metrics={"reduction_pct": 90.0}),
+                _res("graph_status", ProbeStatus.WARN, metrics={"fresh_pct": 12.5}),
+                _res("transport", ProbeStatus.SKIP),
+            ),
+        )
+
+    def test_json_schema_exact_key_set_and_order(self) -> None:
+        payload = json.loads(render_json(self._report()))
+        assert list(payload) == [
+            "schema",
+            "started_at",
+            "duration_ms",
+            "results",
+            "summary",
+            "exit_code",
+        ]
+        assert payload["schema"] == HEALTH_SCHEMA_VERSION == "vesma.health.v1"
+        assert list(payload["results"][0]) == [
+            "probe_id",
+            "surface",
+            "status",
+            "latency_ms",
+            "metrics",
+            "detail",
+        ]
+        assert payload["summary"] == {"ok": 2, "warn": 1, "fail": 0, "skip": 1}
+        assert payload["exit_code"] == 0
+
+    def test_json_is_stable_across_calls(self) -> None:
+        assert render_json(self._report()) == render_json(self._report())
+
+    def test_exit_code_fail_vs_clean(self) -> None:
+        assert report_exit_code(self._report()) == 0  # WARN/SKIP allowed
+        failing = HealthReport(
+            started_at="x",
+            duration_ms=1.0,
+            results=(_res("a", ProbeStatus.OK), _res("b", ProbeStatus.FAIL)),
+        )
+        assert report_exit_code(failing) == 1
+
+    def test_text_table_one_row_per_probe_plus_summary(self) -> None:
+        text = render_text(self._report())
+        assert text.splitlines()[0].startswith("PROBE")
+        for probe_id in ("store_roundtrip", "compress_retrieve", "graph_status", "transport"):
+            assert probe_id in text
+        assert "summary: ok=2 warn=1 fail=0 skip=1" in text
+
+    def test_text_marks_carry_status_column(self) -> None:
+        text = render_text(self._report())
+        # The fixed-width status column holds the mark; SKIP/WARN rows
+        # render their mark, and no row renders a FAIL mark here.
+        assert "WARN" in text
+        assert "SKIP" in text
+        assert not any(
+            line[33:37] == "FAIL"
+            for line in text.splitlines()  # status column slice
+        )
+
+
+# ── config ────────────────────────────────────────────────────────────────────
+
+
+class TestConfig:
+    def test_defaults_match_the_brief(self) -> None:
+        cfg = HealthCheckConfig()
+        assert cfg.enabled is True
+        assert cfg.store_history is True
+        assert cfg.snapshot_to_memory is False
+        assert cfg.snapshot_project == "vesma"
+        assert cfg.timeout_s == 10.0
+        assert cfg.probes == {}
+
+    def test_timeout_must_be_positive(self) -> None:
+        with pytest.raises(Exception):  # noqa: B017 — pydantic ValidationError
+            HealthCheckConfig(timeout_s=0)
+
+    def test_unknown_probe_id_is_a_loud_config_error(self) -> None:
+        with pytest.raises(Exception, match="bogus"):
+            HealthCheckConfig(probes={"bogus": False})
+
+    def test_known_probe_ids_accepted(self) -> None:
+        cfg = HealthCheckConfig(probes={"store_roundtrip": False, "transport": True})
+        assert cfg.probes == {"store_roundtrip": False, "transport": True}
+
+    def test_wired_into_root_settings(self) -> None:
+        settings = Settings()
+        assert settings.health_check.snapshot_project == "vesma"
+        assert settings.health_check.timeout_s > 0
+
+    def test_env_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("VESMA_HEALTH_CHECK__TIMEOUT_S", "2.5")
+        monkeypatch.setenv("VESMA_HEALTH_CHECK__SNAPSHOT_TO_MEMORY", "true")
+        settings = Settings()
+        assert settings.health_check.timeout_s == 2.5
+        assert settings.health_check.snapshot_to_memory is True
+
+
+# ── runner ────────────────────────────────────────────────────────────────────
+
+
+def _runner_settings(tmp_path: Path, **cfg_over: object) -> Settings:
+    kwargs: dict[str, object] = {
+        "vesma": {
+            "vault_path": str(tmp_path / "vault"),
+            "data_dir": str(tmp_path / "data"),
+            "db_name": "t.db",
+        },
+        "scanner": {"enabled": False},
+    }
+    if cfg_over:
+        kwargs["health_check"] = cfg_over
+    settings = Settings(**kwargs)  # type: ignore[arg-type]
+    settings.resolve_paths()
+    return settings
+
+
+class _FakeMgr:
+    """Bare manager stand-in — runner semantics tests never touch a store.
+
+    Carries a real (default, pathless-resolved) ``settings`` because the
+    read-only probes read the config sections; no storage is touched.
+    """
+
+    def __init__(self) -> None:
+        self.settings = Settings()
+
+    def close(self) -> None:
+        pass
+
+
+class TestRunner:
+    def test_probe_exception_becomes_fail_never_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings = _runner_settings(tmp_path, probes={"store_roundtrip": True})
+
+        def boom(*_a: object, **_k: object) -> None:
+            raise RuntimeError("synthetic probe crash")
+
+        monkeypatch.setitem(PROBE_FUNCS, "store_roundtrip", boom)
+        report = runner_mod.run_probes(settings, probe_ids=["store_roundtrip"])
+        assert len(report.results) == 1
+        r = report.results[0]
+        assert r.status is ProbeStatus.FAIL
+        assert "synthetic probe crash" in r.detail
+
+    def test_timeout_becomes_fail(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import time as time_mod
+
+        settings = _runner_settings(tmp_path, timeout_s=0.2)
+
+        def sleeper(*_a: object, **_k: object) -> None:
+            time_mod.sleep(1.0)
+
+        monkeypatch.setitem(PROBE_FUNCS, "store_roundtrip", sleeper)
+        report = runner_mod.run_probes(settings, probe_ids=["store_roundtrip"])
+        r = report.results[0]
+        assert r.status is ProbeStatus.FAIL
+        assert "timed out" in r.detail
+
+    def test_probe_ids_filter_keeps_registry_order(self, tmp_path: Path) -> None:
+        settings = _runner_settings(tmp_path)
+        report = runner_mod.run_probes(
+            settings,
+            probe_ids=["hooks_wiring", "store_roundtrip"],
+            _manager=_FakeMgr(),  # type: ignore[arg-type]
+        )
+        assert [r.probe_id for r in report.results] == ["store_roundtrip", "hooks_wiring"]
+
+    def test_config_toggle_removes_probe_from_report(self, tmp_path: Path) -> None:
+        settings = _runner_settings(tmp_path, probes={"store_roundtrip": False})
+        report = runner_mod.run_probes(
+            settings,
+            probe_ids=["store_roundtrip", "hooks_wiring"],
+            _manager=_FakeMgr(),  # type: ignore[arg-type]
+        )
+        assert [r.probe_id for r in report.results] == ["hooks_wiring"]
+
+    def test_disabled_surface_yields_empty_report(self, tmp_path: Path) -> None:
+        settings = _runner_settings(tmp_path, enabled=False)
+        report = runner_mod.run_probes(settings)
+        assert report.results == ()
+        assert report.summary == {"ok": 0, "warn": 0, "fail": 0, "skip": 0}
+
+    def test_timeout_override_wins_over_config(self, tmp_path: Path) -> None:
+        settings = _runner_settings(tmp_path, timeout_s=99.0)
+        # The override only changes the bound, not the outcome — pinned
+        # by running a real (fast) probe under an explicit 5s bound.
+        report = runner_mod.run_probes(
+            settings,
+            probe_ids=["hooks_wiring"],
+            timeout_s=5.0,
+            _manager=_FakeMgr(),  # type: ignore[arg-type]
+        )
+        assert report.results[0].status is ProbeStatus.OK
