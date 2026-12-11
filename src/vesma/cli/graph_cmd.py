@@ -281,8 +281,15 @@ def revoke_cmd(
     ] = False,
     config: str = ConfigOption,
 ) -> None:
-    """Revoke zone grants, multi-zone safe: entries another granted zone
-    still needs stay until its own revoke."""
+    """Close one or more granted ZONES for the graph service user.
+
+    The revoke is multi-zone safe: an ACL entry another still-granted
+    zone needs (the home traverse keystone, a shared ancestor) stays in
+    place until the LAST zone using it is revoked — the granted-zone
+    journal (~/.config/vesma/graph-grants.json) decides what is shared.
+    The removal spec is name-only (the permission triad is an invalid
+    ``setfacl -x`` argument); removal goes through ``distrobox-host-exec``
+    inside a container, exactly like the grant."""
     from vesma.codegraph.acl_grant import GrantError, revoke_zones
 
     try:
