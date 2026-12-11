@@ -324,6 +324,251 @@ def test_history_config_master_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         reset_manager()
 
 
+def test_persist_failure_is_non_fatal(
+    patched_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raising persist_health_report never breaks the check: the report
+    still renders, exit code unchanged, ONE honest stderr line (never a
+    traceback)."""
+    import vesma.health.store as store_mod
+
+    def raising_persist(*_a: object, **_k: object) -> str:
+        raise RuntimeError("synthetic sidecar crash")
+
+    monkeypatch.setattr(store_mod, "persist_health_report", raising_persist)
+    reset_manager()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check"])
+        assert result.exit_code == 0
+        assert "store_roundtrip" in result.output  # the report rendered
+        assert "Traceback" not in result.output
+        assert "history persist failed" in result.stderr
+    finally:
+        reset_manager()
+
+
+def test_vitals_disabled_store_run_is_honest(
+    patched_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """vitals.enabled=false with the store leg on: no sidecar exists —
+    one honest stderr line, exit 0, report intact."""
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    reset_manager()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+        "vitals:\n"
+        "  enabled: false\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check"])
+        assert result.exit_code == 0
+        assert "store_roundtrip" in result.output
+        assert "history plane unavailable" in result.stderr
+    finally:
+        reset_manager()
+
+
+def test_probe_ids_reach_the_runner_in_order(patched_runner) -> None:
+    """--probe (repeatable) passes the id list through, order preserved."""
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    result = runner.invoke(
+        app,
+        [
+            "health",
+            "check",
+            "--no-store",  # hermetic: the pass-through is what is pinned
+            "--probe",
+            "transport",
+            "--probe",
+            "store_roundtrip",
+        ],
+    )
+    assert result.exit_code == 0
+    calls: dict[str, object] = patched_runner["calls"]  # type: ignore[assignment]
+    assert calls.get("probe_ids") == ["transport", "store_roundtrip"]
+
+    runner.invoke(
+        app,
+        [
+            "health",
+            "check",
+            "--no-store",
+            "--probe",
+            "hooks_wiring",
+            "--probe",
+            "transport",
+        ],
+    )
+    assert patched_runner["calls"].get("probe_ids") == [  # type: ignore[union-attr]
+        "hooks_wiring",
+        "transport",
+    ]
+
+
+def test_all_toggled_off_bare_check_is_honest(patched_runner) -> None:
+    """A report with ZERO results never prints the green success line:
+    the honest 'no probes ran' note rides stderr instead."""
+    patched_runner["set"](_report([]))
+    result = runner.invoke(app, ["health", "check", "--no-store"])
+    assert result.exit_code == 0
+    assert "All probes passed" not in result.output
+    assert "no probes ran" in result.stderr
+
+
+def test_snapshot_config_default_writes_the_card(
+    patched_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """health_check.snapshot_to_memory=true in the config triggers the
+    snapshot leg without the --snapshot flag."""
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    reset_manager()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+        "health_check:\n"
+        "  snapshot_to_memory: true\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check"])
+        assert result.exit_code == 0
+        assert "snapshot written" in result.output
+
+        from vesma.cli._manager import get_manager
+
+        mgr = get_manager(str(cfg))
+        hits = mgr.search("health-check snapshot", tags=["health-check"], include_raw=True)
+        assert len(hits) == 1
+    finally:
+        reset_manager()
+
+
+def test_snapshot_failure_is_non_fatal(
+    patched_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raising write_snapshot never replaces the report with a
+    traceback: the report renders, exit code is the report's, ONE stderr
+    line names the failure."""
+    import vesma.cli.health_cmd as cmd
+
+    def raising_snapshot(*_a: object, **_k: object) -> str:
+        raise RuntimeError("synthetic card crash")
+
+    monkeypatch.setattr(cmd, "write_snapshot", raising_snapshot)
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    reset_manager()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check", "--snapshot"])
+        assert result.exit_code == 0  # a failed snapshot is NOT a probe FAIL
+        assert "store_roundtrip" in result.output
+        assert "Traceback" not in result.output
+        assert "snapshot write failed" in result.stderr
+    finally:
+        reset_manager()
+
+
+def test_options_before_subcommand_print_the_note(patched_runner) -> None:
+    """`vesma health --json check`: the options would be silently
+    dropped — the callback prints the stderr note, the subcommand then
+    runs with its own defaults."""
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    result = runner.invoke(app, ["health", "--json", "check"])
+    assert result.exit_code == 0
+    assert "options placed before the subcommand are ignored" in result.stderr
+
+
+def test_json_snapshot_notice_lands_on_stderr_only(
+    patched_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """JSON mode: the snapshot notice rides stderr — stdout stays the
+    pure pinned payload."""
+    patched_runner["set"](_report([ProbeStatus.OK]))
+    reset_manager()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check", "--json", "--snapshot"])
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)  # stdout parses ALONE — pure payload
+        assert payload["schema"] == "vesma.health.v1"
+        assert "snapshot written" in result.stderr
+    finally:
+        reset_manager()
+
+
+def test_history_and_snapshot_carry_the_same_run_id(
+    patched_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--store --snapshot over the REAL store+snapshot legs (the runner
+    seam patched for hermeticity): the sidecar rows and the card content
+    ride ONE run id (the A4 one-identity-per-run contract)."""
+    import re
+
+    from vesma.cli._manager import get_manager
+    from vesma.config import load_settings
+    from vesma.metrics.boundary import create_vitals_store
+
+    patched_runner["set"](_report([ProbeStatus.OK, ProbeStatus.WARN]))
+    reset_manager()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    try:
+        result = runner.invoke(app, ["health", "check", "--snapshot"])
+        assert result.exit_code == 0
+
+        settings = load_settings(str(cfg))
+        sidecar = create_vitals_store(settings)
+        assert sidecar is not None
+        rows = sidecar.health_check_history()
+        assert rows, "history rows must exist on a --store run"
+
+        mgr = get_manager(str(cfg))
+        hits = mgr.search("health-check snapshot", tags=["health-check"], include_raw=True)
+        assert len(hits) == 1
+        card_run = re.search(r"\(run (hc-\S+?)\)", hits[0].memory.content)
+        assert card_run is not None, "the card must name its run id"
+        card_run_id = card_run.group(1)
+        assert {r["run_id"] for r in rows} == {card_run_id}
+    finally:
+        reset_manager()
+
+
 # ── trends: the Leg B renderer wired at the CLI ──────────────────────────────
 
 

@@ -132,3 +132,4 @@ def test_health_surface_registered_and_visible() -> None:
     assert "trends" in health_group.commands, "`vesma health trends` disappeared"
     assert not health_group.commands["trends"].hidden
     assert "health check" in COMMAND_PATHS, "the check path is missing from the live tree"
+    assert "health trends" in COMMAND_PATHS, "the trends path is missing from the live tree"

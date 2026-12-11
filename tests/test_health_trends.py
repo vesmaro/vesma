@@ -25,7 +25,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from vesma.health.trends import MAX_TABLE_ROWS, render_trends_html, render_trends_text
+from vesma.health.trends import (
+    MAX_TABLE_ROWS,
+    MAX_TREND_RUNS,
+    render_trends_html,
+    render_trends_text,
+)
 
 _BASE = 1_760_000_000.0  # 2025-10-09 UTC — a fixed anchor, no flaky "now"
 
@@ -172,6 +177,42 @@ def test_data_table_capped_at_max_rows(tmp_path: Path) -> None:
     # only the data table emits run ids as table cells; the strip/runs
     # sections cap out at MAX_TREND_RUNS and use attrs, not cells
     assert html.count("<td>hc-r") == MAX_TABLE_ROWS
+
+
+def test_run_sections_keep_the_newest_120(tmp_path: Path) -> None:
+    """MAX_TREND_RUNS trims the run-level sections to the NEWEST slice:
+    the strip carries exactly 120 run columns, newest kept, oldest
+    dropped from the run sections (the capped data table may still show
+    the row itself — a different cap)."""
+    total = MAX_TREND_RUNS + 10
+    rows = [
+        _row(run_id=f"hc-run-{i:03d}", probe_id=f"p{i:03d}", offset_s=float(i))
+        for i in range(total)
+    ]
+    _, html = _render(tmp_path, rows)
+    # the status strip renders one <th title="RUN_ID"> column per KEPT run
+    assert html.count('<th title="hc-run-') == MAX_TREND_RUNS
+    newest = f'<span class="muted">hc-run-{total - 1:03d}</span>'
+    assert newest in html  # newest kept
+    assert '<span class="muted">hc-run-000</span>' not in html  # oldest dropped
+    assert f"<td>hc-run-{total - 1:03d}</td>" in html  # newest in the data table too
+
+
+def test_out_of_range_ts_row_is_skipped(tmp_path: Path) -> None:
+    """A FINITE but absurd ts (1e12 — year ~33658) never reaches
+    datetime.fromtimestamp: the row is skipped, rendering survives, in
+    both the HTML and the text renderer."""
+    drifted = _row(run_id="hc-drift", probe_id="ts_out_of_range", offset_s=0)
+    drifted["ts"] = 1_000_000_000_000.0
+    good = _row(run_id="hc-good", probe_id="good", offset_s=1)
+    _, html = _render(tmp_path, [drifted, good])
+    assert "good" in html  # rendering survived
+    assert "ts_out_of_range" not in html  # the drifted row is gone
+    assert "hc-drift" not in html
+
+    text = render_trends_text([drifted, good])
+    assert "good" in text
+    assert "ts_out_of_range" not in text
 
 
 # ── text fallback ─────────────────────────────────────────────────────────────
