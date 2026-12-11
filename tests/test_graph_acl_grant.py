@@ -124,7 +124,9 @@ class TestExecutor:
         monkeypatch.setattr("vesma.codegraph.acl_grant.in_container", lambda: False)
         rows = apply_grant(plan)
         assert [r["action"] for r in rows] == ["granted", "granted"]
-        assert calls[0] == ["setfacl", "-m", "u:954:--x", home]
+        # "--" before the path: a "-"-leading path must never parse as
+        # an option (security spot-check pin).
+        assert calls[0] == ["setfacl", "-m", "u:954:--x", "--", home]
 
     def test_container_runs_via_host_exec(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -175,8 +177,9 @@ class TestExecutor:
         rows = revoke_grant(plan)
         assert [r["action"] for r in rows] == ["revoked", "revoked"]
         # Removal takes the NAME-ONLY spec (the permission triad is an
-        # invalid -x argument — live-host fact).
-        assert calls[0] == ["setfacl", "-x", "u:954", home]
+        # invalid -x argument — live-host fact); "--" guards a
+        # "-"-leading path (security spot-check pin).
+        assert calls[0] == ["setfacl", "-x", "u:954", "--", home]
 
 
 def test_in_container_detection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -233,7 +236,7 @@ class TestZoneModel:
         assert remaining == [str(work.resolve())]
         # Only the zone's own r-x goes (name-only spec); the shared home
         # keystone stays untouched.
-        assert calls == [["setfacl", "-x", "u:954", str(labs.resolve())]]
+        assert calls == [["setfacl", "-x", "u:954", "--", str(labs.resolve())]]
         state = json.loads(state_file.read_text(encoding="utf-8"))
         assert state == {"954": [str(work.resolve())]}
 

@@ -177,6 +177,7 @@ def _run_setfacl(mode: str, plan: GrantPlan, *, dry_run: bool) -> list[dict[str,
             "setfacl",
             verb,
             entry.spec if mode == "grant" else _removal_spec(entry.spec),
+            "--",
             entry.path,
         ]
         try:
@@ -251,7 +252,9 @@ def _zone_key(root: str) -> str:
 
 
 def _revoke_one(entry: AclEntry) -> None:
-    argv = ["setfacl", "-x", _removal_spec(entry.spec), entry.path]
+    # "--" guards against a path that starts with "-" being parsed as
+    # options (security spot-check 2026-12-11, card 991c7347).
+    argv = ["setfacl", "-x", _removal_spec(entry.spec), "--", entry.path]
     try:
         proc = subprocess.run(
             _host_argv(argv), capture_output=True, text=True, timeout=30, check=False
