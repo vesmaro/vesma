@@ -30,6 +30,13 @@ COPY src/ ./src/
 # pyproject.toml [tool.hatch.build.targets.wheel.force-include].
 COPY integrations/ ./integrations/
 COPY scripts/ ./scripts/
+# contrib/zcode-hooks is force-included into the wheel since the
+# one-command self-update wave (card 59644749, vesma/_zcode_hooks) —
+# same forced-include rule as integrations/ and scripts/ above: the
+# source must be in the build context BEFORE pip install, or a fresh
+# hatchling fails with "Forced include not found" (6.19.0 train, image
+# build+smoke gate).
+COPY contrib/zcode-hooks ./contrib/zcode-hooks/
 # federation/gen/python is force-included into the wheel by pyproject.toml
 # ([tool.hatch.build.targets.wheel.force-include] — the vendored gRPC
 # stubs, cli-audit 2026-10-08 finding #2). Provision it in the build
