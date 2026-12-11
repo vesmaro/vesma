@@ -217,3 +217,89 @@ def delete_cmd(
             "[dim]the registration row is gone; "
             "'vesma graph register' brings it back when needed[/dim]"
         )
+
+
+@graph_app.command(name="grant")
+def grant_cmd(
+    roots: Annotated[
+        list[str],
+        typer.Argument(
+            help=(
+                "One or more ZONES to open for the service user — top-level "
+                "directories such as ~/LABs: everything under a granted zone is "
+                "natively visible to the graph."
+            )
+        ),
+    ],
+    service_user: Annotated[
+        str, typer.Option("--service-user", help="The system user the vesma service runs as.")
+    ] = "vesma",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the plan without touching anything.")
+    ] = False,
+    config: str = ConfigOption,
+) -> None:
+    """Open one or more ZONES for the graph service user (card 991c7347,
+    owner directive 2026-12-11: «нативно видеть любые проекты»).
+
+    Grant TOP-LEVEL directories (~/LABs, ~/WORK, …) — every project tree
+    under a granted zone works natively, no per-project grants. The
+    private home itself (mode 700) is the only wall, so its traverse-only
+    (--) entry is part of every plan: that is what lets the service reach
+    the zone at all. No sudo; revoke is multi-zone safe (a shared chain
+    entry stays until the last zone using it is revoked). Honest
+    trade-off: the service user can read world-readable files under your
+    home; private files (0600/0700) stay private.
+    """
+    from vesma.codegraph.acl_grant import GrantError, grant_zones
+
+    try:
+        rows = grant_zones(roots, service_user=service_user, dry_run=dry_run)
+    except GrantError as exc:
+        _refused(exc)
+    console.print("zones: " + ", ".join(roots))
+    for row in rows:
+        console.print(f"  {row['action']:<28} {row['spec']:<12} {row['path']}")
+    console.print(
+        "[dim]note: the service user can now read world-readable files under your home; "
+        "private files (0600/0700) stay private[/dim]"
+    )
+    console.print(f"[dim]revert: vesma graph revoke {' '.join(roots)}[/dim]")
+
+
+@graph_app.command(name="revoke")
+def revoke_cmd(
+    roots: Annotated[
+        list[str],
+        typer.Argument(help="The zone(s) to close again (the ones you granted)."),
+    ],
+    service_user: Annotated[
+        str, typer.Option("--service-user", help="The system user the vesma service runs as.")
+    ] = "vesma",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the plan without touching anything.")
+    ] = False,
+    config: str = ConfigOption,
+) -> None:
+    """Close one or more granted ZONES for the graph service user.
+
+    The revoke is multi-zone safe: an ACL entry another still-granted
+    zone needs (the home traverse keystone, a shared ancestor) stays in
+    place until the LAST zone using it is revoked — the granted-zone
+    journal (~/.config/vesma/graph-grants.json) decides what is shared.
+    The removal spec is name-only (the permission triad is an invalid
+    ``setfacl -x`` argument); removal goes through ``distrobox-host-exec``
+    inside a container, exactly like the grant."""
+    from vesma.codegraph.acl_grant import GrantError, revoke_zones
+
+    try:
+        rows, remaining = revoke_zones(roots, service_user=service_user, dry_run=dry_run)
+    except GrantError as exc:
+        _refused(exc)
+    console.print("zones: " + ", ".join(roots))
+    for row in rows:
+        console.print(f"  {row['action']:<28} {row['spec']:<12} {row['path']}")
+    if remaining:
+        console.print(f"[dim]still granted: {', '.join(remaining)}[/dim]")
+    else:
+        console.print("[dim]no zones left granted for this service user[/dim]")

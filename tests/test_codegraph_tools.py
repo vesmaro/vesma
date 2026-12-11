@@ -1618,3 +1618,160 @@ class TestAuditSurface:
         service.index_project(PROJECT, agent=AGENT)
         assert Path(service.store.db_path).name == "code_graph.db"
         service.close()
+
+
+# ── card 63cc8061: errno-honest root reachability diagnostics ────────────────
+
+
+class TestRootReachabilityDiagnostics:
+    """Owner directive 2026-12-11 (card 63cc8061): ``os.path.isdir``
+    swallows EACCES as False, so every root classification — register,
+    resolve, repoint, list, delete — mislabeled an alive-but-unreadable
+    tree as «missing» (10 of the 12 October «ghosts» were live trees
+    behind the 700 home of the calling user). The battery pins the
+    errno-honest states: a truly missing root keeps the canonical
+    refusal texts and ghost semantics; an unreadable one names the
+    blocked component + server uid, and NEVER lets delete/repoint treat
+    the tree as a ghost."""
+
+    @staticmethod
+    def _walled_repo(tmp_path: Path) -> Path:
+        """A mini repo behind a traversal wall: the parent directory is
+        chmod 000, so even the owner cannot traverse into the child —
+        ``stat(child)`` fails EACCES exactly like a 700 home does for a
+        foreign uid. The caller MUST restore the wall mode in ``finally``
+        (pytest's tmp_path cleanup would otherwise fail)."""
+        wall = tmp_path / "wall"
+        repo = wall / "repo"
+        repo.mkdir(parents=True)
+        (repo / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+        wall.chmod(0o000)
+        return repo
+
+    def test_register_unreadable_root_refused_with_diagnostic(
+        self, tmp_path: Path, mini_repo: Path
+    ) -> None:
+        service, _main = make_service(tmp_path, mini_repo, register=False)
+        repo = self._walled_repo(tmp_path)
+        try:
+            with pytest.raises(
+                GraphConfinementError, match="not readable from the server context"
+            ) as excinfo:
+                service.register_project("walled", str(repo), agent=AGENT)
+            assert "uid=" in str(excinfo.value)
+            rows = [
+                r
+                for r in service._audit.recent("walled")
+                if r["action"] == "manual-register-refused"
+            ]
+            assert len(rows) == 1
+            # Audit hygiene: full path spellings collapse to basenames.
+            assert str(tmp_path) not in json.dumps(rows)
+        finally:
+            (tmp_path / "wall").chmod(0o755)
+            service.close()
+
+    def test_register_missing_root_keeps_canonical_text(
+        self, tmp_path: Path, mini_repo: Path
+    ) -> None:
+        service, _ = make_service(tmp_path, mini_repo, register=False)
+        try:
+            with pytest.raises(GraphConfinementError, match="does not exist on disk") as excinfo:
+                service.register_project("gone", str(tmp_path / "nope"), agent=AGENT)
+            assert "(move the tree first" in str(excinfo.value)
+        finally:
+            service.close()
+
+    def test_register_file_root_refused_as_not_a_directory(
+        self, tmp_path: Path, mini_repo: Path
+    ) -> None:
+        service, _ = make_service(tmp_path, mini_repo, register=False)
+        flat_file = tmp_path / "afile"
+        flat_file.write_text("[project]\n", encoding="utf-8")
+        try:
+            with pytest.raises(GraphConfinementError, match="exists but is not a directory"):
+                service.register_project("filed", str(flat_file), agent=AGENT)
+        finally:
+            service.close()
+
+    def test_index_refuses_unreadable_root_with_diagnostic(
+        self, tmp_path: Path, mini_repo: Path
+    ) -> None:
+        """The resolve/index path (index/status/snippet/coverage/walk)
+        reports the wall, never absence."""
+        service, main = make_service(tmp_path, mini_repo)
+        repo = self._walled_repo(tmp_path)
+        main.projects.append(FakeProject(id="p-w4", name="walled4", paths=[str(repo)]))
+        try:
+            with pytest.raises(GraphConfinementError, match="not readable from the server context"):
+                service.index_project("walled4", agent=AGENT)
+        finally:
+            (tmp_path / "wall").chmod(0o755)
+            service.close()
+
+    def test_list_root_state_distinguishes_unreadable_from_missing(
+        self, tmp_path: Path, mini_repo: Path
+    ) -> None:
+        service, main = make_service(tmp_path, mini_repo)  # PROJECT → mini_repo (live)
+        repo = self._walled_repo(tmp_path)
+        main.projects.append(FakeProject(id="p-w1", name="walled-proj", paths=[str(repo)]))
+        gone = tmp_path / "gone-repo"
+        gone.mkdir()
+        (gone / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+        main.projects.append(FakeProject(id="p-g1", name="gone-proj", paths=[str(gone)]))
+        try:
+            rows = {r["project"]: r for r in service.list_graph_projects(agent=AGENT)["projects"]}
+            assert rows["walled-proj"]["root_state"] == "unreadable"
+            assert rows["walled-proj"]["root_missing"] is False
+            assert rows[PROJECT]["root_state"] == "ok"
+            # Now make the second root TRULY missing: the ghost stays visible.
+            (gone / "pyproject.toml").unlink()
+            gone.rmdir()
+            rows = {r["project"]: r for r in service.list_graph_projects(agent=AGENT)["projects"]}
+            assert rows["gone-proj"]["root_state"] == "missing"
+            assert rows["gone-proj"]["root_missing"] is True
+        finally:
+            (tmp_path / "wall").chmod(0o755)
+            service.close()
+
+    def test_delete_unreadable_root_refused_not_ghost(
+        self, tmp_path: Path, mini_repo: Path
+    ) -> None:
+        """The confirm-gated delete must NOT deregister a tree the server
+        cannot see (today it would: isdir → False = ghost evidence)."""
+        service, main = make_service(tmp_path, mini_repo)
+        repo = self._walled_repo(tmp_path)
+        main.projects.append(FakeProject(id="p-w2", name="walled2", paths=[str(repo)]))
+        try:
+            with pytest.raises(GraphConfinementError, match="deregistration refused"):
+                service.delete_graph_project(
+                    "walled2", agent=AGENT, confirm=True, confirm_name="walled2"
+                )
+            assert main.get_project_by_name("walled2") is not None  # registration survives
+            rows = [r for r in service._audit.recent("walled2") if r["action"] == "delete-refused"]
+            assert len(rows) == 1
+            assert rows[0]["details"]["gate"] == "root unreadable from the server context"
+        finally:
+            (tmp_path / "wall").chmod(0o755)
+            service.close()
+
+    def test_repoint_unreadable_old_root_refused(self, tmp_path: Path, mini_repo: Path) -> None:
+        service, main = make_service(tmp_path, mini_repo)
+        repo = self._walled_repo(tmp_path)
+        main.projects.append(FakeProject(id="p-w3", name="walled2r", paths=[str(repo)]))
+        new_root = tmp_path / "moved-here"
+        new_root.mkdir()
+        (new_root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+        try:
+            with pytest.raises(GraphConfinementError, match="ghosthood cannot be verified"):
+                service.repoint_project("walled2r", str(new_root), agent=AGENT)
+            assert main.get_project_by_name("walled2r").paths[0] == str(repo)
+            rows = [
+                r for r in service._audit.recent("walled2r") if r["action"] == "repoint-refused"
+            ]
+            assert len(rows) == 1
+            # The generic collapse keeps the audit basename-hygienic.
+            assert str(tmp_path) not in json.dumps(rows)
+        finally:
+            (tmp_path / "wall").chmod(0o755)
+            service.close()

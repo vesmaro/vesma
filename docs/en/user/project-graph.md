@@ -353,13 +353,41 @@ A project directory renamed or moved on disk leaves a **ghost**
 registration: the auto path no-ops silently, `vesma_index_project`
 refuses confinement ("registered root is missing on disk"), and — before
 #450 — the only exit was deleting the graph. Ghosts are visible:
-`vesma_list_graph_projects` marks them `root_missing: true`.
+`vesma_list_graph_projects` marks them `root_missing: true`. The verdict
+is errno-honest (card 63cc8061): an alive-but-unreadable tree — a private
+home the service uid cannot traverse — reports `root_state: "unreadable"`
+and is NOT treated as a ghost; registration refusals name the first
+blocked path component and the server uid instead of claiming the root
+does not exist, and delete/repoint refuse to act on unverifiable
+ghosthood.
 
 Repair is one operator command:
 
 ```bash
 vesma graph repoint <project> <new-root>
 ```
+
+### Grant the service access to your tree (card 991c7347)
+
+When the trees EXIST but the service cannot traverse your private home
+(`root_state: "unreadable"`), grant a ZONE — a top-level directory such
+as `~/LABs`: everything under it is natively visible to the graph, one
+command per code zone, no per-project grants:
+
+```bash
+vesma graph grant ~/LABs ~/WORK   # --dry-run prints the plan first
+vesma graph revoke ~/LABs         # multi-zone safe: entries another
+                                  # granted zone needs stay
+```
+
+The grant gives the service user traverse-only (`--x`) on every ancestor
+from your home down and read (`r-x`) on the tree itself. Honest
+trade-off: after the grant the service user can read every
+world-readable file under your home; private files (0600/0700) stay
+private. The grant only touches directories inside your own home and
+refuses everything else. Inside a container (distrobox) the ACLs are
+applied on the host via `distrobox-host-exec` — the container's uid
+space never decides the ACL target.
 
 Gates (loud refusals, audited as action `repoint`, reason `graph-repoint`):
 
