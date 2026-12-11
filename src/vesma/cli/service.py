@@ -624,7 +624,11 @@ def _hooks_ledger_dir() -> Path:
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg:
         return Path(xdg) / "vesma-turn-usage"
-    return Path("/dev/shm") / "vesma-turn-usage"
+    # ADR-0054 hooks contract: /dev/shm is the DOCUMENTED fallback of the
+    # hook ledgers (the contrib scripts resolve the same default) — the
+    # viewer only READS the operator's own tmpfs files here, never creates
+    # temp files; deliberate design, not shared-dir usage.
+    return Path("/dev/shm") / "vesma-turn-usage"  # nosec B108
 
 
 def _read_core_source(settings: Any, *, tail: int) -> list[tuple[str, str, datetime | None]]:
@@ -651,7 +655,7 @@ def _read_core_source(settings: Any, *, tail: int) -> list[tuple[str, str, datet
 def _read_journal_source(*, tail: int) -> list[tuple[str, str, datetime | None]]:
     """Read the journald leg via ``journalctl`` (short-iso output)."""
     import shutil
-    import subprocess
+    import subprocess  # nosec B404 — read-only journalctl query, fixed argv, no shell
 
     if shutil.which("journalctl") is None:
         return []
@@ -672,7 +676,10 @@ def _read_journal_source(*, tail: int) -> list[tuple[str, str, datetime | None]]
         *(f"SYSLOG_IDENTIFIER={identifier}" for identifier in identifiers),
     ]
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=10, check=False)
+        # Fixed argv: binary resolved via shutil.which, arguments are
+        # constants plus manifest-stem identifiers — no shell, no
+        # untrusted input reaches the command line.
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=10, check=False)  # nosec B603
     except (OSError, subprocess.TimeoutExpired):
         return []
     if proc.returncode != 0:
