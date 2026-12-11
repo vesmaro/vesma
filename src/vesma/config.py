@@ -279,6 +279,17 @@ class SearchConfig(BaseModel):
     # regimes: governance +5.2pp (nano) / +1.04pp (lexical), knowledge
     # recall@5 +3.9pp (nano) / +3.7pp (lexical), zero G-neg displacement.
     hybrid_alpha: float = Field(default=0.5, ge=0.0, le=1.0)
+    # Card 95ce32bd (owner directive 2026-12-11 «первым делом, критично»):
+    # the raw RRF merge is date-blind — months-old rows outrank fresh
+    # checkpoints at equal lexical strength (field fact: a «registry»
+    # query surfaced 2026-08 rows while fresh ones existed in the store).
+    # The fused score is multiplied by an exponential decay over the
+    # row's ``created_at`` with THIS half-life in days (30 → a 30-day-old
+    # row keeps half its score, a year-old keeps ~1.5%). The (score desc,
+    # id asc) determinism contract (#280) is untouched: the factor is a
+    # pure function of the row's own data. ``0`` disables the decay
+    # (the pre-card ranking). Env: ``VESMA_SEARCH__RECENCY_HALF_LIFE_DAYS``.
+    recency_half_life_days: float = Field(default=30.0, ge=0.0)
     # ADR-0030 A0 (issue #323) — used/rejected feedback CAPTURE into the
     # append-only ``edge_stats`` table (I5). DEFAULT ON (owner decision
     # 2026-09-28 «graphs on by default»): capture is the fuel

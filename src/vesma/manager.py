@@ -3355,6 +3355,28 @@ class MemoryManager:
         for rank, (mid, _) in enumerate(vector_resolved, start=1):
             scores[mid] = scores.get(mid, 0.0) + alpha / (rrf_k + rank)
 
+        # Recency factor (card 95ce32bd, owner directive 2026-12-11):
+        # the RRF merge above is date-blind, so stale rows outrank fresh
+        # checkpoints at equal lexical strength. Multiply the fused score
+        # by an exponential decay over the row's created_at (half-life
+        # from settings; 0 disables). The score stays a pure function of
+        # the row's own data — the (score desc, id asc) determinism
+        # contract (#280) is untouched, the order between DIFFERENT
+        # scores just now carries time. The age is QUANTIZED TO WHOLE
+        # DAYS: rows created the same day share one factor, so exact-tie
+        # groups (the #280 fixtures create their rows in one session)
+        # survive byte-stable instead of being untied by microsecond
+        # age differences.
+        half_life_days = self.settings.search.recency_half_life_days
+        if half_life_days > 0:
+            now = datetime.now(UTC)
+            for mid, mem in id_to_memory.items():
+                created = getattr(mem, "created_at", None)
+                if created is None or mid not in scores:
+                    continue
+                age_days = float(max(0, (now - created).days))
+                scores[mid] *= 0.5 ** (age_days / half_life_days)
+
         # Search mode: "hybrid" when the vector leg actually contributed a
         # result that survived the predicates and is not already covered by
         # the FTS leg. Vector leg failure (embeddings down) degrades
