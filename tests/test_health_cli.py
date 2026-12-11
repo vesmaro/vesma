@@ -322,3 +322,93 @@ def test_history_config_master_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert "history persisted" not in result.output
     finally:
         reset_manager()
+
+
+# ── trends: the Leg B renderer wired at the CLI ──────────────────────────────
+
+
+def _trends_env(tmp_path: Path, *, vitals_disabled: bool = False) -> Path:
+    """A tmp config for the trends command (the history plane follows the
+    vitals sidecar; `vitals.enabled=false` removes it entirely)."""
+    cfg = tmp_path / "config.yaml"
+    body = (
+        "vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        "  db_name: t.db\n"
+    )
+    if vitals_disabled:
+        body += "vitals:\n  enabled: false\n"
+    cfg.write_text(body)
+    return cfg
+
+
+def _seed_history(cfg: Path, runs: int) -> int:
+    """Persist `runs` full reports into the config's own vitals sidecar;
+    returns the expected row count."""
+    from vesma.config import load_settings
+    from vesma.health.store import persist_health_report
+    from vesma.metrics.boundary import create_vitals_store
+
+    settings = load_settings(str(cfg))
+    sidecar = create_vitals_store(settings)
+    assert sidecar is not None, "the tmp config must enable the vitals plane"
+    for i in range(runs):
+        persist_health_report(sidecar, _report([ProbeStatus.OK] * 7), run_id=f"hc-seed{i}")
+    return runs * len(_report([ProbeStatus.OK] * 7).results)
+
+
+def test_trends_html_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--out` produces the self-contained offline HTML and prints its path."""
+    cfg = _trends_env(tmp_path)
+    assert _seed_history(cfg, runs=2) > 0
+    out = tmp_path / "trends.html"
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    result = runner.invoke(app, ["health", "trends", "--out", str(out)])
+    assert result.exit_code == 0
+    assert out.exists()
+    assert "<title>vesma health trends</title>" in out.read_text(encoding="utf-8")
+    assert "trends report written:" in result.output
+
+
+def test_trends_text_stdout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without --out the text table goes to stdout."""
+    cfg = _trends_env(tmp_path)
+    _seed_history(cfg, runs=1)
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    result = runner.invoke(app, ["health", "trends"])
+    assert result.exit_code == 0
+    assert "vesma health trends" in result.output
+    assert "rows (newest first)" in result.output
+
+
+def test_trends_last_limits_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--last N` bounds the rendered window (3 runs x 7 probes = 21 rows)."""
+    cfg = _trends_env(tmp_path)
+    _seed_history(cfg, runs=3)
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    result = runner.invoke(app, ["health", "trends", "--last", "8"])
+    assert result.exit_code == 0
+    assert "8 rows (newest first)" in result.output
+
+
+def test_trends_empty_history_honest_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty history: honest one-line notice, exit 0 (not a failure)."""
+    cfg = _trends_env(tmp_path)
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    result = runner.invoke(app, ["health", "trends"])
+    assert result.exit_code == 0
+    combined = result.output + str(result.stderr_bytes or b"", encoding="utf-8")
+    assert "no health runs recorded" in combined
+
+
+def test_trends_vitals_disabled_honest_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """vitals.enabled=false: no sidecar exists — honest notice, exit 0."""
+    cfg = _trends_env(tmp_path, vitals_disabled=True)
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    result = runner.invoke(app, ["health", "trends"])
+    assert result.exit_code == 0
+    combined = result.output + str(result.stderr_bytes or b"", encoding="utf-8")
+    assert "history plane unavailable" in combined

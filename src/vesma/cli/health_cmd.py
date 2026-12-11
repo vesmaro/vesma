@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -323,3 +324,63 @@ def check(
         snapshot=snapshot,
         config=config,
     )
+
+
+@health_app.command(name="trends")
+def trends(
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            help="Write the self-contained offline HTML trend report to "
+            "this path (inline CSS/SVG, renders with zero network). "
+            "Without the flag a text table goes to stdout.",
+        ),
+    ] = None,
+    last: Annotated[
+        int,
+        typer.Option(
+            "--last",
+            help="How many recent probe rows to render (newest first; "
+            "clamped to the store's 1..1000 window).",
+        ),
+    ] = 100,
+    config: str = ConfigOption,
+) -> None:
+    """Render trends over the accumulated health-check history.
+
+    Reads the SAME metrics sidecar the check pass writes into (the
+    ``health_check_runs`` rows) and renders per-probe latency
+    sparklines, the status strip (ok/warn/fail/skip per run) and the
+    data table. Reading history never runs probes and is not gated by
+    ``health_check.enabled`` — it answers "how has the product's
+    health trended" from what was already measured. Empty or absent
+    history is reported honestly (exit 0, nothing to render). Exit
+    codes: 0 = history rendered or honestly empty, 2 = config/usage
+    error.
+    """
+    settings = _load_settings_or_exit2(config)
+
+    from vesma.health.store import load_history
+    from vesma.health.trends import render_trends_html, render_trends_text
+    from vesma.metrics.boundary import create_vitals_store
+
+    sidecar = create_vitals_store(settings)
+    if sidecar is None:
+        print(
+            "vesma: history plane unavailable (vitals disabled) — no runs are being recorded",
+            file=sys.stderr,
+        )
+        raise typer.Exit(0)
+    rows = load_history(sidecar, limit=last)
+    if not rows:
+        print(
+            "vesma: no health runs recorded yet — run `vesma health check` first",
+            file=sys.stderr,
+        )
+        raise typer.Exit(0)
+    if out is not None:
+        path = render_trends_html(rows, out_path=out)
+        print(f"trends report written: {path}")
+    else:
+        console.print(render_trends_text(rows))

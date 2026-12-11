@@ -122,14 +122,13 @@ def test_root_help_carries_minus_h_tip() -> None:
 
 
 def test_health_surface_registered_and_visible() -> None:
-    """`vesma health` + `vesma health check` visible; Leg B's `trends`
-    must NOT exist yet (Leg A owns the file first; Leg B appends)."""
+    """`vesma health` + both commands visible — the wave's full surface
+    (check = the probe pass; trends = the history renderer)."""
     assert "health" in CLICK_ROOT.commands, "the health sub-app disappeared"
     health_group = CLICK_ROOT.commands["health"]
     assert not health_group.hidden, "`vesma health` must be visible"
     assert "check" in health_group.commands, "`vesma health check` disappeared"
     assert not health_group.commands["check"].hidden
-    assert "trends" not in health_group.commands, (
-        "`vesma health trends` belongs to Leg B — Leg A must not register it"
-    )
+    assert "trends" in health_group.commands, "`vesma health trends` disappeared"
+    assert not health_group.commands["trends"].hidden
     assert "health check" in COMMAND_PATHS, "the check path is missing from the live tree"
