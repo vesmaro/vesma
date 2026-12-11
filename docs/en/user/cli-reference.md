@@ -1045,7 +1045,7 @@ Semantics shared by the whole family:
 | Rule | Behavior |
 |------|----------|
 | `NAME` xor `--all` | Specify one or the other — both together is a refusal (exit 1) |
-| Bare calls never bulk-mutate | `start` / `stop` / `restart` / `update` without a target refuse loudly with the component list and the `--all` hint; bare `components install` lists what is installable and changes nothing (exit 0); bare `service logs` is a usage error (exit 2) |
+| Bare calls never bulk-mutate | `start` / `stop` / `restart` / `update` without a target refuse loudly with the component list and the `--all` hint; bare `components install` lists what is installable and changes nothing (exit 0); bare `service logs` reads the consolidated sources (ADR-0054 — read-only, exit 0; an unknown `--source` is the usage error, exit 2) |
 | Exit codes | `0` success (informational listings included) · `1` refusal (unknown component, missing target, supervisor unreachable) · `2` usage error |
 | Offline registry | `components status` / `components configs` read disk state and answer with the supervisor down; the live column says "unknown" explicitly instead of failing |
 
@@ -1390,7 +1390,7 @@ vesma service health [component] [--socket PATH]
 vesma service start {component} | --all [--socket PATH]
 vesma service stop {component} | --all [--force] [--socket PATH]
 vesma service restart {component} | --all [--socket PATH]
-vesma service logs {component} [--follow] [--tail N] [--socket PATH]
+vesma service logs {component} | [--source core|journal|hooks|all] [--since DATE] [--follow] [--tail N] [--socket PATH]
 vesma service run [--socket PATH] [--config PATH]
 ```
 
@@ -1403,8 +1403,8 @@ vesma service run [--socket PATH] [--config PATH]
 | `start {component} \| --all` | Start a component (idempotent) — or every installed one in dependency order (topo). |
 | `stop {component} \| --all` | Stop (idempotent), `--force` is the hard kill — `--all` in REVERSE dependency order. |
 | `restart {component} \| --all` | Restart (NOT idempotent by contract) — `--all` in dependency order. |
-| `logs {component}` | Recent component log lines (Text-safe rendering); `--follow` streams. The canonical home of component logs since topology v2. |
-| `run` | Run the service in the foreground: supervisor + control socket + in-process core. |
+| `logs` | Component ring buffer via NAME; without NAME — the consolidated sources `--source core\|journal\|hooks\|all` (default all: timestamp merge, source tags; every line masked; empty output names the sources). Full guide: [logging.md](logging.md). |
+| `run` | Run the service in the foreground: supervisor + control socket + in-process core (console muted when stderr is not a TTY — the core log lives in the file). |
 
 ### `service install`
 

@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from vesma.log_masking import mask_log_text
 from vesma.service.layout import ensure_dir
 
 __all__ = [
@@ -287,6 +288,9 @@ class JournaldSink:
         self.dropped = 0
 
     def emit(self, identifier: str, line: str, *, severity: str = "INFO") -> None:
+        # ADR-0054 node 3: every sink sits behind the masking choke —
+        # journald lines are masked exactly like the file leg.
+        line = mask_log_text(line)
         payload = (
             f"SYSLOG_IDENTIFIER={_journal_escape(identifier)}\n"
             f"MESSAGE={_journal_escape(line)}\n"
@@ -325,6 +329,9 @@ class RotatingFileSink:
 
     def emit(self, identifier: str, line: str, *, severity: str = "INFO") -> None:
         del identifier, severity  # file mode keeps only the raw line
+        # ADR-0054 node 3: the file-mode fallback is a sink too — masked
+        # exactly like the journald leg.
+        line = mask_log_text(line)
         with self._lock:
             self._rotate_if_needed()
             with open(self._path, "a", encoding="utf-8") as fh:
@@ -430,8 +437,14 @@ class HistoryJournal:
         return self._path
 
     def append(self, line: str) -> None:
-        """Append one record; timestamp prefix added here (§3.4/§3.7)."""
+        """Append one record; timestamp prefix added here (§3.4/§3.7).
+
+        ADR-0054 node 3: the journal is a sink too — the line passes the
+        masking choke before the append (the journal carries component
+        output and FSM transitions, masked like every other sink).
+        """
         path = self.path
+        line = mask_log_text(line)
         with self._lock:
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(f"{_timestamp()} {line}\n")
@@ -450,5 +463,11 @@ def emit_child_forward(
     component: str,
     raw_line: str,
 ) -> None:
-    """Forward one raw child stdout/stderr line under its own identifier."""
-    sink.emit(f"vesma-{component}", raw_line.rstrip("\n"), severity="INFO")
+    """Forward one raw child stdout/stderr line under its own identifier.
+
+    ADR-0054 node 3 (condition a): the supervisor forward is THE single
+    place every byte of child output passes — the masking choke sits
+    here so a child leaking a token on stdout never reaches journald or
+    the file-mode sinks unmasked.
+    """
+    sink.emit(f"vesma-{component}", mask_log_text(raw_line.rstrip("\n")), severity="INFO")

@@ -27,6 +27,7 @@ import json
 import logging
 import os
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, NoReturn, TypeVar
 
@@ -472,9 +473,18 @@ def restart(
 
 @service_app.command("logs")
 def logs(
-    component: Annotated[str, typer.Argument(help="Component name from the manifest registry.")],
+    component: Annotated[
+        str | None,
+        typer.Argument(
+            help=(
+                "Component name from the manifest registry — reads the component's "
+                "live ring buffer via the control socket. Omit to read the "
+                "consolidated sources (--source core|journal|hooks|all) instead."
+            )
+        ),
+    ] = None,
     follow: Annotated[
-        bool, typer.Option("--follow", "-f", help="Stream new lines until the component stops.")
+        bool, typer.Option("--follow", "-f", help="Stream new lines until the source stops.")
     ] = False,
     tail: Annotated[
         int,
@@ -483,33 +493,250 @@ def logs(
     socket: Annotated[
         Path | None, typer.Option("--socket", help="Control socket override (tests).")
     ] = None,
-) -> None:
-    """Show recent component logs; --follow streams until the source stops.
-
-    Prints the last `--tail` lines (default 100, capped at 10000 — the
-    same cap the `--tail` option enforces) from the component's log
-    source, or keeps streaming new lines with `--follow`/`-f` until the
-    component stops. The canonical home of component logs since CLI
-    topology v2 (wave B): the former top-level `vesma logs NAME` verb
-    moved here; log lines are OPERATOR DATA rendered through Text() —
-    never through rich markup (a child emitting "[red]…" must not style
-    the trusted CLI) — and an EMPTY result says so explicitly with the
-    source named: silence is never an answer.
-    """
-    if follow:
-        _with_client(
-            socket,
-            lambda client: client.follow_logs(
-                component, lambda line: console.print(Text(line)), tail=tail
+    source: Annotated[
+        str,
+        typer.Option(
+            "--source",
+            help=(
+                "Consolidated source when NAME is omitted: core (the vesma.log "
+                "file leg), journal (journald SYSLOG_IDENTIFIER=vesma*), hooks "
+                "(tmpfs hook ledgers), or all (timestamp merge, default)."
             ),
+        ),
+    ] = "all",
+    since: Annotated[
+        str | None,
+        typer.Option(
+            "--since",
+            help="Only lines with a parseable timestamp at/after this ISO date.",
+        ),
+    ] = None,
+) -> None:
+    """Show component logs (NAME) or the consolidated sources (--source).
+
+    With a component NAME this reads the component's live ring buffer via
+    the control socket — the topology-v2 surface, unchanged. Without a
+    NAME, `--source` selects the consolidated operator view (ADR-0054
+    node 1): the core file leg, journald (SYSLOG_IDENTIFIER=vesma*), the
+    hooks tmpfs ledgers, or the timestamp-merged all. Every printed line
+    passes the masking choke (historic unmasked content must not leak
+    through the viewer), lines render as OPERATOR DATA through Text() —
+    never rich markup — and an EMPTY result names the sources checked:
+    silence is never an answer.
+    """
+    if component is not None:
+        if source != "all":
+            typer.echo(
+                "[hint] --source is ignored with a component NAME (ring buffer "
+                "is the component's source) — omit NAME or drop --source",
+                err=True,
+            )
+        if follow:
+            _with_client(
+                socket,
+                lambda client: client.follow_logs(
+                    component, lambda line: console.print(Text(line)), tail=tail
+                ),
+            )
+            return
+        lines = _with_client(socket, lambda client: client.logs(component, tail=tail))
+        if not lines:
+            console.print(
+                f"no log lines available for {component} ({LOG_SOURCE_NOTE})", style="yellow"
+            )
+            return
+        for line in lines:
+            console.print(Text(line))
+        return
+
+    # ── Consolidated sources (no NAME) ────────────────────────────────────
+    if source not in {"core", "journal", "hooks", "all"}:
+        console.print(f"[red]error:[/red] unknown --source {source!r} (core|journal|hooks|all)")
+        raise typer.Exit(code=2) from None
+    from vesma.cli._manager import load_settings_or_exit
+
+    settings = load_settings_or_exit(None)
+    settings.resolve_paths()
+    since_dt = _parse_since(since) if since else None
+    if since is not None and since_dt is None:
+        console.print(f"[red]Invalid --since date: {since}[/red]")
+        raise typer.Exit(1) from None
+
+    tagged = _read_source_lines(settings, source, tail=tail, since_dt=since_dt)
+    if not tagged:
+        console.print(
+            "no log lines available "
+            f"(checked: {_named_sources(settings, source)})",  # silence is never an answer
+            style="yellow",
         )
         return
-    lines = _with_client(socket, lambda client: client.logs(component, tail=tail))
-    if not lines:
-        console.print(f"no log lines available for {component} ({LOG_SOURCE_NOTE})", style="yellow")
-        return
-    for line in lines:
-        console.print(Text(line))
+    for tag, line in tagged:
+        console.print(Text(f"{tag} {line}"))
+
+
+# ── consolidated source readers (ADR-0054 node 1) ──────────────────────
+
+
+def _parse_since(raw: str) -> datetime | None:
+    """Parse ``--since`` as an ISO date; ``None`` on garbage (caller says)."""
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _parse_line_ts(line: str) -> datetime | None:
+    """Leading ISO-8601 timestamp of a log line, or ``None``.
+
+    Lines carry one of two prefix shapes: the core file leg
+    (``2026-12-11T10:13:53+0300 …``, LoggingConfig.date_format) and the
+    journald short-iso output (``2026-12-11T10:13:53+03:00 …``). Anything
+    else — unparsable at merge — sinks to the tail of the merged view.
+    """
+    head = line[:35].split(" ", 1)[0]
+    if not head or not head[:1].isdigit():
+        return None
+    try:
+        parsed = datetime.fromisoformat(head)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:  # naive prefix — treat as local time
+        return parsed.astimezone()
+    return parsed
+
+
+def _named_sources(settings: Any, source: str) -> str:
+    """The checked-sources sentence for an empty result (never silence)."""
+    parts: list[str] = []
+    if source in {"core", "all"}:
+        parts.append(f"core file {Path(settings.logging.log_file).expanduser()}")
+    if source in {"journal", "all"}:
+        parts.append("journald SYSLOG_IDENTIFIER=vesma*")
+    if source in {"hooks", "all"}:
+        ledgers = [str(Path(p).expanduser()) for p in settings.logging.hooks_ledgers]
+        ledgers.append(str(_hooks_ledger_dir()))
+        parts.append("hook ledgers: " + ", ".join(ledgers))
+    return "; ".join(parts) or f"unknown source {source!r}"
+
+
+def _hooks_ledger_dir() -> Path:
+    """Default hooks-ledger directory (the contrib contract's tmpfs home)."""
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        return Path(xdg) / "vesma-turn-usage"
+    return Path("/dev/shm") / "vesma-turn-usage"
+
+
+def _read_core_source(settings: Any, *, tail: int) -> list[tuple[str, str, datetime | None]]:
+    """Read the core file leg: rotated files oldest-first, then the live file."""
+    log_path = Path(settings.logging.log_file).expanduser()
+    rotated: list[Path] = []
+    try:
+        for candidate in log_path.parent.glob(log_path.name + ".*"):
+            suffix = candidate.name[len(log_path.name) + 1 :]
+            if suffix.isdigit():
+                rotated.append(candidate)
+    except OSError:
+        rotated = []
+    rotated.sort(key=lambda p: int(p.name[len(log_path.name) + 1 :]), reverse=True)
+    lines: list[str] = []
+    for path in [*rotated, log_path]:
+        try:
+            lines.extend(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            continue
+    return [("core", line, _parse_line_ts(line)) for line in lines[-tail:]]
+
+
+def _read_journal_source(*, tail: int) -> list[tuple[str, str, datetime | None]]:
+    """Read the journald leg via ``journalctl`` (short-iso output)."""
+    import shutil
+    import subprocess
+
+    if shutil.which("journalctl") is None:
+        return []
+    try:
+        from vesma.cli.components import _manifest_stems
+
+        stems = sorted(_manifest_stems())
+    except Exception:
+        stems = []
+    identifiers = ["vesma", *(f"vesma-{stem}" for stem in stems)]
+    args = [
+        "journalctl",
+        "--quiet",
+        "--no-pager",
+        "--output=short-iso",
+        "-n",
+        str(tail),
+        *(f"SYSLOG_IDENTIFIER={identifier}" for identifier in identifiers),
+    ]
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    return [
+        ("journal", line, _parse_line_ts(line)) for line in proc.stdout.splitlines() if line.strip()
+    ]
+
+
+def _read_hooks_source(settings: Any, *, tail: int) -> list[tuple[str, str, datetime | None]]:
+    """Read the hooks tmpfs ledgers (untrusted-append content — masked)."""
+    dirs = [Path(p).expanduser() for p in settings.logging.hooks_ledgers]
+    dirs.append(_hooks_ledger_dir())
+    lines: list[str] = []
+    seen: set[Path] = set()
+    for directory in dirs:
+        if directory in seen or not directory.is_dir():
+            continue
+        seen.add(directory)
+        for ledger in sorted(directory.glob("*.json")):
+            try:
+                lines.extend(ledger.read_text(encoding="utf-8", errors="replace").splitlines())
+            except OSError:
+                continue
+    return [("hooks", line, _parse_line_ts(line)) for line in lines[-tail:]]
+
+
+def _read_source_lines(
+    settings: Any,
+    source: str,
+    *,
+    tail: int,
+    since_dt: datetime | None = None,
+) -> list[tuple[str, str]]:
+    """Read masked, source-tagged lines for one consolidated source.
+
+    Every line passes the masking choke BEFORE it leaves the process —
+    the viewer must not become the leak channel for historic unmasked
+    content (ADR-0054 node 3, viewer choke). ``all`` merges by parsed
+    timestamp (unparsable lines sink to the tail, no deduplication — the
+    node-4 console mute keeps the sets disjoint).
+    """
+    from vesma.log_masking import mask_log_text
+
+    if source == "all":
+        items = [
+            *_read_core_source(settings, tail=tail),
+            *_read_journal_source(tail=tail),
+            *_read_hooks_source(settings, tail=tail),
+        ]
+        items.sort(key=lambda item: (item[2].timestamp() if item[2] else float("inf"), item[0]))
+        items = items[-tail:]
+    elif source == "core":
+        items = _read_core_source(settings, tail=tail)
+    elif source == "journal":
+        items = _read_journal_source(tail=tail)
+    elif source == "hooks":
+        items = _read_hooks_source(settings, tail=tail)
+    else:
+        raise ValueError(f"unknown --source {source!r} (core|journal|hooks|all)")
+    if since_dt is not None:
+        boundary = since_dt if since_dt.tzinfo else since_dt.astimezone()
+        items = [item for item in items if item[2] and item[2] >= boundary]
+    return [(tag, mask_log_text(line)) for tag, line, _ts in items]
 
 
 # ── verb: run — the supervisor entrypoint (server side) ───────────────
@@ -568,7 +795,12 @@ def run(
         _fail("no component manifests found — install components first (wave W4)")
 
     settings = load_settings_or_exit(config)
-    setup_logging(settings)
+    setup_logging(settings, console_mode="auto")
+    # ADR-0054 node 2: retention sweeps in the service cycle (start +
+    # every 24h, daemon thread; the CLI never sweeps).
+    from vesma.logging_setup import start_retention_loop
+
+    start_retention_loop(settings)
     host, port = settings.api.host, settings.api.port
     if settings.runtime.uvicorn_workers != 1:
         # The in-process core is ONE process by contract (SL §3.1); the
