@@ -35,6 +35,7 @@ vesma [GLOBAL-OPTIONS] SUBCOMMAND [SUBCOMMAND-OPTIONS] [ARGS]
 | [`filter`](#filter) | Запуск контекстного фильтра для записи |
 | [`serve`](#serve) | Запустить HTTP API-сервер (FastAPI / Uvicorn) |
 | [`mcp-server`](#mcp-server) | Запустить MCP stdio-сервер для VS Code Copilot |
+| [`mcp-bridge`](#mcp-bridge) | Запустить stdio↔HTTP-мост MCP (фронт коннектора плагина) |
 | [`migrate from-ai-brain`](#migrate-from-ai-brain) | Однократный импорт из устаревшей установки `ai-brain` |
 | [`auth`](#auth) | Bearer-токены (`auth token`) и TOTP 2FA (`auth totp`) |
 | [`integration`](#integration) | Развёртывание / проверка слоя интеграции (полный гайд: [integration-guide.md](integration-guide.md)) |
@@ -772,6 +773,31 @@ VESMA_AUTO_COLLECT=1 vesma mcp-server
 ```
 
 Полный список инструментов — в [mcp-tools.md](mcp-tools.md), развертывание в харнес — в [integration-guide.md](integration-guide.md).
+
+---
+
+## `mcp-bridge`
+
+Запустить stdio↔HTTP-мост MCP — транспортный фронт command-коннектора плагина хаба (волна «один организм»). Каждый MCP-запрос харнеса по stdio пересылается на каноническую loopback-плоскость инжектора, ответ возвращается без изменений: носитель идентичности — нет собственной авторизации, нет мутации тел, цель только loopback.
+
+```text
+vesma mcp-bridge [OPTIONS]
+```
+
+| Опция | По умолчанию | Описание |
+|-------|-------------|---------- |
+| `--config / -c` | — | Путь к `config.yaml`. |
+
+Апстрим берётся из `VESMA_URL` (по умолчанию `http://127.0.0.1:8789/mcp/`); любой не-loopback адрес отвергается на старте — мост отдаёт токен харнеса своей цели, и внешняя цель стала бы эксфильтрацией. Токен харнеса идёт через env `VESMA_TOKEN` или `VESMA_TOKEN_FILE` (строка `VESMA_TOKEN=...`; по умолчанию `~/.secrets/vesma-zcode.env`) — никогда не argv и не файл, который пишет эта команда. Пересылка только инструментов: `tools/list` и `tools/call` релеятся 1:1.
+
+### Примеры
+
+```bash
+# То, что исполняет vesma-connector.sh плагина хаба после ensure + сверки версий
+VESMA_URL=http://127.0.0.1:8789/mcp/ vesma mcp-bridge
+```
+
+Список инструментов — в [mcp-tools.md](mcp-tools.md). Шим со стороны плагина живёт в хабе `Korrnals/agent-plugins` (`plugins/vesma/mcp/vesma-connector.sh`).
 
 ---
 

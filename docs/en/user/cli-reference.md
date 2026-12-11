@@ -34,6 +34,7 @@ vesma [GLOBAL-OPTIONS] SUBCOMMAND [SUBCOMMAND-OPTIONS] [ARGS]
 | [`filter`](#filter) | Run the Context Filter on a memory |
 | [`serve`](#serve) | Start the HTTP API server (FastAPI / Uvicorn) |
 | [`mcp-server`](#mcp-server) | Start the MCP stdio server for VS Code Copilot |
+| [`mcp-bridge`](#mcp-bridge) | Run the stdio<->HTTP MCP bridge (the plugin connector front) |
 | [`migrate from-ai-brain`](#migrate-from-ai-brain) | One-shot import from a legacy `ai-brain` install |
 | [`auth`](#auth) | API bearer tokens (`auth token`) and TOTP 2FA (`auth totp`) |
 | [`integration`](#integration) | Deploy / verify the integration layer (`setup` / `update` / `verify` / `detect` / `uninstall`; full guide: [integration-guide.md](integration-guide.md)) |
@@ -720,6 +721,31 @@ VESMA_AUTO_COLLECT=1 vesma mcp-server
 ```
 
 See [mcp-tools.md](mcp-tools.md) for the full tool list and [integration-guide.md](integration-guide.md) for the harness wiring.
+
+---
+
+## `mcp-bridge`
+
+Run the stdio<->HTTP MCP bridge — the transport front of the hub plugin's command connector (the one-organism wave). Every MCP request the harness sends over stdio is forwarded to the loopback injector plane and the answer is relayed back untouched: an identity carrier — no auth of its own, no body mutation, loopback-only target guard.
+
+```text
+vesma mcp-bridge [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--config / -c` | — | Path to `config.yaml`. |
+
+The upstream comes from `VESMA_URL` (default `http://127.0.0.1:8789/mcp/`); any non-loopback target is refused at startup — the bridge ships the harness token to its target, so an off-box target would exfiltrate it. The harness token rides the `VESMA_TOKEN` env or `VESMA_TOKEN_FILE` (a `VESMA_TOKEN=...` line; default `~/.secrets/vesma-zcode.env`) — never argv, never a file this command writes. Tools-only forwarding: `tools/list` and `tools/call` relay 1:1.
+
+### Examples
+
+```bash
+# What the hub plugin's vesma-connector.sh execs after ensure + version sync
+VESMA_URL=http://127.0.0.1:8789/mcp/ vesma mcp-bridge
+```
+
+See [mcp-tools.md](mcp-tools.md) for the tool list. The plugin-side shim lives in the `Korrnals/agent-plugins` hub (`plugins/vesma/mcp/vesma-connector.sh`).
 
 ---
 
