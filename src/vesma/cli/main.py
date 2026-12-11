@@ -3041,6 +3041,18 @@ from vesma.cli.awareness_cmd import awareness_app  # noqa: E402
 app.add_typer(awareness_app, name="awareness")
 
 
+# ── health (systematic functional health probes, wave 5a3651de) ───────
+#    Bare `vesma health` = `vesma health check` — one pass over the
+#    vesma.health probe registry (memory roundtrip, CCR, assemble/
+#    usage, code-graph status, recall recency, service transport,
+#    hooks wiring). Distinct from `vesma doctor` (installation state):
+#    this is the FUNCTIONAL probe pass; trends/history land with Leg B.
+
+from vesma.cli.health_cmd import health_app  # noqa: E402
+
+app.add_typer(health_app, name="health")
+
+
 def _metrics_command_token(argv: list[str]) -> str | None:
     """The subcommand token of this invocation, or None for help/version runs.
 
