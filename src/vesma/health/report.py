@@ -23,6 +23,7 @@ import json
 from typing import Any
 
 from vesma.health.protocol import HealthReport, ProbeResult
+from vesma.health.registry import get_probe_spec
 
 __all__ = ["HEALTH_SCHEMA_VERSION", "render_json", "render_text", "report_exit_code"]
 
@@ -33,20 +34,6 @@ HEALTH_SCHEMA_VERSION = "vesma.health.v1"
 #: Status display column (fixed width, plain text — no ANSI escapes so
 #: the table stays pipe-safe).
 _STATUS_MARKS = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL", "skip": "SKIP"}
-
-#: The metric promoted into the text table's "key metric" column, per
-#: probe (first present key wins). Kept narrow and readable — the FULL
-#: metric dict is one `--json` away.
-_KEY_METRIC_PRIORITY = (
-    "reduction_pct",
-    "fresh_pct",
-    "top_age_days",
-    "chars_written",
-    "blocks_included",
-    "api_port",
-    "lifecycle_hooks",
-    "projects",
-)
 
 
 def report_exit_code(report: HealthReport) -> int:
@@ -62,8 +49,15 @@ def report_exit_code(report: HealthReport) -> int:
 
 
 def _key_metric(result: ProbeResult) -> str:
-    """One readable key metric for the text row (``k=v``), or ``—``."""
-    for key in _KEY_METRIC_PRIORITY:
+    """One readable key metric for the text row (``k=v``), or ``—``.
+
+    The preference order lives ON the registry
+    (``ProbeSpec.key_metrics`` — single point of truth, shared with the
+    snapshot renderer); a result whose probe is unknown to the registry
+    (drift) falls back to its first metric.
+    """
+    spec = get_probe_spec(result.probe_id)
+    for key in spec.key_metrics if spec is not None else ():
         if key in result.metrics:
             value = result.metrics[key]
             if isinstance(value, float):

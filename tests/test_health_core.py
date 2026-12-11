@@ -118,6 +118,15 @@ class TestRegistry:
         with pytest.raises(ValueError, match="bogus_probe"):
             validate_probe_ids(["store_roundtrip", "bogus_probe"])
 
+    def test_every_probe_declares_headline_metrics(self) -> None:
+        """The registry is the single point of truth for the renderers'
+        headline metric (report text column + snapshot card): every spec
+        carries a non-empty ordered preference of identifier keys."""
+        for spec in PROBES:
+            assert spec.key_metrics, f"{spec.id} declares no key_metrics"
+            for key in spec.key_metrics:
+                assert key.isidentifier(), f"{spec.id}: bad key metric {key!r}"
+
 
 # ── report ────────────────────────────────────────────────────────────────────
 
@@ -298,14 +307,75 @@ class TestRunner:
         )
         assert [r.probe_id for r in report.results] == ["store_roundtrip", "hooks_wiring"]
 
-    def test_config_toggle_removes_probe_from_report(self, tmp_path: Path) -> None:
+    def test_config_toggle_removes_probe_from_implicit_run(self, tmp_path: Path) -> None:
+        """Full-registry run: a toggled-off probe is ABSENT (it did not
+        run — it is not a SKIP)."""
         settings = _runner_settings(tmp_path, probes={"store_roundtrip": False})
+        report = runner_mod.run_probes(settings, _manager=_FakeMgr())  # type: ignore[arg-type]
+        ids = [r.probe_id for r in report.results]
+        assert "store_roundtrip" not in ids
+        assert set(ids) == {s.id for s in PROBES} - {"store_roundtrip"}
+
+    def test_explicit_but_disabled_probe_is_an_honest_skip_row(self, tmp_path: Path) -> None:
+        """--probe under a config toggle: the requested-but-disabled probe
+        STAYS in the report as a SKIP row (never a silent green pass)."""
+        settings = _runner_settings(tmp_path, probes={"transport": False})
         report = runner_mod.run_probes(
             settings,
-            probe_ids=["store_roundtrip", "hooks_wiring"],
+            probe_ids=["transport", "hooks_wiring"],
             _manager=_FakeMgr(),  # type: ignore[arg-type]
         )
+        assert [r.probe_id for r in report.results] == ["transport", "hooks_wiring"]
+        skipped = report.results[0]
+        assert skipped.status is ProbeStatus.SKIP
+        assert skipped.detail == "disabled by health_check.probes toggle"
+        assert skipped.latency_ms == 0.0
+        assert skipped.metrics == {}
+
+    def test_default_run_covers_registry_in_order(self, tmp_path: Path) -> None:
+        """run_probes without probe_ids covers EVERY registry probe, in
+        registry order — presence+order is the contract (statuses vary:
+        the bare fake manager makes most probes FAIL honestly)."""
+        settings = _runner_settings(tmp_path)
+        report = runner_mod.run_probes(settings, _manager=_FakeMgr())  # type: ignore[arg-type]
+        assert [r.probe_id for r in report.results] == [s.id for s in PROBES]
+
+    def test_own_manager_close_failure_is_swallowed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The runner-built manager failing to close never masks the
+        report (the report still comes back, never raises out)."""
+        settings = _runner_settings(tmp_path)
+
+        class _BrokenCloseMgr(_FakeMgr):
+            def close(self) -> None:
+                raise RuntimeError("synthetic close crash")
+
+        monkeypatch.setattr(runner_mod, "_manager_for", lambda _s: _BrokenCloseMgr())
+        report = runner_mod.run_probes(settings, probe_ids=["hooks_wiring"])
         assert [r.probe_id for r in report.results] == ["hooks_wiring"]
+        assert report.results[0].status is ProbeStatus.OK
+
+    def test_project_tag_defaults_to_config_snapshot_project(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_probe(_mgr: object, **kwargs: object) -> ProbeResult:
+            captured.update(kwargs)
+            return ProbeResult(
+                probe_id="store_roundtrip",
+                surface="memory",
+                status=ProbeStatus.OK,
+                latency_ms=0.0,
+                metrics={},
+                detail="fake",
+            )
+
+        monkeypatch.setitem(PROBE_FUNCS, "store_roundtrip", fake_probe)
+        settings = _runner_settings(tmp_path)
+        runner_mod.run_probes(settings, probe_ids=["store_roundtrip"], _manager=_FakeMgr())  # type: ignore[arg-type]
+        assert captured["project_tag"] == settings.health_check.snapshot_project == "vesma"
 
     def test_disabled_surface_yields_empty_report(self, tmp_path: Path) -> None:
         settings = _runner_settings(tmp_path, enabled=False)

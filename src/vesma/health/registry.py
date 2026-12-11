@@ -37,6 +37,23 @@ __all__ = [
 ]
 
 
+#: The headline-metric preference per probe, carried ON the registry
+#: entry (single point of truth): both renderers (:mod:`vesma.health.report`
+#: text table, :mod:`vesma.health.snapshot` card) consume
+#: ``ProbeSpec.key_metrics`` — first PRESENT key wins, per probe result.
+#: The metrics themselves stay owned by the probes; this is display
+#: preference only.
+_PROBE_KEY_METRICS: dict[str, tuple[str, ...]] = {
+    "store_roundtrip": ("chars_written",),
+    "compress_retrieve": ("reduction_pct",),
+    "assemble_usage": ("blocks_included",),
+    "graph_status": ("fresh_pct", "projects"),
+    "recall_recency": ("top_age_days",),
+    "transport": ("api_port",),
+    "hooks_wiring": ("lifecycle_hooks",),
+}
+
+
 #: The audit/attribution agent slug every probe acts under (PG7-style
 #: attribution for the graph reads; the ``agent:`` tag on the probe's own
 #: memory row). A slug, not a secret.
@@ -67,12 +84,17 @@ class ProbeSpec:
         description: One line — what the probe verifies.
         toggle: Default on/off when the config ``probes`` dict does not
             name this id (``{}`` = every probe at its default).
+        key_metrics: Ordered headline-metric preference for the
+            renderers (first key PRESENT in a result's metrics wins);
+            the registry is the single point of truth for "which number
+            represents this probe at a glance".
     """
 
     id: str
     surface: str
     description: str
     toggle: bool
+    key_metrics: tuple[str, ...] = ()
 
 
 #: The ordered registry (the run order). KEEP IN SYNC with
@@ -88,6 +110,7 @@ PROBES: list[ProbeSpec] = [
             "delete it by id in finally (a leftover row = FAIL)"
         ),
         toggle=True,
+        key_metrics=("chars_written",),
     ),
     ProbeSpec(
         id="compress_retrieve",
@@ -97,6 +120,7 @@ PROBES: list[ProbeSpec] = [
             "the strict negatives (bogus hash, wrong-issuer validation)"
         ),
         toggle=True,
+        key_metrics=("reduction_pct",),
     ),
     ProbeSpec(
         id="assemble_usage",
@@ -106,6 +130,7 @@ PROBES: list[ProbeSpec] = [
             "issued and an empty-touched usage_report is accepted"
         ),
         toggle=True,
+        key_metrics=("blocks_included",),
     ),
     ProbeSpec(
         id="graph_status",
@@ -115,6 +140,7 @@ PROBES: list[ProbeSpec] = [
             "roots, poisoned files, parse errors, freshness (no reindex)"
         ),
         toggle=True,
+        key_metrics=("fresh_pct", "projects"),
     ),
     ProbeSpec(
         id="recall_recency",
@@ -124,6 +150,7 @@ PROBES: list[ProbeSpec] = [
             "only on a staleness inversion (older row above a fresher one)"
         ),
         toggle=True,
+        key_metrics=("top_age_days",),
     ),
     ProbeSpec(
         id="transport",
@@ -133,6 +160,7 @@ PROBES: list[ProbeSpec] = [
             "endpoint) with a short timeout; SKIP when no service runs"
         ),
         toggle=True,
+        key_metrics=("api_port",),
     ),
     ProbeSpec(
         id="hooks_wiring",
@@ -142,6 +170,7 @@ PROBES: list[ProbeSpec] = [
             "the autocompression knob state (OK/SKIP only, never FAILs)"
         ),
         toggle=True,
+        key_metrics=("lifecycle_hooks",),
     ),
 ]
 

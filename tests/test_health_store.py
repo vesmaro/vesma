@@ -184,6 +184,9 @@ def test_refuses_drifted_metric_shapes(tmp_path: Path) -> None:
         {"ok_key": True},  # bool refused (int-by-shape strictness)
         {("tuple",): 1},  # non-str key
         {f"k{i}": i for i in range(33)},  # over the 32-entry bound
+        {"k": float("inf")},  # non-finite number
+        {"k": float("nan")},  # non-finite number
+        {"k": 10**13},  # over the sane-report number cap
     ]
     for metrics in bad_maps:
         assert (
@@ -206,6 +209,8 @@ def test_refuses_bad_scalars_and_slugs(tmp_path: Path) -> None:
     refusals: list[dict[str, Any]] = [
         {"run_id": ""},
         {"run_id": "two\nlines"},
+        {"run_id": "two\rlines"},  # CR: terminal line-washer, not just \n
+        {"run_id": "esc\x1b[31m"},  # ESC: ANSI escape head into terminal output
         {"run_id": "x" * 257},
         {"probe_id": ""},
         {"surface": "two\nlines"},

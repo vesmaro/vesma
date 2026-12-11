@@ -120,6 +120,14 @@ def _run_check(
 
     report = run_probes(settings, probe_ids=probe_ids, deep=deep)
 
+    # ONE run identity per invocation: the history rows and the snapshot
+    # card carry the SAME correlation id (a --store --snapshot run joins
+    # by it). The pinned JSON v1 stays frozen — the id rides the card
+    # text and the store rows only.
+    from vesma.health.store import new_run_id
+
+    run_id = new_run_id()
+
     # History accumulation (Leg B's store plane, wired at the CLI layer
     # so run_probes stays side-effect-free for library callers): one row
     # per probe into the SAME metrics sidecar. The config section is the
@@ -127,7 +135,7 @@ def _run_check(
     # by the sink's refuse-and-log discipline — a broken sidecar never
     # breaks the check itself. A disabled vitals plane means no sidecar
     # exists to write into (create_vitals_store answers None) — the run
-    # is then simply not persisted.
+    # is then simply not persisted, and the CLI says so honestly.
     history_run_id: str | None = None
     if store and cfg.store_history:
         try:
@@ -135,22 +143,51 @@ def _run_check(
             from vesma.metrics.boundary import create_vitals_store
 
             sidecar = create_vitals_store(settings)
-            if sidecar is not None:
-                history_run_id = persist_health_report(sidecar, report)
+            if sidecar is None:
+                print(
+                    "vesma: history plane unavailable (vitals disabled) — "
+                    "this run is not recorded in the trends store",
+                    file=sys.stderr,
+                )
+            else:
+                history_run_id = persist_health_report(sidecar, report, run_id=run_id)
         except Exception:  # telemetry must never sink the report
             logging.getLogger(__name__).debug(
                 "health history persist failed (non-fatal)", exc_info=True
             )
+            print(
+                "vesma: history persist failed (non-fatal) — this run is "
+                "not recorded in the trends store",
+                file=sys.stderr,
+            )
 
     # The --snapshot leg (or the config's per-run default): ONE memory
     # card summarizing the run. Built through the CLI manager singleton
-    # — the runner's own manager is already closed by now.
+    # — the runner's own manager is already closed by now. A failed card
+    # write must NOT replace the whole report with a traceback: one
+    # stderr line, rendering continues, the exit code stays the
+    # report's (a failed snapshot is not a probe FAIL).
     snapshot_requested = snapshot or cfg.snapshot_to_memory
     snapshot_id: str | None = None
     if snapshot_requested:
         from vesma.cli._manager import get_manager
 
-        snapshot_id = write_snapshot(get_manager(config), report, project_tag=cfg.snapshot_project)
+        try:
+            snapshot_id = write_snapshot(
+                get_manager(config),
+                report,
+                project_tag=cfg.snapshot_project,
+                run_id=run_id,
+            )
+        except Exception as exc:
+            print(f"vesma: snapshot write failed: {exc}", file=sys.stderr)
+
+    if not report.results:
+        # Honesty over a green lie: an empty report is not "all passed".
+        print(
+            "vesma: no probes ran — check health_check.probes toggles / --probe selection",
+            file=sys.stderr,
+        )
 
     if json_output:
         # The JSON payload is the pinned scripted surface — pure on
@@ -166,10 +203,10 @@ def _run_check(
         if snapshot_id is not None:
             console.print(f"[green]✓[/green] snapshot written: {snapshot_id}")
         code = report_exit_code(report)
-        if code == 0:
-            console.print("[green]All probes passed (warnings/skips allowed).[/green]")
-        else:
+        if code != 0:
             console.print("[red]✗ One or more probes failed — see above.[/red]")
+        elif report.results:
+            console.print("[green]All probes passed (warnings/skips allowed).[/green]")
     raise typer.Exit(report_exit_code(report))
 
 

@@ -109,7 +109,22 @@ class TestStoreRoundtrip:
     def test_write_and_read_surface_agree(self, manager: MemoryManager) -> None:
         result = probe_mod.run_store_roundtrip(manager, **KW)
         assert result.metrics["chars_written"] > 0
-        assert "health-probe" in result.detail or result.status is ProbeStatus.OK
+        assert "roundtrip ok" in result.detail
+
+    def test_written_but_not_surfaced_is_fail(
+        self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A row written but never surfaced by the nonce search is a FAIL
+        (the add→search roundtrip leg), even when the delete succeeds."""
+        from unittest.mock import patch
+
+        with (
+            patch.object(MemoryManager, "search", return_value=[]),
+            patch.object(MemoryManager, "delete", return_value=True),
+        ):
+            result = probe_mod.run_store_roundtrip(manager, **KW)
+        assert result.status is ProbeStatus.FAIL
+        assert "did not surface" in result.detail
 
 
 # ── compress_retrieve ─────────────────────────────────────────────────────────
@@ -128,6 +143,16 @@ class TestCompressRetrieve:
         manager.settings.ccr.enabled = False
         result = probe_mod.run_compress_retrieve(manager, **KW)
         assert result.status is ProbeStatus.SKIP
+
+    def test_skip_when_compress_yields_no_marker(
+        self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A compress below the marker floor (no hash) is honest SKIP —
+        nothing to verify, not a failure."""
+        monkeypatch.setattr(manager, "compress_content", lambda *a, **k: {"reduction_pct": 0.0})
+        result = probe_mod.run_compress_retrieve(manager, **KW)
+        assert result.status is ProbeStatus.SKIP
+        assert "no marker hash" in result.detail
 
     def test_fail_when_roundtrip_breaks(
         self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
@@ -165,6 +190,24 @@ class TestAssembleUsage:
         assert result.status is ProbeStatus.SKIP
         assert "vitals" in result.detail
 
+    def test_skip_when_no_metrics_id_issued(
+        self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Assemble ran but the vitals boundary issued no id → SKIP."""
+        monkeypatch.setattr(manager, "record_assemble_vitals", lambda *_a, **_k: None)
+        result = probe_mod.run_assemble_usage(manager, **KW)
+        assert result.status is ProbeStatus.SKIP
+        assert "no metrics_id" in result.detail
+
+    def test_fail_when_usage_report_refused(
+        self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An id issued but the empty-touched report refused → FAIL."""
+        monkeypatch.setattr(manager, "record_usage_vitals", lambda *_a, **_k: None)
+        result = probe_mod.run_assemble_usage(manager, **KW)
+        assert result.status is ProbeStatus.FAIL
+        assert "NOT accepted" in result.detail
+
 
 @pytest.fixture
 def manager_vitals_off() -> Iterator[MemoryManager]:
@@ -188,6 +231,22 @@ def manager_vitals_off() -> Iterator[MemoryManager]:
 # ── graph_status ──────────────────────────────────────────────────────────────
 
 
+class _FakeGraphSvc:
+    """Stand-in for the codegraph service (the probe reads only)."""
+
+    def __init__(self, projects: list[dict[str, Any]], status_payload: dict[str, Any]) -> None:
+        self._projects = projects
+        self._status_payload = status_payload
+        self.status_calls: list[str] = []
+
+    def list_graph_projects(self, *, agent: str) -> dict[str, Any]:
+        return {"projects": list(self._projects)}
+
+    def status(self, project: str, *, agent: str) -> dict[str, Any]:
+        self.status_calls.append(project)
+        return dict(self._status_payload)
+
+
 class TestGraphStatus:
     def test_ok_on_empty_registration_set(self, manager: MemoryManager) -> None:
         result = probe_mod.run_graph_status(manager, **KW)
@@ -205,6 +264,53 @@ class TestGraphStatus:
             probe_mod.run_graph_status(manager, **KW)
             idx.assert_not_called()
             reg.assert_not_called()
+
+    def test_skip_when_graph_disabled(self, manager: MemoryManager) -> None:
+        manager.settings.code_graph.enabled = False
+        result = probe_mod.run_graph_status(manager, **KW)
+        assert result.status is ProbeStatus.SKIP
+        assert "not configured" in result.detail
+
+    def test_warn_on_anomalies(
+        self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One root_missing row + parse errors + low freshness → WARN, the
+        anomalies named in detail and carried in metrics (never FAIL)."""
+        svc = _FakeGraphSvc(
+            projects=[
+                {"project": "p1", "registered": True, "root_missing": True, "files": 10},
+            ],
+            status_payload={"parse_error_count": 2, "staleness": {"fresh_percent": 12.5}},
+        )
+        monkeypatch.setattr("vesma.codegraph.service.get_graph_service", lambda _mgr: svc)
+        result = probe_mod.run_graph_status(manager, **KW)
+        assert result.status is ProbeStatus.WARN
+        assert result.metrics["projects"] == 1
+        assert result.metrics["root_missing"] == 1
+        assert result.metrics["parse_errors"] == 2
+        assert result.metrics["fresh_pct"] == 12.5
+        assert "missing root" in result.detail
+        assert "parse error" in result.detail
+        assert "12.5%" in result.detail
+
+    def test_detail_read_cap_is_bounded(
+        self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Six registered projects → exactly GRAPH_STATUS_DETAIL_CAP
+        per-project status reads (a bounded read by contract)."""
+        from vesma.health.registry import GRAPH_STATUS_DETAIL_CAP
+
+        svc = _FakeGraphSvc(
+            projects=[
+                {"project": f"p{i}", "registered": True, "root_missing": False, "files": 5}
+                for i in range(6)
+            ],
+            status_payload={"parse_error_count": 0, "staleness": {"fresh_percent": 99.0}},
+        )
+        monkeypatch.setattr("vesma.codegraph.service.get_graph_service", lambda _mgr: svc)
+        result = probe_mod.run_graph_status(manager, **KW)
+        assert result.status is ProbeStatus.OK
+        assert len(svc.status_calls) == GRAPH_STATUS_DETAIL_CAP
 
 
 # ── recall_recency ────────────────────────────────────────────────────────────
@@ -243,6 +349,44 @@ class TestRecallRecency:
         assert result.metrics["inversions"] == 1
         assert result.metrics["top_age_days"] == 90
 
+    def test_naive_created_at_never_fails(
+        self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """tz-naive created_at rows exist in the wild (the import path
+        falls back to naive datetime.now()) — the probe normalizes them
+        BEFORE the arithmetic and stays OK/WARN, never FAIL."""
+        naive_top = SearchResult(
+            memory=Memory(
+                content="a checkpoint with a naive stamp",
+                created_at=datetime.now(),
+                tags=[f"project:{PROJECT_TAG}", "agent:x", "vesma:note"],
+            ),
+            score=1.0,
+            search_type="fts",
+        )
+        naive_fresher = SearchResult(
+            memory=Memory(
+                content="a fresher checkpoint, also naive",
+                created_at=datetime.now() + timedelta(minutes=1),
+                tags=[f"project:{PROJECT_TAG}", "agent:x", "vesma:note"],
+            ),
+            score=0.9,
+            search_type="fts",
+        )
+
+        # Naive top hit alone: OK with a real age metric.
+        monkeypatch.setattr(manager, "search", lambda *a, **k: [naive_top])
+        result = probe_mod.run_recall_recency(manager, **KW)
+        assert result.status is ProbeStatus.OK, result.detail
+        assert result.metrics["top_age_days"] == 0
+
+        # Naive hits in BOTH scan positions (the inversion arithmetic):
+        # still never FAIL.
+        monkeypatch.setattr(manager, "search", lambda *a, **k: [naive_top, naive_fresher])
+        result = probe_mod.run_recall_recency(manager, **KW)
+        assert result.status is ProbeStatus.WARN
+        assert result.metrics["inversions"] == 1
+
     def test_never_fails_on_internal_error(
         self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -262,7 +406,7 @@ class TestTransport:
     def test_skip_when_no_supervisor(
         self, manager: MemoryManager, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("vesma.service.doctor_checks._supervisor_alive", lambda: False)
+        monkeypatch.setattr("vesma.service.doctor_checks.supervisor_alive", lambda: False)
         result = probe_mod.run_transport(manager, **KW)
         assert result.status is ProbeStatus.SKIP
         assert result.metrics["supervisor_alive"] == 0
@@ -272,7 +416,7 @@ class TestTransport:
     ) -> None:
         from vesma.service.health import ProbeResult as SvcProbeResult
 
-        monkeypatch.setattr("vesma.service.doctor_checks._supervisor_alive", lambda: True)
+        monkeypatch.setattr("vesma.service.doctor_checks.supervisor_alive", lambda: True)
 
         class _Reachable:
             def __init__(self, *_a: Any, **_k: Any) -> None:
@@ -291,7 +435,7 @@ class TestTransport:
     ) -> None:
         from vesma.service.health import ProbeResult as SvcProbeResult
 
-        monkeypatch.setattr("vesma.service.doctor_checks._supervisor_alive", lambda: True)
+        monkeypatch.setattr("vesma.service.doctor_checks.supervisor_alive", lambda: True)
 
         class _Dead:
             def __init__(self, *_a: Any, **_k: Any) -> None:
@@ -311,9 +455,12 @@ class TestTransport:
 
 class TestHooksWiring:
     def test_informational_ok_with_knob_metrics(self, manager: MemoryManager) -> None:
+        from vesma.hooks import HOOK_ACTIONS
+
         result = probe_mod.run_hooks_wiring(manager, **KW)
         assert result.status is ProbeStatus.OK
-        assert result.metrics["lifecycle_hooks"] == 3
+        # The metric is DERIVED from the hooks registry, never hardcoded.
+        assert result.metrics["lifecycle_hooks"] == len(HOOK_ACTIONS)
         assert "auto_compress" in result.metrics
 
     def test_ok_or_skip_only_never_fails(self, manager: MemoryManager) -> None:

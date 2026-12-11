@@ -11,9 +11,12 @@ value in the history cannot break out into the markup.
 Input rows are the dicts :meth:`MetricsStore.health_check_history`
 returns (``ts``/``run_id``/``probe_id``/``surface``/``status``/
 ``latency_ms``/``metrics``/``detail``, newest first). The renderer is
-defensive: a row whose ``ts`` is not a number is skipped, non-finite
-latencies render as an em dash, unknown statuses get the neutral gray —
-rendering must survive drifted history, not crash on it.
+defensive: a row whose ``ts`` is not a number — or is a FINITE number
+outside the plausible epoch window (negative, or past the year-2100
+cap; ``1e12``-class drift must never reach ``datetime.fromtimestamp``)
+— is skipped, non-finite latencies render as an em dash, unknown
+statuses get the neutral gray — rendering must survive drifted
+history, not crash on it.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ from typing import Any
 __all__ = [
     "MAX_TABLE_ROWS",
     "MAX_TREND_RUNS",
+    "MAX_VALID_TS",
     "render_trends_html",
     "render_trends_text",
 ]
@@ -50,6 +54,13 @@ _UNKNOWN_COLOR = "#d0d7de"  # statuses outside the enum (drifted history)
 #: markup (a 90-day history at one-minute runs would be megabytes of SVG).
 MAX_TREND_RUNS = 120
 MAX_TABLE_ROWS = 500
+
+#: Upper epoch bound for a row's ``ts`` (2100-01-01 UTC). A FINITE but
+#: out-of-range stamp (``1e12``-class drift) is refused in
+#: :func:`_clean_rows` — passing it to ``datetime.fromtimestamp`` would
+#: crash the renderer (OverflowError/OSError/ValueError depending on the
+#: platform), and rendering must survive drifted history.
+MAX_VALID_TS = 4102444800.0
 
 _SPARK_W = 420
 _SPARK_H = 80
@@ -76,7 +87,8 @@ def _fmt_ts(ts: float) -> str:
 def _clean_rows(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Coerce reader rows into renderer-safe dicts; unplaceable rows skip.
 
-    ``ts`` must parse to a finite float (it anchors everything); every
+    ``ts`` must parse to a finite float inside ``[0, MAX_VALID_TS]``
+    (it anchors everything); every
     string field is coerced via ``str()`` (the HTML layer escapes them);
     ``latency_ms`` keeps ``None`` when not a finite number (rendered as
     an em dash); ``metrics`` keeps dicts only.
@@ -87,7 +99,7 @@ def _clean_rows(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
             ts = float(row["ts"])
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        if not math.isfinite(ts):
+        if not math.isfinite(ts) or ts < 0 or ts > MAX_VALID_TS:
             continue
         latency = row.get("latency_ms")
         latency_f: float | None = None

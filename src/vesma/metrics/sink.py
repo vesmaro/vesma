@@ -156,6 +156,17 @@ _TURN_TS_MAX = 4_102_444_800.0  # 2100-01-01 UTC — absurd-future refusal
 _IDENTITY_LIMIT = 128  # harness/session/project/agent slug cap (awareness precedent)
 
 
+def _has_control_chars(value: str) -> bool:
+    """True when the string carries C0 control characters or DEL.
+
+    Slugs destined for terminal output (run/probe/surface ids, detail
+    lines) must be single-LINE and escape-free: a bare ``"\\n" in value``
+    check misses ``\\r`` (terminal line-washer) and ``\\x1b`` (ANSI
+    escape head). Refused upstream of any write.
+    """
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def _project_stage_stats(stats: dict[str, Any]) -> dict[str, Any]:
     """Allowlisted flattening of the assemble stats dict (never verbatim).
 
@@ -1333,8 +1344,15 @@ class MetricsStore(VerbLedgerMixin):
                 ("surface", surface),
                 ("detail", detail),
             ):
-                if not isinstance(sval, str) or not sval or len(sval) > 256 or "\n" in sval:
-                    raise ValueError(f"{name} must be a non-empty single-line string")
+                if (
+                    not isinstance(sval, str)
+                    or not sval
+                    or len(sval) > 256
+                    or _has_control_chars(sval)
+                ):
+                    raise ValueError(
+                        f"{name} must be a non-empty single-line string without control characters"
+                    )
             if (
                 isinstance(latency_ms, bool)
                 or not isinstance(latency_ms, (int, float))

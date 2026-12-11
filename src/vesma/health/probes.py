@@ -83,6 +83,15 @@ def _spec(probe_id: str) -> ProbeSpec:
     return found
 
 
+def _as_aware(dt: datetime) -> datetime:
+    """Normalize a possibly tz-naive datetime to UTC-aware (assumed UTC).
+
+    Naive stamps reach the health plane from legacy/import paths; the
+    probe arithmetic (age, inversion scan) requires a common tzinfo.
+    """
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
 # ── 1. store_roundtrip (surface: memory) ──────────────────────────────────────
 
 
@@ -468,11 +477,16 @@ def run_recall_recency(
             "empty store or query drifted out of the corpus",
         )
     now = datetime.now(UTC)
-    top_age_days = max((now - hits[0].memory.created_at).days, 0)
+    # tz-naive created_at rows exist in the wild (import_.py falls back
+    # to naive datetime.now()) — normalize BEFORE any arithmetic, or the
+    # `now(UTC) - naive` subtraction raises TypeError and this
+    # never-FAIL probe would FAIL.
+    top_created = _as_aware(hits[0].memory.created_at)
+    top_age_days = max((now - top_created).days, 0)
     inversion = [
         idx
         for idx, hit in enumerate(hits[1:], start=1)
-        if hit.memory.created_at > hits[0].memory.created_at
+        if _as_aware(hit.memory.created_at) > top_created
     ]
     metrics: dict[str, int | float | str] = {
         "top_age_days": top_age_days,
@@ -513,11 +527,13 @@ def run_transport(
     """
     spec = _spec("transport")
     t0 = time.monotonic()
-    from vesma.service.doctor_checks import _supervisor_alive
+    # The doctor's PUBLIC seam — the underscore predicate stays private
+    # to the doctor's internals.
+    from vesma.service.doctor_checks import supervisor_alive
     from vesma.service.health import TcpChecker
 
-    supervisor_alive = _supervisor_alive()
-    if not supervisor_alive:
+    alive = supervisor_alive()
+    if not alive:
         return _result(
             spec,
             ProbeStatus.SKIP,
@@ -572,7 +588,9 @@ def run_hooks_wiring(
     spec = _spec("hooks_wiring")
     t0 = time.monotonic()
     try:
-        import vesma.hooks as hooks_mod  # noqa: F401 — import smoke check
+        # The import is the smoke check AND the metric source: the
+        # lifecycle-hook truth is the hooks module's own action registry.
+        import vesma.hooks as hooks_mod
     except Exception as exc:
         return _result(
             spec,
@@ -583,8 +601,9 @@ def run_hooks_wiring(
             "informational only — see the doctor's MCP transport check)",
         )
     hooks = mgr.settings.hooks
+    lifecycle_hooks = len(hooks_mod.HOOK_ACTIONS)
     metrics: dict[str, int | float | str] = {
-        "lifecycle_hooks": 3,  # pre_llm_call, on_session_start, post_tool_call
+        "lifecycle_hooks": lifecycle_hooks,
         "auto_compress": int(hooks.auto_compress),
         "max_output_chars": hooks.max_output_chars,
         "post_tool_call_deadline_ms": hooks.post_tool_call_deadline_ms,
@@ -596,7 +615,7 @@ def run_hooks_wiring(
         ProbeStatus.OK,
         t0,
         metrics,
-        "hooks config present (3 lifecycle hooks); "
+        f"hooks config present ({lifecycle_hooks} lifecycle hooks); "
         f"auto_compress={'on' if hooks.auto_compress else 'off'}",
     )
 
