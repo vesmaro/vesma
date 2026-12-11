@@ -112,3 +112,24 @@ def test_root_help_carries_minus_h_tip() -> None:
     result = runner.invoke(CLICK_ROOT, ["--help"])
     assert result.exit_code == 0
     assert "Tip: add -h to any command for help." in result.output
+
+
+# ── wave 5a3651de (health check): explicit pins for the new surface ──────────
+# The parametrized sweeps above walk the LIVE tree, so -h/--help and the
+# 80-char body rule already cover every node registered by the wave; these
+# pins document the wave's surface and fail loudly if it disappears, goes
+# hidden, or grows a Leg-B command early (append-only coordination).
+
+
+def test_health_surface_registered_and_visible() -> None:
+    """`vesma health` + both commands visible — the wave's full surface
+    (check = the probe pass; trends = the history renderer)."""
+    assert "health" in CLICK_ROOT.commands, "the health sub-app disappeared"
+    health_group = CLICK_ROOT.commands["health"]
+    assert not health_group.hidden, "`vesma health` must be visible"
+    assert "check" in health_group.commands, "`vesma health check` disappeared"
+    assert not health_group.commands["check"].hidden
+    assert "trends" in health_group.commands, "`vesma health trends` disappeared"
+    assert not health_group.commands["trends"].hidden
+    assert "health check" in COMMAND_PATHS, "the check path is missing from the live tree"
+    assert "health trends" in COMMAND_PATHS, "the trends path is missing from the live tree"

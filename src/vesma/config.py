@@ -1777,6 +1777,56 @@ class AwarenessConfig(BaseModel):
     heartbeat_rate_limit_per_minute: int = Field(default=30, ge=0, le=10_000)
 
 
+class HealthCheckConfig(BaseModel):
+    """Systematic health-check probes (wave 5a3651de, ``vesma health check``).
+
+    Governs the probe registry in :mod:`vesma.health` — what runs, how
+    long each probe may take, and which side effects (history rows,
+    memory snapshot cards) a run leaves behind. The probes themselves
+    are in-process over the manager/sdk; a run writes NOTHING to memory
+    except the store-roundtrip probe's own tagged row (deleted in
+    ``finally``) and — when enabled — one snapshot summary card.
+
+    Canonical env override: ``VESMA_HEALTH_CHECK__TIMEOUT_S`` /
+    ``VESMA_HEALTH_CHECK__SNAPSHOT_PROJECT`` / …
+    """
+
+    # Master switch for the whole surface. ``false`` makes
+    # `vesma health check` refuse with a clean usage error (exit 2) —
+    # the operator disabled the surface, the command must not run it
+    # silently.
+    enabled: bool = True
+    # Write every run into the metrics store (Leg B wires the writer;
+    # the knob exists from day one so the config surface is stable).
+    store_history: bool = True
+    # Write ONE summary card into memory after every run (the periodic
+    # snapshot; ``vesma health check --snapshot`` forces it for one run).
+    snapshot_to_memory: bool = False
+    # Project tag for the snapshot card (the probe's own rows use it
+    # too, so a health run's writes are project-scoped and recallable).
+    snapshot_project: str = "vesma"
+    # Per-probe wall-clock bound, seconds. A probe exceeding it becomes
+    # a FAIL result ("timed out") — bounded best-effort-by-abandonment,
+    # never a hang.
+    timeout_s: float = Field(default=10.0, gt=0)
+    # Per-probe toggle, keyed by registry probe id. ``{}`` = every probe
+    # at its registry default (all on). A probe mapped to ``false`` is
+    # ABSENT from the run's report (it did not run — not a SKIP). An
+    # unknown key is a LOUD config error (validated below) — a typo'd id
+    # must never silently disable the probe the operator thinks they
+    # disabled (and never silently enable nothing).
+    probes: dict[str, bool] = Field(default_factory=dict)
+
+    @field_validator("probes")
+    @classmethod
+    def _probes_are_known_ids(cls, value: dict[str, bool]) -> dict[str, bool]:
+        """Refuse unknown probe ids LOUDLY at config-validation time."""
+        from vesma.health.registry import validate_probe_ids
+
+        validate_probe_ids(value)
+        return value
+
+
 class UpdatesConfig(BaseModel):
     """Update-check configuration (issue #445).
 
@@ -1981,6 +2031,7 @@ class Settings(BaseSettings):
     codemode: CodeModeConfig = CodeModeConfig()
     updates: UpdatesConfig = Field(default_factory=UpdatesConfig)
     awareness: AwarenessConfig = AwarenessConfig()
+    health_check: HealthCheckConfig = HealthCheckConfig()
     logging: LoggingConfig = LoggingConfig()
     # M5: declarative policy rules (loaded from YAML or set programmatically)
     policies: dict[str, Any] = Field(default_factory=dict)

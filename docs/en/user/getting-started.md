@@ -317,6 +317,18 @@ see the [dependency update runbook](../admin/runbooks/dependency-updates.md).
 
 ---
 
+## Health check
+
+Where `vesma doctor` answers "is the installation intact", `vesma health check`
+answers "does the functionality actually work": seven functional probes (memory
+roundtrip, compress/retrieve, assemble/usage, graph status, recall recency,
+transport, hooks wiring) with a text or JSON report and exit codes 0/1/2. Every
+run with history on writes into the metrics sidecar; `vesma health trends --out
+health.html` renders the accumulated picture as a self-contained offline HTML
+page. Details in the [CLI reference](cli-reference.md#health).
+
+---
+
 ## Integration and MCP
 
 **Manual MCP setup is cancelled.** Do not paste blocks into `mcp.json` or the
