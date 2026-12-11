@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.19.0] — 2026-12-11
+
 ### Added
 
 - **The self-update trust boundary is now a written contract: "What the system leg executes" in the CLI reference** (card f2ba397e) (`docs/en/user/cli-reference.md`, `docs/ru/user/cli-reference.md` the new subsection, `docs/en/user/getting-started.md`, `docs/ru/user/getting-started.md` a pointer note) — the system-profile and service legs run `sudo -n <console-script> vesma system update`, and that console script lives in the user's venv: root executes code from a user-writable tree. The boundary is the same as the manual ritual the one command replaced (a non-interactive sudo already implies root; materialization runs as root over pinned requirements), but it had never been stated — now the docs name it, say Vesma targets single-user machines, and record the future hardening option (a root-owned staging copy) as a tracked card instead of silence.
