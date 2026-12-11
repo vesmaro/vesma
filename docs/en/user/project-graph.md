@@ -376,6 +376,7 @@ command per code zone, no per-project grants:
 
 ```bash
 vesma graph grant ~/LABs ~/WORK   # --dry-run prints the plan first
+vesma graph grants list           # every issued grant, verified live (getfacl)
 vesma graph revoke ~/LABs         # multi-zone safe: entries another
                                   # granted zone needs stay
 ```
@@ -385,9 +386,16 @@ from your home down and read (`r-x`) on the tree itself. Honest
 trade-off: after the grant the service user can read every
 world-readable file under your home; private files (0600/0700) stay
 private. The grant only touches directories inside your own home and
-refuses everything else. Inside a container (distrobox) the ACLs are
-applied on the host via `distrobox-host-exec` — the container's uid
-space never decides the ACL target.
+refuses everything else.
+
+Works natively BOTH on the host and inside distrobox: on the host the
+ACLs apply directly, inside a container they go through
+`distrobox-host-exec` — the container's uid space never decides the ACL
+target. The report always prints the CANONICAL granted paths: a zone
+reached through a box-home symlink shows the real host path it granted,
+so `revert:` echoes exactly what to revoke. `grants list` reads the
+grants journal and verifies every zone live with `getfacl` — each zone
+is `granted`, `MISSING` or `drifted` (the perms changed by other means).
 
 Gates (loud refusals, audited as action `repoint`, reason `graph-repoint`):
 

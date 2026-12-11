@@ -54,6 +54,53 @@ def _resolve_level(level_str: str) -> int:
     return logging.INFO
 
 
+class _EarlyDiagnosticsSink(_PrivateRotatingFileHandler):
+    """The config-load-time diagnostics sink (see
+    :func:`attach_early_diagnostics_sink`). The class identity itself is
+    the removal marker: :func:`setup_logging` drops instances of this
+    class from the ``vesma`` logger when it configures the real
+    handlers."""
+
+
+def attach_early_diagnostics_sink() -> None:
+    """Capture config-load-time diagnostics into the log FILE (owner
+    directive 2026-12-11: «вывод должен быть чистым… записи — в логах»).
+
+    Some warnings fire while the config loads — BEFORE any command has
+    configured logging (the federation mTLS pinning hint is the visible
+    one), so they reach the terminal through logging's ``lastResort``
+    stderr fallback and pollute every command's output. Attaching a
+    private rotating file handler at the DEFAULT log path to the
+    ``vesma`` logger makes those records land in the log file instead;
+    :func:`setup_logging` removes this handler again when a command (or
+    a long-running surface) configures the real logging. Best-effort:
+    an unwritable path silently keeps the old behavior."""
+    from vesma.config import LoggingConfig
+
+    path = Path(LoggingConfig().log_file).expanduser()
+    try:
+        ensure_private_dir(path.parent)
+        # Idempotent: repeated invocations (tests, in-process re-runs)
+        # must not stack sinks.
+        vesma_logger = logging.getLogger("vesma")
+        vesma_logger.handlers[:] = [
+            h for h in vesma_logger.handlers if not isinstance(h, _EarlyDiagnosticsSink)
+        ]
+        sink = _EarlyDiagnosticsSink(
+            filename=str(path),
+            maxBytes=10 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        sink.setLevel(logging.INFO)
+        sink.setFormatter(
+            logging.Formatter(fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+        logging.getLogger("vesma").addHandler(sink)
+    except OSError:
+        logging.getLogger(__name__).debug("early diagnostics sink unavailable", exc_info=True)
+
+
 def setup_logging(settings: Settings, *, verbose: bool = False) -> None:
     """Configure root logging from ``settings.logging``.
 
@@ -72,6 +119,13 @@ def setup_logging(settings: Settings, *, verbose: bool = False) -> None:
     # Clear existing handlers so repeated calls (e.g. in tests) don't stack.
     root.handlers.clear()
     root.setLevel(level)
+
+    # The early diagnostics sink (attach_early_diagnostics_sink) is now
+    # redundant: the real handlers below carry everything it captured.
+    vesma_logger = logging.getLogger("vesma")
+    vesma_logger.handlers[:] = [
+        h for h in vesma_logger.handlers if not isinstance(h, _EarlyDiagnosticsSink)
+    ]
 
     # ── Console handler (stderr) ────────────────────────────────────────
     console = logging.StreamHandler()

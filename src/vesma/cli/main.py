@@ -178,6 +178,13 @@ def main(
     global _verbose, _quiet
     _verbose = verbose
     _quiet = quiet
+    # Owner directive 2026-12-11: every command's output is clean —
+    # config-load-time diagnostics (the federation mTLS pinning hints)
+    # belong to the log FILE, not the terminal. The early sink captures
+    # what fires before any command configures the real logging.
+    from vesma.logging_setup import attach_early_diagnostics_sink
+
+    attach_early_diagnostics_sink()
     if quiet:
         # cli-audit 2026-10-08 (P2): federation mTLS hints are WARNING
         # records emitted at config-load time — before any command sets up

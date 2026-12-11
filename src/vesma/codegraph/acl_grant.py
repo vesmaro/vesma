@@ -30,6 +30,7 @@ import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 logger = logging.getLogger(__name__)
 
@@ -140,12 +141,20 @@ def plan_grant(root: str, service_uid: int) -> GrantPlan:
 
 
 def in_container() -> bool:
-    """True when this process runs inside a container whose passwd does
-    not describe the host (distrobox keeps host execution reachable via
-    ``distrobox-host-exec``)."""
-    if os.path.exists("/run/host/etc/passwd"):
-        return True
-    return bool(os.environ.get("DISTROBOX_ENTER_PATH"))
+    """True when this process runs inside a distrobox/container — the host
+    side is then reached through ``distrobox-host-exec``.
+
+    Evidence: the distrobox/container env markers
+    (``DISTROBOX_ENTER_PATH``, ``DISTROBOX_ENTER_ENV``, ``CONTAINER_ID``)
+    or the container marker files (``/run/.containerenv``, ``/.dockerenv``).
+    ``/run/host/etc/passwd`` alone is NOT evidence: an OSTree host carries
+    ``/run/host`` too (systemd/tooling bind the host root there), and the
+    6.19.0 misfire ran ``distrobox-host-exec`` ON the host because of it
+    (owner report 2026-12-11 — the host's own grant refused)."""
+    for var in ("DISTROBOX_ENTER_PATH", "DISTROBOX_ENTER_ENV", "CONTAINER_ID"):
+        if os.environ.get(var, "").strip():
+            return True
+    return os.path.exists("/run/.containerenv") or os.path.exists("/.dockerenv")
 
 
 def _host_argv(argv: list[str]) -> list[str]:
@@ -226,16 +235,41 @@ def home_for_plan() -> str:
 
 
 def _state_path() -> str:
-    return os.path.expanduser("~/.config/vesma/graph-grants.json")
+    """The grants journal — CANONICALLY on the HOST home (the ACLs are
+    host-side, so a grant made from one box and listed from another (or
+    from the host) must see the same journal; the 6.19.0 per-``$HOME``
+    placement left each home with its own ledger)."""
+    return os.path.join(resolve_user_home(), ".config", "vesma", "graph-grants.json")
+
+
+def _legacy_state_paths() -> list[str]:
+    """Pre-canonical journal placements (the 6.19.0 per-``$HOME`` form):
+    the invoking process's own home, and — when this process runs on the
+    HOST — every distrobox home's copy (the host sees all box homes on
+    the shared filesystem; the 6.19.0 grants were journaled per box).
+    Merged on read, never written after the fix."""
+    paths: list[str] = [os.path.expanduser("~/.config/vesma/graph-grants.json")]
+    canonical = _state_path()
+    home = Path.home()
+    for box_journal in sorted(home.glob(".distrobox/*/home/.config/vesma/graph-grants.json")):
+        if str(box_journal) not in (canonical, paths[0]):
+            paths.append(str(box_journal))
+    return [p for p in paths if p != canonical]
 
 
 def _load_zones() -> dict[int, list[str]]:
-    try:
-        with open(_state_path(), encoding="utf-8") as handle:
-            raw = json.load(handle)
-        return {int(uid): [str(root) for root in roots] for uid, roots in raw.items()}
-    except (OSError, ValueError, TypeError):
-        return {}
+    zones: dict[int, list[str]] = {}
+    for path in [_state_path(), *_legacy_state_paths()]:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                raw = json.load(handle)
+            for uid, roots in raw.items():
+                key = int(uid)
+                merged = set(zones.get(key, [])) | {str(root) for root in roots}
+                zones[key] = sorted(merged)
+        except (OSError, ValueError, TypeError):
+            continue
+    return zones
 
 
 def _save_zones(zones: dict[int, list[str]]) -> None:
@@ -267,6 +301,63 @@ def _revoke_one(entry: AclEntry) -> None:
             f"{(proc.stderr or proc.stdout).strip()}"
         )
     logger.info("codegraph: ACL revoked %s on %s", entry.spec, entry.path)
+
+
+class GrantsReport(TypedDict):
+    """The :func:`list_grants` shape (typed for the strict CLI consumer)."""
+
+    uid: int
+    home: GrantRow
+    zones: list[GrantRow]
+
+
+class GrantRow(TypedDict):
+    path: str
+    spec: str
+    state: str
+
+
+def list_grants(service_user: str = "vesma") -> GrantsReport:
+    """The issued grants as they stand NOW (owner directive 2026-12-11:
+    «просматривать, какие доступы выданы»). The state journal is the
+    ledger; ``getfacl`` through the transport is the truth — every zone
+    root is checked live for the service user's entry, and the home
+    traverse keystone is reported alongside.
+
+    Returns the typed report for the CLI to render (``state`` is
+    ``granted`` / ``MISSING (…)`` / ``drifted (perm …)``)."""
+    uid = resolve_service_uid(service_user=service_user)
+    home = os.path.realpath(resolve_user_home())
+
+    def _live_state(path: str, expected: str) -> GrantRow:
+        proc = subprocess.run(
+            _host_argv(["getfacl", "-p", path]),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        combined = (proc.stderr or "") + (proc.stdout or "")
+        if "No such file or directory" in combined:
+            return {"path": path, "spec": expected, "state": "MISSING (path gone)"}
+        if proc.returncode != 0:
+            return {"path": path, "spec": expected, "state": "unknown (getfacl failed)"}
+        marker = f"user:{service_user}:"
+        perm = next(
+            (line.split(":")[2] for line in proc.stdout.splitlines() if line.startswith(marker)),
+            None,
+        )
+        if perm is None:
+            return {"path": path, "spec": expected, "state": "MISSING (ACL absent)"}
+        if perm == expected.split(":")[2]:
+            return {"path": path, "spec": expected, "state": "granted"}
+        return {"path": path, "spec": expected, "state": f"drifted (perm {perm})"}
+
+    home_row = _live_state(home, f"u:{uid}:--x")
+    zone_rows: list[GrantRow] = []
+    for zone in sorted(set(_load_zones().get(uid, ()))):
+        zone_rows.append(_live_state(_zone_key(zone), f"u:{uid}:r-x"))
+    return {"uid": uid, "home": home_row, "zones": zone_rows}
 
 
 def grant_zones(
