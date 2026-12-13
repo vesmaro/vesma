@@ -49,33 +49,49 @@ context should survive compaction, hand-off, or session restart.
 7. **After a phase, before a long step, on direction change, or when the
    summary marker appears** — invoke `vesma-checkpoint`.
 8. **On compaction signals** (sudden loss of references to earlier turns,
-   summary banner, sharp shrinkage of toolset history) — invoke
-   `compaction-resilience` and re-run `vesma-recall`.
+   summary banner, sharp shrinkage of toolset history) — re-anchor from
+   the store: re-run `vesma-recall` (start from the latest
+   `vesma:checkpoint`), then invoke `vesma-checkpoint` once the recovered
+   state is confirmed. A host harness may ship its own
+   compaction-recovery skill — run it first when it exists; this pack
+   does not depend on one.
 9. **Before reading a large file or forwarding a large tool output** —
-   invoke `context-compression` to extract only the relevant lines and
-   keep the context window lean.
-10. **Before delegating to a subagent** — compress the prompt
-   (`context-compression` pattern 5: structured-summary) and checkpoint
-   (`vesma-checkpoint` trigger 5) so the subagent's work survives a
-   parent crash.
+   keep the context window lean: extract the relevant lines with a
+   targeted search or a line range, and invoke `vesma-compress`
+   (reversible CCR) when the content will be referenced again across
+   turns.
+10. **Before delegating to a subagent** — write a self-contained brief
+   (goal, paths, constraints, the expected report shape — the delegate
+   starts without this conversation's context) and checkpoint first
+   (`vesma-checkpoint`, trigger: before delegating to a subagent) so the
+   subagent's work survives a parent crash.
 
-## Authoring rules for path-scoped knowledge
+## Path-scoped knowledge
 
-Workspace-scoped rules live in `.github/instructions/*.instructions.md` with
-`applyTo:`. See`path-scoped-rules` for conventions.
+An instruction file narrows its scope with an `applyTo:` glob in its
+frontmatter — every instruction this pack ships carries `applyTo: '**'`.
+Where a harness reads such files is the harness's own convention: the deploy
+map in `targets.yaml` and the integration guide name it per target. The pack
+sets the rule form; it does not prescribe a harness's directory layout.
 
 ## Bootstrapping
 
-If Vesma MCP is not installed, the agent operates in degraded file-mode against
-`.copilot/memory/`. See`vesma-bootstrap` to detect availability and produce a
-ready-to-paste `mcp.json` snippet.
+If the vesma MCP tools seem absent, do not conclude it from a constructed
+name — harnesses namespace MCP tool names, so scan the tool list for the
+`vesma_` suffix first (the `vesma-memory-ops` instruction, §0). If they are
+genuinely absent, the agent runs degraded per that instruction's §5 (say so
+once, continue the task, never fake a recall), and the fix is the real store,
+not a parallel one: `pip install vesma`, then `vesma integration setup`. The
+one-line MCP registration presets live in the Vesma integration guide (the
+pack's `mcp-presets.md`); skill `vesma-bootstrap` walks the availability check
+and the degraded stub.
 
 ## Tag contract (summary)
 
 Every write must carry `project:`, `agent:`, and at least one
 `vesma:*` tag. Full rules in `vesma-tag-contract`.
 
-> **Note:** all new writes MUST use the `vesma:*` tag prefix. The
-> legacy `gcw:*` prefix is accepted as a deprecated alias for reading
-> legacy data — never create new `gcw:` tags. See `vesma-tag-contract`.
+> **Note:** all new writes MUST use the `vesma:*` tag prefix. A legacy
+> alias prefix is accepted as a deprecated alias for reading old data —
+> never create new legacy-prefix tags. See `vesma-tag-contract`.
 

@@ -115,6 +115,7 @@ AGENTS_MD_BLOCK_RE = re.compile(
 ARTEFACT_DIRS: tuple[str, ...] = (
     "instructions",
     "skills",
+    "agents",
     "prompts",
     "extensions",
     "schemas",
@@ -319,6 +320,14 @@ class ArtefactKind(StrEnum):
 
     INSTRUCTIONS = "instructions"
     SKILLS = "skills"
+    #: Sub-agent definition files (``vesma-curator``, ``vesma-processor``) —
+    #: the pack's own memory-curation agents (pack independence, card
+    #: 4681565d). Deployed FLAT as ``<agents-dir>/<name>.md`` — the native
+    #: user-level agent-file surface of the target harness (zcode reads
+    #: ``~/.zcode/agents/*.md``); never nested-rewritten (unlike skills) and
+    #: never block-injected (unlike ``agents_md``). Stamped like every other
+    #: markdown artefact, so verify/uninstall ownership stays uniform.
+    AGENTS = "agents"
     PROMPTS = "prompts"
     EXTENSION = "extensions"
     #: Canon JSON Schemas, deployed BYTE-IDENTICAL (no inline stamp —

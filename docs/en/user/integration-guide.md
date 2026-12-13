@@ -12,20 +12,23 @@ before compaction, and omit required tags.
 
 ## What is the integration layer?
 
-Three surfaces, each with a different strength:
+Four surfaces, each with a different strength:
 
 | Surface | What it is | How it works | Example |
 |---------|------------|--------------|---------|
 | **Instructions** | `*.instructions.md` with `applyTo: '**'` | Passive rules — loaded into every agent's context unconditionally. State WHEN and HOW. | "Recall at session start, before reading files" |
 | **Skills** | `SKILL.md` files | Workflow guides — step-by-step procedures loaded on-demand. | "How to recall effectively: narrow → broaden" |
+| **Agents** | `<name>.md` sub-agent files | Role methodology packaged as a deployable sub-agent on the harness's native agent surface. | `vesma-curator` — memory hygiene curator |
 | **Prompt mode** | `*.prompt.md` | Active mode — a stronger contract that reshapes the agent's behavior for memory-heavy work. | `vesma-memory` mode with mandatory recall + checkpoint |
 
-### Instructions vs skills vs prompts
+### Instructions vs skills vs agents vs prompts
 
 - **Instructions** are always-on rules. They say *when* to act. Every agent
   with `vesma/*` tools gets them.
 - **Skills** are on-demand workflows. They say *how* to act. The agent loads
   them when it needs the procedure.
+- **Agents** are role workers. They say *who executes this methodology* —
+  the pack's own memory-curation agents (see below).
 - **Prompt mode** is an opt-in contract. It says *you are now a memory agent*.
   Use it for sessions where memory continuity is critical.
 
@@ -48,7 +51,7 @@ integrations/
 │   ├── vesma-checkpoint.md                        # G3: checkpoints that survive compaction
 │   ├── vesma-tag-contract.md                      # tag schema reference
 │   ├── vesma-core.md                              # umbrella: when to chain the atomic skills
-│   ├── vesma-bootstrap.md                         # file-mode store bootstrap
+│   ├── vesma-bootstrap.md                         # availability check + file-mode stub
 │   ├── vesma-compress.md                          # zero-loss CCR compression
 │   ├── vesma-filter.md                            # context-filter profiles / token budgets
 │   ├── vesma-housekeeping.md                      # stats, queue depth, tag hygiene
@@ -59,6 +62,9 @@ integrations/
 │   ├── vesma-cache-align.md                       # KV-cache prompt-prefix alignment
 │   ├── vesma-canon-write.md                       # canon-compliant records (task / decision / report)
 │   └── vesma-context-lifecycle.md                 # context assembly / rewrite lifecycle
+├── agents/
+│   ├── vesma-curator.md                           # memory hygiene curator (curate / rollup / audit)
+│   └── vesma-processor.md                         # queue monitor (status / process / backlog)
 └── prompts/
     └── vesma-memory.prompt.md                     # active memory mode
 ```
@@ -69,6 +75,43 @@ takes precedence) and a `vesma-integration` version stamp. Legacy
 `vesma-integration` stamps are recognized during the migration window and
 re-stamped by the first `vesma integration update`.
 ```
+
+---
+
+## Memory curation agents
+
+The pack ships two of its own role agents — the memory-hygiene methodology
+of the vesma skills, packaged as deployable sub-agent files:
+
+| Agent | Role | Tools (vesma MCP surface) |
+|-------|------|---------------------------|
+| `vesma-curator` | `curate` — deduplicate and merge near-duplicates via supersede entries; `rollup` — compress recent checkpoints per project; `audit` — read-only store health + tag-contract sweep | search, add, list_recent, list_tags, tags, workflow, filter, stats, reprocess, agent_recall |
+| `vesma-processor` | `status` — queue/vector/liveness health snapshot; `process` — async-queue report with an explicit `vesma_reprocess` drain offer; `backlog` — oldest unprocessed entries, stuck-P0 detection (`vesma:decision`/`vesma:checkpoint` in raw) | stats, reprocess, list_recent, search |
+
+Both follow one availability contract: the first action of every command is
+a single cheap read (`vesma_stats`). When vesma is unavailable they report
+`blocked: vesma unavailable` and recommend installation — they never
+fabricate numbers, never crash, and never fall back to writing workspace
+files (the store is server-side state; a workspace markdown file is not a
+memory backend).
+
+**Where they deploy:** agents deploy FLAT as `<name>.md` to the harness's
+native user-level agent surface — today the `zcode` target
+(`~/.zcode/agents/`). Any future target enables them with ONE
+`targets.yaml` deploy line (`agents: <dir>/`) — the deploy engine, verify,
+and uninstall are kind-generic already.
+
+**Independence pin:** the agents are vesma-branded and harness-independent —
+their methodology is the pack's own (`vesma-housekeeping`,
+`vesma-tag-contract` skills), their tool profile speaks only the vesma MCP
+surface, and a hygiene test keeps external framework branding out of the
+pack agents (`tests/test_integrations_schemas_hygiene.py`,
+`TestPackAgentIndependence`).
+
+**Tag contract inside the agents:** `agent:` tags are minted by the server
+from the token — the agents never author them; role attribution travels via
+the `specialist` parameter (the two-layer contract). Merge/rollup writes
+carry `specialist="vesma-curator"` so the server mints the role tag.
 
 ---
 
@@ -214,18 +257,18 @@ target environment launches vesma through a wrapper or a different path.
 
 ### What gets deployed where
 
-| Target | Instructions → | Skills → | Prompts → |
-|--------|----------------|----------|-----------|
-| `copilot` | `~/.copilot/instructions/` | `~/.copilot/skills/` | — |
-| `generic-copilot` | — | — | `~/.config/Code/User/prompts/` |
-| `cursor` | `~/.cursor/rules/` | — | MCP in `~/.cursor/mcp.json` |
-| `hermes` | `~/.hermes/skills/` | `~/.hermes/skills/` (+ plugin in `~/.hermes/plugins/vesma/`) | — |
-| `zcode` | — | `~/.zcode/skills/<name>/SKILL.md` | MCP in `~/.zcode/cli/config.json` |
-| `agents` | — | `~/.agents/skills/<name>/SKILL.md` | MCP in `~/.agents/mcp.json` |
-| `claude-code` | always-on block in `~/.claude/CLAUDE.md` | — | MCP in `~/.claude.json` |
-| `codex` | always-on block in `~/.codex/AGENTS.md` | — | MCP in `~/.codex/config.toml` (TOML) |
-| `windsurf` | — | — | MCP in `~/.codeium/windsurf/mcp_config.json` |
-| `pi` | — | `~/.pi/agent/skills/<name>/SKILL.md` | bridge: `~/.pi/agent/extensions/vesma-mcp.ts` |
+| Target | Instructions → | Skills → | Agents → | Prompts → |
+|--------|----------------|----------|----------|-----------|
+| `copilot` | `~/.copilot/instructions/` | `~/.copilot/skills/` | — | — |
+| `generic-copilot` | — | — | — | `~/.config/Code/User/prompts/` |
+| `cursor` | `~/.cursor/rules/` | — | — | MCP in `~/.cursor/mcp.json` |
+| `hermes` | `~/.hermes/skills/` | `~/.hermes/skills/` (+ plugin in `~/.hermes/plugins/vesma/`) | — | — |
+| `zcode` | — | `~/.zcode/skills/<name>/SKILL.md` | `~/.zcode/agents/<name>.md` | MCP in `~/.zcode/cli/config.json` |
+| `agents` | — | `~/.agents/skills/<name>/SKILL.md` | — | MCP in `~/.agents/mcp.json` |
+| `claude-code` | always-on block in `~/.claude/CLAUDE.md` | — | — | MCP in `~/.claude.json` |
+| `codex` | always-on block in `~/.codex/AGENTS.md` | — | — | MCP in `~/.codex/config.toml` (TOML) |
+| `windsurf` | — | — | — | MCP in `~/.codeium/windsurf/mcp_config.json` |
+| `pi` | — | `~/.pi/agent/skills/<name>/SKILL.md` | — | bridge: `~/.pi/agent/extensions/vesma-mcp.ts` |
 
 ---
 
@@ -241,6 +284,7 @@ Checks:
 
 - All instruction files present with valid frontmatter (`applyTo: '**'`).
 - All skill files present with `name:` and `description:`.
+- All agent files present (flat `<name>.md`, frontmatter `name:`/`description:`/`tools:`).
 - Prompt mode file present with `mode:` and `tools:`.
 - Version stamp `<!-- vesma-integration: v2.0.0 -->` in every file.
 - No `ai-brain` references (except the "adapted from" comment in the prompt).

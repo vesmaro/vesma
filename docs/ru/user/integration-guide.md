@@ -13,20 +13,23 @@
 
 ## Что такое слой интеграции?
 
-Три поверхности, каждая со своей силой:
+Четыре поверхности, каждая со своей силой:
 
 | Поверхность | Что это | Как работает | Пример |
 |-------------|---------|--------------|--------|
 | **Инструкции** | `*.instructions.md` с `applyTo: '**'` | Пассивные правила — загружаются в контекст каждого агента безусловно. Описывают КОГДА и КАК. | "Recall в начале сессии, перед чтением файлов" |
 | **Скиллы** | файлы `SKILL.md` | Workflow-гайды — пошаговые процедуры, загружаются по требованию. | "Как эффективно искать: узко → широко" |
+| **Агенты** | файлы `<name>.md` (субагенты) | Ролевые методики, упакованные как деплоируемый субагент на нативной агентной поверхности харнеса. | `vesma-curator` — куратор гигиены памяти |
 | **Промпт-режим** | `*.prompt.md` | Активный режим — более строгий контракт, меняющий поведение агента для работы с памятью. | Режим `vesma-memory` с обязательным recall + checkpoint |
 
-### Инструкции vs скиллы vs промпты
+### Инструкции vs скиллы vs агенты vs промпты
 
 - **Инструкции** — всегда включённые правила. Они говорят *когда* действовать.
   Каждый агент с инструментами `vesma/*` получает их.
 - **Скиллы** — процедуры по требованию. Они говорят *как* действовать. Агент
   загружает их, когда нужна процедура.
+- **Агенты** — ролевые исполнители. Они говорят *кто исполняет эту методику* —
+  собственные агенты-кураторы памяти пака (см. ниже).
 - **Промпт-режим** — опциональный контракт. Он говорит *теперь ты агент с
   памятью*. Используйте для сессий, где непрерывность памяти критична.
 
@@ -49,7 +52,7 @@ integrations/
 │   ├── vesma-checkpoint.md                        # G3: чекпоинты, переживающие компакцию
 │   ├── vesma-tag-contract.md                      # схема тегов
 │   ├── vesma-core.md                              # зонтик: когда какие скиллы запускать
-│   ├── vesma-bootstrap.md                         # bootstrap файлового режима
+│   ├── vesma-bootstrap.md                         # проверка доступности + файловый стаб
 │   ├── vesma-compress.md                          # zero-loss CCR-сжатие
 │   ├── vesma-filter.md                            # профили context-filter / токен-бюджеты
 │   ├── vesma-housekeeping.md                      # статистика, очередь, гигиена тегов
@@ -60,6 +63,9 @@ integrations/
 │   ├── vesma-cache-align.md                       # выравнивание префикса для KV-кэшей
 │   ├── vesma-canon-write.md                       # канон-совместимые записи (task / decision / report)
 │   └── vesma-context-lifecycle.md                 # жизненный цикл сборки контекста
+├── agents/
+│   ├── vesma-curator.md                           # куратор гигиены памяти (curate / rollup / audit)
+│   └── vesma-processor.md                         # монитор очереди (status / process / backlog)
 └── prompts/
     └── vesma-memory.prompt.md                     # режим активной памяти
 ```
@@ -70,6 +76,42 @@ integrations/
 `vesma-integration` распознаются в миграционное окно и переклеиваются
 первым `vesma integration update`.
 ```
+
+---
+
+## Агенты-кураторы памяти
+
+Пак несёт двух собственных ролевых агентов — методика гигиены памяти из
+vesma-скиллов, упакованная как деплоируемые файлы-субагенты:
+
+| Агент | Роль | Тулзы (поверхность vesma MCP) |
+|-------|------|-------------------------------|
+| `vesma-curator` | `curate` — дедупликация и слияние близнецов через supersede-записи; `rollup` — сжатие свежих чекпойнтов по проекту; `audit` — health-check стора + свип tag-контракта | search, add, list_recent, list_tags, tags, workflow, filter, stats, reprocess, agent_recall |
+| `vesma-processor` | `status` — снимок здоровья очереди/векторов/живости; `process` — отчёт по async-очереди с явным офером `vesma_reprocess` (по подтверждению); `backlog` — старейшие необработанные записи, детекция застрявших P0 (`vesma:decision`/`vesma:checkpoint` в raw) | stats, reprocess, list_recent, search |
+
+Оба следуют одному контракту доступности: первое действие каждой команды —
+один дешёвый read (`vesma_stats`). Когда vesma недоступен, агенты сообщают
+`blocked: vesma unavailable` и рекомендуют установку — никогда не фабрицируют
+числа, не падают и не фолбэкают на запись workspace-файлов (стор — серверное
+состояние; workspace-файл — не бэкенд памяти).
+
+**Куда деплоятся:** агенты деплоятся FLAT как `<имя>.md` на нативную
+юзер-левел агентную поверхность харнеса — сегодня это zcode-таргет
+(`~/.zcode/agents/`). Любой будущий таргет включает их ОДНОЙ строкой
+deploy-карты (`agents: <dir>/`) — движок деплоя, verify и uninstall
+видо-генеричны.
+
+**Пин независимости:** агенты vesma-брендированные и харнес-нейтральные —
+их методика паковая (`vesma-housekeeping`, `vesma-tag-contract` скиллы),
+тул-профиль говорит только на поверхности vesma MCP, и гигиенический тест
+держит брендинг внешних фреймворков вне паковых агентов
+(`tests/test_integrations_schemas_hygiene.py`, `TestPackAgentIndependence`)
+и вне пак-текстов (`TestPackTextsIndependence`).
+
+**Tag-контракт внутри агентов:** `agent:` теги минтит сервер из токена —
+агенты их никогда не авторят; атрибуция роли идёт через параметр
+`specialist` (двухслойный контракт). Записи merge/rollup несут
+`specialist="vesma-curator"` — сервер минтит ролевой тег.
 
 ---
 
@@ -221,18 +263,18 @@ vesma integration setup --target zcode \
 
 ### Куда что развёртывается
 
-| Цель | Инструкции → | Скиллы → | Промпты → |
-|------|--------------|----------|-----------|
-| `copilot` | `~/.copilot/instructions/` | `~/.copilot/skills/` | — |
-| `generic-copilot` | — | — | `~/.config/Code/User/prompts/` |
-| `cursor` | `~/.cursor/rules/` | — | MCP в `~/.cursor/mcp.json` |
-| `hermes` | `~/.hermes/skills/` | `~/.hermes/skills/` (+ плагин в `~/.hermes/plugins/vesma/`) | — |
-| `zcode` | — | `~/.zcode/skills/<имя>/SKILL.md` | MCP в `~/.zcode/cli/config.json` |
-| `agents` | — | `~/.agents/skills/<имя>/SKILL.md` | MCP в `~/.agents/mcp.json` |
-| `claude-code` | always-on блок в `~/.claude/CLAUDE.md` | — | MCP в `~/.claude.json` |
-| `codex` | always-on блок в `~/.codex/AGENTS.md` | — | MCP в `~/.codex/config.toml` (TOML) |
-| `windsurf` | — | — | MCP в `~/.codeium/windsurf/mcp_config.json` |
-| `pi` | — | `~/.pi/agent/skills/<имя>/SKILL.md` | бридж: `~/.pi/agent/extensions/vesma-mcp.ts` |
+| Цель | Инструкции → | Скиллы → | Агенты → | Промпты → |
+|------|--------------|----------|----------|-----------|
+| `copilot` | `~/.copilot/instructions/` | `~/.copilot/skills/` | — | — |
+| `generic-copilot` | — | — | — | `~/.config/Code/User/prompts/` |
+| `cursor` | `~/.cursor/rules/` | — | — | MCP в `~/.cursor/mcp.json` |
+| `hermes` | `~/.hermes/skills/` | `~/.hermes/skills/` (+ плагин в `~/.hermes/plugins/vesma/`) | — | — |
+| `zcode` | — | `~/.zcode/skills/<имя>/SKILL.md` | `~/.zcode/agents/<имя>.md` | MCP в `~/.zcode/cli/config.json` |
+| `agents` | — | `~/.agents/skills/<имя>/SKILL.md` | — | MCP в `~/.agents/mcp.json` |
+| `claude-code` | always-on блок в `~/.claude/CLAUDE.md` | — | — | MCP в `~/.claude.json` |
+| `codex` | always-on блок в `~/.codex/AGENTS.md` | — | — | MCP в `~/.codex/config.toml` (TOML) |
+| `windsurf` | — | — | — | MCP в `~/.codeium/windsurf/mcp_config.json` |
+| `pi` | — | `~/.pi/agent/skills/<имя>/SKILL.md` | — | бридж: `~/.pi/agent/extensions/vesma-mcp.ts` |
 
 ---
 
@@ -248,6 +290,7 @@ vesma integration verify
 
 - Все файлы инструкций присутствуют с валидным frontmatter (`applyTo: '**'`).
 - Все файлы скиллов присутствуют с `name:` и `description:`.
+- Все файлы агентов присутствуют (flat `<имя>.md`, frontmatter `name:`/`description:`/`tools:`).
 - Файл промпт-режима присутствует с `mode:` и `tools:`.
 - Версионный штамп `<!-- vesma-integration: v2.0.0 -->` в каждом файле.
 - Нет ссылок на `ai-brain` (кроме комментария "adapted from" в промпте).
