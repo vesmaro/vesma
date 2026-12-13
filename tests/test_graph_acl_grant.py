@@ -212,6 +212,14 @@ class TestZoneModel:
     one command per top-level directory; the home --x keystone is shared;
     revoke is multi-zone safe via the state file."""
 
+    @pytest.fixture(autouse=True)
+    def _pinned_service_uid(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Pin the service uid for every zone-model test: they exercise the
+        state file and the setfacl plan, never the machine's passwd. The real
+        lookup reads the passwd files — a CI runner carries no ``vesma`` user,
+        and the owner's host uid 954 is a fact of one machine, not a contract."""
+        monkeypatch.setattr("vesma.codegraph.acl_grant.resolve_service_uid", lambda **_: 954)
+
     def test_grant_zones_records_state(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
