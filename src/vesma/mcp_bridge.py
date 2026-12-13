@@ -1,0 +1,195 @@
+"""The stdio<->HTTP MCP bridge (one-organism wave, 2026-12-11).
+
+A thin transport bridge between command-based MCP entries (the hub plugin's
+``vesma-connector.sh`` shim — but also any manual stdio MCP entry) and the
+canon HTTP injector plane (``http://127.0.0.1:8789/mcp/``). The harness
+launches this process as a stdio MCP server; every MCP request the harness
+sends over stdio is forwarded to the configured streamable-HTTP upstream and
+the answer is relayed back untouched.
+
+Discipline (the mcp_front contract, carried over):
+* **Identity carrier, never an authorizer** — the bridge authenticates with
+  the harness token it was GIVEN (``VESMA_TOKEN`` env, from the plugin's
+  sensitive userConfig, or ``VESMA_TOKEN_FILE``, the house envFile); the
+  upstream's own gate (the core W1 gate) is the only authority on the plane.
+* **No body mutation** — requests and results relay 1:1; the bridge adds
+  nothing and strips nothing (an identity carrier adds no semantics).
+* **Loopback-only target guard** — the upstream must be loopback http(s):
+  the bridge ships the harness token to its target, and pointing it off-box
+  would exfiltrate that token. Refuses loudly at startup.
+* **Tools-only forwarding** — vesma's MCP surface is tools; the bridge
+  forwards ``tools/list`` + ``tools/call`` and relies on the SDK session for
+  the protocol bookkeeping (initialize handshake, session id, SSE framing).
+
+The mcp SDK is imported lazily inside the entry points (ADR-0023 isolation
+guard — the suite runs against conftest stubs, and every other transport
+module keeps the real SDK out of its import-time surface).
+
+Token resolution: ``VESMA_TOKEN`` env → ``VESMA_TOKEN_FILE`` (a
+``VESMA_TOKEN=...`` line; default ``~/.secrets/vesma-zcode.env``, the house
+envFile pattern) → tokenless (the upstream decides auth per request — the
+honest 401/403). Never argv, never a file the bridge writes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import sys
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+
+import httpx2
+
+from vesma import __version__
+
+if TYPE_CHECKING:
+    from mcp import ClientSession
+
+logger = logging.getLogger(__name__)
+
+#: The canon MCP plane (the injector; ADR-0050's front is an alternative
+#: carrier of the same plane). Loopback by definition — the bridge refuses
+#: anything else (C2 guard, same rule as ``mcp_front.validate_target``).
+DEFAULT_UPSTREAM = "http://127.0.0.1:8789/mcp/"
+
+#: The bridge ships the harness token to its target — loopback only.
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+#: House envFile default (the ``~/.secrets/*.env`` pattern; 0600).
+TOKEN_FILE_DEFAULT = "~/.secrets/vesma-zcode.env"
+
+
+def resolve_upstream() -> str:
+    """Upstream URL from ``VESMA_URL`` (or the default), loopback-only guard.
+
+    Raises ValueError on any non-loopback http(s) target: the bridge ships
+    the harness token to its target, so an off-box target would exfiltrate
+    it. The honest refusal happens at startup, before any token moves.
+    """
+    upstream = (os.environ.get("VESMA_URL") or DEFAULT_UPSTREAM).strip()
+    parsed = urlparse(upstream)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"refusing non-loopback upstream {upstream!r} — the bridge ships the "
+            "harness token to its target; loopback http(s) only (mcp_front C2 guard)"
+        )
+    return upstream
+
+
+def resolve_token() -> str:
+    """Bearer token: ``VESMA_TOKEN`` env → ``VESMA_TOKEN_FILE`` → empty.
+
+    The file form reads a single ``VESMA_TOKEN=...`` line (the house envFile
+    pattern, 0600); quotes around the value are stripped. Missing env, file
+    and line → ``""`` (tokenless: the upstream decides auth per request).
+    """
+    token = (os.environ.get("VESMA_TOKEN") or "").strip()
+    if token:
+        return token
+    token_file = os.environ.get("VESMA_TOKEN_FILE") or TOKEN_FILE_DEFAULT
+    path = Path(token_file).expanduser()
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if line.startswith("VESMA_TOKEN="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        return ""
+    return ""
+
+
+def auth_headers(token: str) -> dict[str, str]:
+    """The Authorization headers map (empty when the token is empty)."""
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+async def _amain(
+    upstream: str,
+    *,
+    client_factory: Callable[[], httpx2.AsyncClient] | None = None,
+    stdio_factory: Callable[..., AbstractAsyncContextManager[Any]] | None = None,
+) -> None:
+    """The bridge loop: HTTP upstream session → stdio server, handlers forward.
+
+    ``client_factory``/``stdio_factory`` are kept as seam parameters for the
+    honest roundtrip driver; the production path builds the real httpx2
+    client (loopback upstream, harness token) and the real stdio transport.
+    """
+    token = resolve_token()
+    if not token:
+        logger.warning(
+            "no VESMA_TOKEN env or token file — tokenless: the upstream decides "
+            "auth per request (honest 401/403)"
+        )
+    if client_factory is None:
+        client_factory = lambda: httpx2.AsyncClient(  # noqa: E731 — tiny factory
+            headers=auth_headers(token),
+            timeout=httpx2.Timeout(10.0, read=600.0),
+        )
+    if stdio_factory is None:
+        from mcp.server.stdio import stdio_server
+
+        stdio_factory = stdio_server
+    client = client_factory()
+    try:
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        async with streamable_http_client(upstream, http_client=client) as streams:
+            up_read, up_write = streams
+            async with ClientSession(up_read, up_write) as session:
+                await session.initialize()
+                await _serve_bridge(session, stdio_factory=stdio_factory)
+    finally:
+        await client.aclose()
+
+
+async def _serve_bridge(
+    session: ClientSession,
+    *,
+    stdio_factory: Callable[..., AbstractAsyncContextManager[Any]],
+) -> None:
+    """The stdio leg: the forwarding server over the given transport factory."""
+    from mcp.server import Server
+
+    async def _on_list_tools(_ctx: Any, _params: Any) -> Any:
+        return await session.list_tools()
+
+    async def _on_call_tool(_ctx: Any, params: Any) -> Any:
+        arguments = dict(params.arguments) if params.arguments else {}
+        return await session.call_tool(params.name, arguments)
+
+    server = Server(
+        "vesma-mcp-bridge",
+        version=__version__,
+        on_list_tools=_on_list_tools,
+        on_call_tool=_on_call_tool,
+    )
+    async with stdio_factory() as (down_read, down_write):
+        await server.run(
+            down_read,
+            down_write,
+            server.create_initialization_options(),
+        )
+
+
+def main() -> None:
+    """Synchronous entry: resolve the upstream (honest refusal, exit 2), run."""
+    try:
+        upstream = resolve_upstream()
+    except ValueError as exc:
+        print(f"[vesma-mcp-bridge] ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(_amain(upstream))
+
+
+if __name__ == "__main__":
+    main()

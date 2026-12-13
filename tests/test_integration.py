@@ -27,12 +27,14 @@ from vesma.cli.integration import (
     PLUGIN_CARRIER_MCP_NOTE,
     SCHEMAS_MANIFEST_NAME,
     SCHEMAS_SOURCE_PIN,
+    ZCODE_CARRIER_MCP_NOTE,
     DeployResult,
     DeployStatus,
     IntegrationManager,
     Target,
     TargetsConfig,
     find_plugin_carrier,
+    find_zcode_plugin_carrier,
     load_engine_manifest,
     load_targets,
     make_stamp,
@@ -5553,6 +5555,168 @@ class TestPluginCarrier:
         assert result.mcp_registered is True
         assert result.mcp_note == PLUGIN_CARRIER_MCP_NOTE
         assert not (home / ".copilot" / "mcp-config.json").exists()
+
+
+class TestZcodePluginCarrier:
+    """zcode-family carrier detection + the MCP skip (one-organism, 2026-12-11).
+
+    The hub plugin installed in the zcode harness cache
+    (``~/.zcode/cli/plugins/cache/agent-plugins/vesma/<ver>/``) owns MCP
+    registration for the ``zcode`` and ``agents`` targets: the CLI never
+    mints a harness-config record beside it, so a setup/doctor-fix re-run
+    can no longer resurrect the demolished stdio vestige (incident
+    9e3d363f, zcode dedup canon wave-3). Presence, not version, is the
+    carrier signal — a corrupt cache never re-opens the mint window.
+    """
+
+    @pytest.fixture
+    def zcode_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[IntegrationManager, Path]:
+        """Manager over the REAL shipped pack with a fake zcode home."""
+        # The manager home must BE the process home (second-home guard):
+        # simulate the flow running inside the fake home.
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        (home / ".zcode" / "cli").mkdir(parents=True)
+        cfg = load_targets(home=home)
+        return (
+            IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home),
+            home,
+        )
+
+    @staticmethod
+    def _install_zcode_carrier(
+        home: Path, versions: list[str] | None = None, *, version_fields: bool = True
+    ) -> Path:
+        """Build the zcode cache carrier layout; returns the vesma cache dir.
+
+        ``versions`` lists the version directories to materialize; each
+        carries ``.zcode-plugin/plugin.json`` with its own version field.
+        """
+        vesma = home / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+        for v in versions or ["6.18.0", "6.19.0"]:
+            pkg = vesma / v / ".zcode-plugin"
+            pkg.mkdir(parents=True, exist_ok=True)
+            manifest: dict = {"name": "vesma"}
+            if version_fields:
+                manifest["version"] = v
+            (pkg / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return vesma
+
+    # ── Detection ────────────────────────────────────────────────────────────
+
+    def test_carrier_detected_in_cache_layout(self, zcode_env) -> None:
+        """The versioned cache layout is a carrier (highest manifest wins)."""
+        _mgr, home = zcode_env
+        vesma = self._install_zcode_carrier(home)
+        found = find_zcode_plugin_carrier(home)
+        assert found is not None
+        assert found.root == vesma
+        assert found.version == "6.19.0"
+
+    def test_carrier_version_falls_back_to_directory_name(self, zcode_env) -> None:
+        """A manifest without a version field falls back to its directory."""
+        _mgr, home = zcode_env
+        self._install_zcode_carrier(home, versions=["6.20.0"], version_fields=False)
+        found = find_zcode_plugin_carrier(home)
+        assert found is not None
+        assert found.version == "6.20.0"
+
+    def test_carrier_absent_when_cache_missing(self, zcode_env) -> None:
+        """No cache directory → no carrier, no crash."""
+        _mgr, home = zcode_env
+        assert find_zcode_plugin_carrier(home) is None
+
+    def test_carrier_flat_manifest_layout(self, zcode_env) -> None:
+        """A flat manifest directly in the vesma dir counts (version from it)."""
+        _mgr, home = zcode_env
+        vesma = home / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+        vesma.mkdir(parents=True)
+        (vesma / "plugin.json").write_text(
+            json.dumps({"name": "vesma", "version": "7.0.0"}), encoding="utf-8"
+        )
+        found = find_zcode_plugin_carrier(home)
+        assert found is not None
+        assert found.version == "7.0.0"
+
+    def test_carrier_present_despite_corrupt_manifests(self, zcode_env) -> None:
+        """Presence is the signal — a corrupt manifest falls back to its
+        version-directory name (harness-managed marker), never re-opens mint."""
+        _mgr, home = zcode_env
+        vesma = self._install_zcode_carrier(home)
+        (vesma / "6.19.0" / ".zcode-plugin" / "plugin.json").write_text(
+            "{corrupt", encoding="utf-8"
+        )
+        found = find_zcode_plugin_carrier(home)
+        assert found is not None
+        assert found.version == "6.19.0"
+
+    def test_carrier_version_none_when_no_manifest_at_all(self, zcode_env) -> None:
+        """No manifest anywhere (empty version dir) → carrier, version None."""
+        _mgr, home = zcode_env
+        vesma = self._install_zcode_carrier(home, versions=["6.19.0"], version_fields=False)
+        (vesma / "6.19.0" / ".zcode-plugin" / "plugin.json").unlink(missing_ok=True)
+        found = find_zcode_plugin_carrier(home)
+        assert found is not None
+        assert found.version is None
+
+    # ── register_mcp skip (vestige-mint window shut) ─────────────────────────
+
+    def test_register_mcp_skips_zcode_when_carrier_present(self, zcode_env) -> None:
+        """РЕСУРРЕКЦИЯ-ПИН: carrier present → the zcode config gets NO vesma
+        record even though the entry is absent — setup/doctor-fix cannot
+        resurrect the demolished stdio entry (incident 9e3d363f)."""
+        mgr, home = zcode_env
+        self._install_zcode_carrier(home)
+        cfg_path = home / ".zcode" / "cli" / "config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"mcp": {"servers": {"github": {"command": "gh"}}}}), encoding="utf-8"
+        )
+        before = cfg_path.read_bytes()
+        ok, note = mgr.register_mcp("zcode", vesma_bin="/bin/vesma")
+        assert ok, note
+        assert note == ZCODE_CARRIER_MCP_NOTE, "note is the module constant, verbatim"
+        assert cfg_path.read_bytes() == before, "the harness config is not touched"
+        assert "vesma" not in json.loads(cfg_path.read_text(encoding="utf-8"))["mcp"]["servers"]
+
+    def test_register_mcp_skips_agents_target_when_carrier_present(self, zcode_env) -> None:
+        """The generic ``agents`` compat target skips under the same carrier —
+        the compat layer is the same vestige class (zcode dedup canon)."""
+        mgr, home = zcode_env
+        self._install_zcode_carrier(home)
+        cfg_path = home / ".agents" / "mcp.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+        ok, note = mgr.register_mcp("agents", vesma_bin="/bin/vesma")
+        assert ok, note
+        assert note == ZCODE_CARRIER_MCP_NOTE
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"] == {}
+
+    def test_register_mcp_writes_zcode_when_no_carrier(self, zcode_env) -> None:
+        """No carrier → the bare-machine fallback mint still works (stdio
+        form for a single-store machine — behavior unchanged outside the
+        carrier rule)."""
+        mgr, home = zcode_env
+        cfg_path = home / ".zcode" / "cli" / "config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps({"mcp": {"servers": {}}}), encoding="utf-8")
+        ok, note = mgr.register_mcp("zcode", vesma_bin="/bin/vesma")
+        assert ok, note
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert data["mcp"]["servers"]["vesma"]["command"] == "/bin/vesma"
+        assert "plugin carrier" not in note
+
+    def test_setup_reports_zcode_carrier_note_and_writes_no_config(self, zcode_env) -> None:
+        """setup() rides the same skip: deploy happens, MCP is 'handled by
+        the zcode plugin carrier', no harness config file is created."""
+        mgr, home = zcode_env
+        self._install_zcode_carrier(home)
+        result = mgr.setup("zcode", vesma_bin="/bin/vesma")
+        assert result.mcp_registered is True
+        assert result.mcp_note == ZCODE_CARRIER_MCP_NOTE
+        assert not (home / ".zcode" / "cli" / "config.json").exists()
 
 
 class TestMemoryStatusCodex:
