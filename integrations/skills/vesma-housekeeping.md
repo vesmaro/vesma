@@ -54,8 +54,8 @@ entries and tags, reprocess the raw queue when it grows.
    `vesma_tags_rename` (same engine, prefix→prefix, idempotent):
 
    ```text
-   vesma_tags_rename(from_prefix="gcw:", to_prefix="vesma:", dry_run=true)
-   vesma_tags(action="rename", from_prefix="gcw:", to_prefix="vesma:",
+   vesma_tags_rename(from_prefix="mnemos:", to_prefix="vesma:", dry_run=true)
+   vesma_tags(action="rename", from_prefix="mnemos:", to_prefix="vesma:",
                dry_run=true)
    ```
 
@@ -70,4 +70,6 @@ entries and tags, reprocess the raw queue when it grows.
 
 - Skill `vesma-tag-contract` — what valid tags look like
 - Skill `vesma-checkpoint` — when to save session state
+- Pack agents — the packaged form of this routine: `vesma-processor`
+  (queue status / backlog) and `vesma-curator` (curate / rollup / audit)
 

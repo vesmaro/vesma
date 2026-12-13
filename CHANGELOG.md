@@ -1,3 +1,20 @@
+# Changelog
+
+All notable changes to Vesma (formerly Mnemos).
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **The pack ships its own memory-curation agents — `vesma-curator` and `vesma-processor` — as a new `agents` artefact kind** (card 4681565d, owner directive 2026-12-11 «принцип независимости паков (MCP-поверхность = контракт)») (`integrations/agents/vesma-curator.md`, `integrations/agents/vesma-processor.md` — the two pack-native agents: vesma-branded, harness-neutral frontmatter (`name`/`description`/`argument-hint`/`tools` — the vesma MCP surface only — and `user-invocable: false`), availability + degraded-mode contract (report `blocked: vesma unavailable`, never fabricate, never crash), two-layer tag contract with `specialist="vesma-curator"` attribution; `src/vesma/cli/integration.py` the kind-generic `agents` kind (flat `<name>.md` deploy, stamped, verify/uninstall untouched — kind-generic); `integrations/targets.yaml` the zcode deploy line `agents: ~/.zcode/agents/`; `integrations/engine-manifest.yaml` `attach_points.artefact_kinds` += agents; docs `docs/{en,ru}/user/integration-guide.md` the «Memory curation agents» section, the deploy-destinations table and the verify checklist; tests `tests/test_integration.py` `TestAgentsKind` (flat deploy, stamping, verify, uninstall never touches unstamped user agents, kind-skip without the deploy line, shipped-pack pin) + `tests/test_integrations_schemas_hygiene.py` `TestPackAgentIndependence` + `TestPackTextsIndependence` (no external pack/harness branding in pack agents; no external PACK branding, no foreign-harness memory layout and no skill the pack does not ship in pack texts)) — the memory-curation role agents were GCW-branded copies in the GCW plugin; their place is the pack (the MCP surface is the contract). The GCW-side counterparts stay in place until the owner's word — a cross-project act outside this wave.
+
+### Fixed
+
+- **Pack texts de-branded and de-staled — no external framework naming left in the integration pack** (card 4681565d item 5, independence pin) (`integrations/instructions/vesma-memory-ops.instructions.md` — the §0 legacy-spelling artifact fixed against the on-disk truth (`mcp_server.py`: 6.0.0 removed the legacy `mnemos_*` spellings, the server registers the canonical `vesma_*` names ONLY); the garbled naming note and the alias sections rewritten as neutral «legacy alias prefixes»; the tags-rename example teaches the pre-rebrand `mnemos:` example; the stale `integrations/harness/install.sh` pointer replaced by the current `vesma integration setup` flow; the See-also gains the pack agents; `integrations/skills/vesma-core.md` — the legacy-alias note neutralized, and the umbrella no longer routes to three skills the pack does not ship (the compaction and large-output steps re-pointed to `vesma-compress` / `vesma-checkpoint`, with a host-harness recovery skill as an optional extra; the path-scoped paragraph and the Bootstrapping section made harness-neutral; the false «vesma-bootstrap produces an mcp.json snippet» pointer replaced by the real presets location); `integrations/skills/vesma-bootstrap.md` — the stub no longer prescribes one harness's workspace-memory layout, matches MCP tools by suffix, recommends the real store first and states that it is a note file, not a memory backend; `integrations/skills/vesma-housekeeping.md` — the rename example teaches `mnemos:`→`vesma:`, See-also gains the pack agents) — pinned by `TestPackTextsIndependence`.
+
 ## [6.20.0] — 2026-12-11
 
 ### Added

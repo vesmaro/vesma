@@ -5767,3 +5767,157 @@ class TestMemoryStatusCodex:
         assert "obsidian-mcp" in result.output  # external engine KEY
         for secret in ("/bin/vesma", "/secret/data"):  # values never leak
             assert secret not in result.output
+
+
+# ── The pack's own agents (kind: agents, card 4681565d) ──────────────────────
+
+
+class TestAgentsKind:
+    """``integrations/agents/`` — the pack's OWN memory-curation agents
+    (vesma-curator, vesma-processor), deployed flat to the target's
+    native user-level agent surface (zcode: ``~/.zcode/agents/``).
+
+    Pack independence (card 4681565d, owner directive 2026-12-11): the
+    pack ships its agents; a target enables them with ONE deploy-map
+    line — no code change, the kind-loop and verify/uninstall are kind-
+    generic already.
+    """
+
+    @pytest.fixture
+    def agents_pack(self, tmp_path: Path) -> Path:
+        fake_home = tmp_path / "fake-home"
+        (fake_home / ".zcode" / "cli").mkdir(parents=True)
+
+        pack = tmp_path / "integrations"
+        (pack / "skills").mkdir(parents=True)
+        (pack / "agents").mkdir(parents=True)
+        (pack / "skills" / "vesma-recall.md").write_text(
+            "---\nname: vesma-recall\n---\n# Recall\n", encoding="utf-8"
+        )
+        (pack / "agents" / "vesma-curator.md").write_text(
+            "---\nname: vesma-curator\ndescription: curator\n---\n# Curator\n",
+            encoding="utf-8",
+        )
+        (pack / "agents" / "vesma-processor.md").write_text(
+            "---\nname: vesma-processor\ndescription: processor\n---\n# Processor\n",
+            encoding="utf-8",
+        )
+        (pack / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "zcode": {
+                            "detect": [{"path": "~/.zcode"}],
+                            "deploy": {
+                                "skills": "~/.zcode/skills/",
+                                "agents": "~/.zcode/agents/",
+                            },
+                            "layout": "nested",
+                            "mcp": {
+                                "config": "~/.zcode/cli/config.json",
+                                "format": "zcode",
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return pack
+
+    @pytest.fixture
+    def agents_home(self, agents_pack: Path) -> Path:
+        return agents_pack.parent / "fake-home"
+
+    @pytest.fixture
+    def agents_manager(
+        self, agents_pack: Path, agents_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> IntegrationManager:
+        # Second-home guard: the manager home must BE the process home.
+        monkeypatch.setenv("HOME", str(agents_home))
+        cfg = load_targets(agents_pack / "targets.yaml", home=agents_home)
+        return IntegrationManager(
+            version="9.9.9", pack_root=agents_pack, targets_config=cfg, home=agents_home
+        )
+
+    def test_dest_for_agents_is_never_nested(self, agents_home: Path) -> None:
+        """Agents deploy FLAT <name>.md even in nested-layout targets —
+        the harness reads user-level agent files, not SKILL.md dirs."""
+        cfg = load_targets(home=agents_home)
+        target = cfg.get("zcode")
+        assert target is not None
+        assert target.dest_for("agents", Path("vesma-curator.md")) == (
+            agents_home / ".zcode" / "agents" / "vesma-curator.md"
+        )
+
+    def test_deploy_agents_flat_and_stamped(
+        self, agents_manager: IntegrationManager, agents_home: Path
+    ) -> None:
+        result = agents_manager.deploy("zcode")
+        # 1 skill (nested SKILL.md) + 2 agents (flat) = 3 files.
+        assert result.deployed_count == 3
+        curator = agents_home / ".zcode" / "agents" / "vesma-curator.md"
+        processor = agents_home / ".zcode" / "agents" / "vesma-processor.md"
+        assert curator.is_file()
+        assert processor.is_file()
+        # Flat: NOT rewritten into <name>/SKILL.md dirs.
+        assert not (agents_home / ".zcode" / "agents" / "vesma-curator" / "SKILL.md").exists()
+        # Stamped like every other markdown artefact.
+        assert read_stamp(curator.read_text(encoding="utf-8")) == "9.9.9"
+        # Frontmatter survives the stamp (stays a valid agent file).
+        assert curator.read_text(encoding="utf-8").startswith("---\n")
+
+    def test_verify_agents_current(self, agents_manager: IntegrationManager) -> None:
+        agents_manager.deploy("zcode")
+        verify = agents_manager.verify("zcode")
+        agent_rows = [f for f in verify.files if "agents" in str(f.destination).split("/")[-2:]]
+        assert agent_rows, "verify produced no rows for deployed agents"
+        assert all(f.status.value == "current" for f in agent_rows)
+
+    def test_uninstall_removes_agents_leaves_user_files(
+        self, agents_manager: IntegrationManager, agents_home: Path
+    ) -> None:
+        agents_manager.deploy("zcode")
+        user_agent = agents_home / ".zcode" / "agents" / "user-own-agent.md"
+        user_agent.write_text("---\nname: user-own-agent\n---\n", encoding="utf-8")
+
+        result = agents_manager.uninstall("zcode")
+        removed_names = {p.name for p in result.removed}
+        assert {"vesma-curator.md", "vesma-processor.md"} <= removed_names
+        assert user_agent.exists(), "uninstall must never delete an unstamped user agent"
+
+    def test_target_without_agents_key_skips_kind(self, agents_pack: Path, tmp_path: Path) -> None:
+        """A target with no ``agents`` deploy line silently skips the kind
+        (the existing generic contract — no code special-casing)."""
+        other_home = tmp_path / "other-home"
+        (other_home / ".cursor").mkdir(parents=True)
+        (agents_pack / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "cursor": {
+                            "detect": [{"path": "~/.cursor"}],
+                            "deploy": {"instructions": "~/.cursor/rules/"},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_targets(agents_pack / "targets.yaml", home=other_home)
+        manager = IntegrationManager(
+            version="9.9.9", pack_root=agents_pack, targets_config=cfg, home=other_home
+        )
+        result = manager.deploy("cursor")
+        assert result.deployed_count == 0  # agents kind skipped, no instructions pack shipped
+
+    def test_shipped_pack_agents_exist(self) -> None:
+        """The REAL shipped pack carries both agents and the zcode deploy
+        line — the ship itself is pinned, not just the mechanism."""
+        pack_root = Path(__file__).resolve().parent.parent / "integrations"
+        agents_dir = pack_root / "agents"
+        assert (agents_dir / "vesma-curator.md").is_file()
+        assert (agents_dir / "vesma-processor.md").is_file()
+        targets = yaml.safe_load((pack_root / "targets.yaml").read_text(encoding="utf-8"))
+        zcode = targets["targets"]["zcode"]
+        assert zcode["deploy"]["agents"] == "~/.zcode/agents/"

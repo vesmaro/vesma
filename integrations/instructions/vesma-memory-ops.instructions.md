@@ -40,9 +40,10 @@ succeed while agents believed the tools were missing.
 The server's canonical tool names are `vesma_*` (for example
 `vesma_search`, `vesma_add`, `vesma_recall_context`,
 `vesma_save_context`, `vesma_agent_recall`). Server builds before the
-6.0 rebrand still accept the legacy `vesma_*` spellings as input
-aliases — use them only when talking to an old server, never in new
-canon.
+6.0 rebrand accepted the legacy `mnemos_*` spellings; since 6.0.0 the
+server registers and accepts the canonical `vesma_*` names ONLY (the
+legacy spellings were removed) — write new canon against `vesma_*` and
+expect only `vesma_*` on every supported server.
 
 Every harness namespaces MCP tools behind its own prefix: VS Code
 Copilot Chat exposes `mcp_<server-id>_<tool-name>`, ZCode exposes
@@ -343,7 +344,7 @@ vesma_save_context(
 vesma_search(
   query={natural language query},
   project={current-project},   # optional, scope to project
-  tags=["vesma:decision"],    # optional, narrow by tag (vesma: is canon; vesma: accepted on input, see §3)
+  tags=["vesma:decision"],    # optional, narrow by tag (vesma: is canon; legacy alias prefixes accepted on input, see §3)
   limit=10
 )
 ```
@@ -458,10 +459,9 @@ Every `vesma_add` and `vesma_ingest_url` call must carry a valid tag set.
 Tags are the searchability backbone of the memory store — without them,
 memory is unstructured noise.
 
-> **Naming note.** Tag prefixes `vesma:*` are the STORAGE DATA CONTRACT
-> (the store's schema predates the product rebrand and is unchanged by
-> it). Tool names are `vesma_*`; tag prefixes are `vesma:*`. Do not
-> "fix" one into the other.
+> **Naming note.** The tag prefixes `vesma:*` are the STORAGE DATA
+> CONTRACT (canonical since the 6.0 rebrand). Tool names are `vesma_*`;
+> tag prefixes are `vesma:*`. Do not "fix" one into the other.
 
 ### Required tags
 
@@ -469,7 +469,7 @@ memory is unstructured noise.
 |-----|--------|-------------|---------|
 | `project:{slug}` | `[a-z0-9]` + `[a-z0-9\-_]*` | **exactly 1** | Binds entry to a codebase / initiative |
 | `agent:{slug}` | `[a-z0-9]` + `[a-z0-9\-_]*` | **exactly 1** | Agent that authored the memory (use `agent:user` for user-authored) |
-| `vesma:<subtype>` | see table below | **at least 1** | Cognitive category (legacy `vesma:<subtype>` accepted on input) |
+| `vesma:<subtype>` | see table below | **at least 1** | Cognitive category (legacy alias prefixes accepted on input — see Backward compatibility) |
 
 ### Subtypes (whitelist)
 
@@ -485,16 +485,19 @@ memory is unstructured noise.
 | `vesma:legacy` | Migrated entries from pre-contract stores |
 | `vesma:synthesized` | Entries created by the knowledge pipeline cluster/synthesis stage (not agent-authored) |
 
-### Backward compatibility (gcw: alias — deprecated)
+### Backward compatibility (legacy alias prefixes — deprecated)
 
 The current tag contract is `vesma:<subtype>` (canonical since 6.0);
-legacy `vesma:<subtype>` and `gcw:` tags are **accepted as aliases**
-for reading old data — the server keeps backward compatibility:
+legacy alias prefixes from pre-contract stores are **accepted as
+aliases** for reading old data — the server keeps backward
+compatibility:
 
-- `vesma:` and `gcw:` tags are **accepted as aliases** for `vesma:` —
-  valid subtypes are auto-migrated to `vesma:<subtype>` at write time.
-- Old memories with `vesma:`/`gcw:` tags continue to work **without
-  manual migration** (the 6.0 mover re-slugs stored rows in place).
+- Legacy-prefixed tags with valid subtypes are **accepted as aliases**
+  for `vesma:` — valid subtypes are auto-migrated to
+  `vesma:<subtype>` at write time.
+- Old memories carrying legacy-prefixed tags continue to work
+  **without manual migration** (the 6.0 mover re-slugs stored rows in
+  place).
 - Invalid subtypes (not in whitelist) are preserved as-is for error
   reporting — they are NOT auto-migrated.
 
@@ -535,9 +538,9 @@ for new installs):
 - Multiple `project:` or `agent:` tags → `TagContractError` (always ambiguous).
 - Invalid subtype (not in whitelist) → `TagContractError`.
 - Malformed slug (bad characters) → `TagContractError`.
-- **Legacy alias auto-migration**: `gcw:<valid-subtype>` and
-  `vesma:<valid-subtype>` are accepted and silently migrated to
-  `vesma:<subtype>`. This is NOT an error.
+- **Legacy alias auto-migration**: legacy-prefixed tags with valid
+  subtypes (e.g. the pre-rebrand `mnemos:<valid-subtype>`) are accepted
+  and silently migrated to `vesma:<subtype>`. This is NOT an error.
 
 In lax mode (`strict_tag_contract=false`, for migrations), missing required
 tags emit a warning but do not raise. Multiple `project:` / `agent:` tags
@@ -567,7 +570,7 @@ chain is identified by (server 6.11+, the two-layer identity):
 | Tag / parameter | Role | Who |
 |-----|------|-----|
 | `agent:<slug>` | **Executor (harness)** | The subagent that performed the work — minted by the server from the token; do NOT author it yourself |
-| `specialist` (parameter) | **Executor (role)** | The named specialist role behind the work, e.g. `specialist="gcw-senior-system-engineer"` — attribution only; the server mints `specialist:<slug>` |
+| `specialist` (parameter) | **Executor (role)** | The named specialist role behind the work, e.g. `specialist="senior-system-engineer"` — attribution only; the server mints `specialist:<slug>` |
 | `source:<slug>` | **Initiator** | The senior agent that delegated the task |
 
 Use `source:` ONLY when the entry is the result of a delegated task
@@ -592,9 +595,9 @@ namespace violation pointing at `specialist`.
   agent that happened to be running. (Legacy local-CLI convention; on the
   /mcp plane the server mints `agent:` from the token and roles ride the
   `specialist` parameter instead.)
-- **Use `vesma:` prefix for new writes.** `gcw:` is a read-only alias for
-  legacy data; it works but is deprecated and will be removed in a future
-  major release. Never create new `gcw:` tags.
+- **Use `vesma:` prefix for new writes.** Legacy alias prefixes are
+  read-only aliases for old data — deprecated, never used for new
+  writes.
 
 ---
 
@@ -622,7 +625,7 @@ a release number.
 | `vesma_watch_status` | Report background watcher status. |
 | `vesma_auto_collect_status` | Report compaction-detection signal vector. Returns per-signal values + composite recommendation. Use before compaction to decide if a checkpoint is needed. |
 | `vesma_reprocess` | Manually trigger the knowledge pipeline to drain the raw/processing queue without waiting for the background processor interval. |
-| `vesma_tags_rename` | Bulk rename tags matching a prefix (e.g. legacy `gcw:` cleanup). Uses `update_fields()` for FTS5-safe writes. Dry-run by default. Mirrors the `vesma tags rename` CLI. |
+| `vesma_tags_rename` | Bulk rename tags matching a prefix (e.g. legacy `mnemos:` cleanup). Uses `update_fields()` for FTS5-safe writes. Dry-run by default. Mirrors the `vesma tags rename` CLI. |
 
 Per-tool usage procedures — `vesma_ingest_url` (URL ingest, strips
 credentials from URLs), `vesma_watch_*` (file watcher,
@@ -686,9 +689,9 @@ their output if the fallback was used.
 ### Installation
 
 The server, its MCP registration and this harness pack ship from the
-Vesma project: <https://github.com/vesmaro/vesma> (harness pack:
-`integrations/harness/`, installer: `install.sh` in that directory).
-After installing the server into your harness, reload the harness
+Vesma project: <https://github.com/vesmaro/vesma> — deploy the pack
+with `vesma integration setup` (see the integration guide). After
+installing the server into your harness, reload the harness
 window/session so the MCP tools register.
 
 ---
@@ -700,6 +703,10 @@ window/session so the MCP tools register.
   (step-by-step session start), `vesma-checkpoint` (step-by-step
   checkpoint procedure), `vesma-tag-contract` (full tag schema
   reference), `vesma-core` (umbrella / entry point).
+- Pack agents: `vesma-curator` (memory hygiene: curate / rollup /
+  audit) and `vesma-processor` (queue monitor: status / process /
+  backlog) — the pack's own role agents over the vesma MCP surface
+  (`integrations/agents/`).
 - Host harness canon for context safety (never delete memory without
   permission) and token economics, where present.
 

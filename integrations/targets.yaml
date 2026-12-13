@@ -95,13 +95,17 @@ targets:
   # nested); MCP is registered in the user config under mcp.servers,
   # merged in place so other servers survive. ZCode reads ~/.zcode/AGENTS.md
   # natively as standing user instructions, so the always-on behavioral pack
-  # deploys as a stamped block inside it (kind: agents_md).
+  # deploys as a stamped block inside it (kind: agents_md). The pack's own
+  # memory-curation agents (vesma-curator, vesma-processor) deploy FLAT as
+  # <agents-dir>/<name>.md — the native user-level agent surface zcode reads
+  # at ~/.zcode/agents/ (card 4681565d, pack independence).
   zcode:
     detect:
       - path: "~/.zcode/cli/config.json"
       - path: "~/.zcode"
     deploy:
       skills: "~/.zcode/skills/"
+      agents: "~/.zcode/agents/"
       # Canon JSON Schemas (kind: schemas) — byte-identical copies plus a
       # stamped sidecar manifest (vesma-schemas.manifest.json).
       schemas: "~/.zcode/schemas/"

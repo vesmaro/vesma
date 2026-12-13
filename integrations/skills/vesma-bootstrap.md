@@ -1,6 +1,6 @@
 ---
 name: vesma-bootstrap
-description: One-shot bootstrap to set up the file-mode memory store on first use of any vesma-* skill.
+description: One-shot availability check for the vesma-* skills — MCP mode, or the degraded local stub when the vesma MCP tools are genuinely absent
 
 user-invocable: false
 ---
@@ -13,15 +13,20 @@ user-invocable: false
 
 # Vesma bootstrap (STUB mode)
 
-Run once per workspace before any other `vesma-*` skill uses the file store.
+Run once per workspace before any other `vesma-*` skill needs the store.
 
 ## Steps
 
 1. Check whether MCP tools `vesma_recall_context`/`vesma_save_context`/`vesma_add`/`vesma_search` /
-   `vesma_agent_recall` are available in the session.
+   `vesma_agent_recall` are available in the session. Match by the tool-name
+   SUFFIX: every harness namespaces MCP tools its own way
+   (`mcp__vesma__vesma_add`, `mcp_vesma_vesma_add`, …) — a constructed name
+   that is absent proves nothing.
 
   - If **available** → set mode = `mcp`. Stop. No file work needed.
-  - If **not available** → set mode = `file` and continue.
+  - If **not available** → the preferred fix is the real store: install
+    Vesma (`pip install vesma`) and run `vesma integration setup`. When that
+    is not possible in this session, set mode = `file` and continue.
 
 > **Additional MCP tools:** when MCP mode is active, the
 > following tools are also available: `vesma_compress` / `vesma_retrieve`
@@ -32,9 +37,11 @@ Run once per workspace before any other `vesma-*` skill uses the file store.
 > `vesma_filter` (re-filter existing memory). See `vesma-memory-ops`
 > instruction §4 for details.
 
-1. Ensure `.copilot/memory/` directory exists at workspace root.
+2. Locate the workspace memory location: the one the current harness defines
+   for workspace memory; when the harness defines none, `memories/` at the
+   workspace root. Create the directory if it is missing.
 
-1. Ensure `.copilot/memory/MEMORY.md` exists. If missing, create with header:
+3. Ensure `MEMORY.md` exists there. If missing, create with header:
 
 ```markdown
 # Workspace memory (file-mode stub)
@@ -60,16 +67,27 @@ Run once per workspace before any other `vesma-*` skill uses the file store.
 
 ```
 
-1. Print a one-line notice on first use only:
+4. Print a one-line notice on first use only:
 
-   `vesma: file-mode (MCP not installed); see plugins/vesma-integration/README.md`.
+   `vesma: file-mode (MCP not installed) — a degraded stub, not the shared store; install vesma to switch (https://github.com/vesmaro/vesma)`.
 
 ## Idempotency
 
 All steps must be safe to re-run. Existing files/sections must be left alone.
 
+## What the stub is not
+
+The stub is a degraded note file, not a memory backend. Store-level work —
+deduplication, rollups, tag-contract audits, queue monitoring — never runs
+against it: the pack's `vesma-curator` and `vesma-processor` agents report
+`blocked: vesma unavailable` instead. Nothing is read back from the stub as
+if it were recalled memory.
+
 ## Migration note
 
-When Vesma MCP is later installed, the contents of `.copilot/memory/MEMORY.md`should be importable via`vesma_add`
-calls — preserve the tag conventions from skill `vesma-tag-contract` so migration is mechanical.
+When Vesma MCP is later installed, the stub's entries should be importable via
+`vesma_add` calls — preserve the tag conventions from skill
+`vesma-tag-contract` so migration is mechanical. Import once, then stop using
+the stub: there is one store per installation, and the stub must not live on
+as a second memory.
 
