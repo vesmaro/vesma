@@ -147,14 +147,14 @@ podman run -d --name vesma \
   -v vesma-vault:/vault \
   -e VESMA_API__TOTP_MASTER_KEY="${VESMA_API__TOTP_MASTER_KEY}" \
 <!-- version:image -->
-  ghcr.io/vesmaro/vesma:6.19.1
+  ghcr.io/vesmaro/vesma:6.20.0
 <!-- /version:image -->
 
 curl -s http://localhost:8787/health | jq
 ```
 
 <!-- version:tags -->
-Теги: `:6.19.1` (фиксированная) · `:latest` (rolling).
+Теги: `:6.20.0` (фиксированная) · `:latest` (rolling).
 <!-- /version:tags -->
 
 Полное руководство: [container-deployment.md](../admin/runbooks/container-deployment.md).
@@ -163,7 +163,7 @@ curl -s http://localhost:8787/health | jq
 
 <!-- version:pip -->
 ```bash
-pip install vesma==6.19.1
+pip install vesma==6.20.0
 ```
 <!-- /version:pip -->
 
@@ -314,6 +314,18 @@ vesma doctor
 `uv sync --extra dev`, затем `make verify` — ruff + mypy `--strict` +
 bandit + pip-audit + набор тестов. Если `pip-audit` жалуется на закреплённую CVE,
 см. [ранбук по обновлению зависимостей](../admin/runbooks/dependency-updates.md).
+
+---
+
+## Health check
+
+Если `vesma doctor` отвечает на вопрос «цела ли установка», то `vesma health check`
+отвечает «работает ли функциональность»: семь функциональных проб (roundtrip памяти,
+compress/retrieve, assemble/usage, статус графов, свежесть recall, транспорт, хуки)
+с текстовым или JSON-отчётом и кодами выхода 0/1/2. Каждый запуск с включённой
+историей пишет в metrics sidecar; `vesma health trends --out health.html`
+отрисовывает накопленные тренды в автономный офлайн HTML. Подробности — в
+[CLI-справочнике](cli-reference.md#health).
 
 ---
 

@@ -1074,6 +1074,12 @@ def _supervisor_alive() -> bool:
     return True
 
 
+#: The PUBLIC seam for the health probe (:mod:`vesma.health.probes`) —
+#: the doctor's check internals stay private; cross-module consumers
+#: import THIS name, never the underscore predicate.
+supervisor_alive = _supervisor_alive
+
+
 def _user_store_home() -> Path:
     """The USER profile's store home, resolved leniently (env + defaults,
     no config-file demand) — the same resolution the instance registry's

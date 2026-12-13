@@ -148,14 +148,14 @@ podman run -d --name vesma \
   -v vesma-vault:/vault \
   -e VESMA_API__TOTP_MASTER_KEY="${VESMA_API__TOTP_MASTER_KEY}" \
 <!-- version:image -->
-  ghcr.io/vesmaro/vesma:6.19.1
+  ghcr.io/vesmaro/vesma:6.20.0
 <!-- /version:image -->
 
 curl -s http://localhost:8787/health | jq
 ```
 
 <!-- version:tags -->
-Tags: `:6.19.1` (pinned) · `:latest` (rolling).
+Tags: `:6.20.0` (pinned) · `:latest` (rolling).
 <!-- /version:tags -->
 
 Full guide: [container-deployment.md](../admin/runbooks/container-deployment.md).
@@ -164,7 +164,7 @@ Full guide: [container-deployment.md](../admin/runbooks/container-deployment.md)
 
 <!-- version:pip -->
 ```bash
-pip install vesma==6.19.1
+pip install vesma==6.20.0
 ```
 <!-- /version:pip -->
 
@@ -314,6 +314,18 @@ The full developer gate (contributors only): clone the repository,
 `uv sync --extra dev`, then `make verify` — ruff + mypy `--strict` +
 bandit + pip-audit + the test suite. If `pip-audit` complains about a pinned CVE,
 see the [dependency update runbook](../admin/runbooks/dependency-updates.md).
+
+---
+
+## Health check
+
+Where `vesma doctor` answers "is the installation intact", `vesma health check`
+answers "does the functionality actually work": seven functional probes (memory
+roundtrip, compress/retrieve, assemble/usage, graph status, recall recency,
+transport, hooks wiring) with a text or JSON report and exit codes 0/1/2. Every
+run with history on writes into the metrics sidecar; `vesma health trends --out
+health.html` renders the accumulated picture as a self-contained offline HTML
+page. Details in the [CLI reference](cli-reference.md#health).
 
 ---
 

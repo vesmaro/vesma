@@ -57,6 +57,10 @@ RETENTION_DAYS: dict[str, int] = {
     #: ledger (client n-signals + the reconcile verdicts) rides the same
     #: assemble-family horizon — drift triage reads weeks, not months.
     "codemode_channel": 90,
+    #: Health-check wave (card 5a3651de): the per-probe run history rides
+    #: the assemble-family horizon — trend rendering reads weeks, not
+    #: months, and every probe row is re-derivable by re-running the check.
+    "health_check_runs": 90,
 }
 
 
@@ -600,6 +604,44 @@ CODEMODE_CHANNEL_KINDS: tuple[str, ...] = ("signal", "reconcile")
 #: Legal ``codemode_channel.verdict`` values (the CHECK mirror).
 CODEMODE_CHANNEL_VERDICTS: tuple[str, ...] = ("ok", "drift")
 
+
+# ── Health-check wave (card 5a3651de, Leg B): the run history table ───────────
+# ── additive born-final table, the AWARENESS_EVENTS precedent (``CREATE       ──
+# ── TABLE IF NOT EXISTS`` in the connect script, so EXISTING sidecars gain    ──
+# ── it on their next open — no migration machinery, the D-0002 discipline).   ──
+#
+# One row per PROBE per health-check run; ``run_id`` groups the rows of one
+# run (the correlation handle — the ``codemode_events`` posture). ``status``
+# mirrors the probe contract's born-final four-state enum
+# (``vesma.health.protocol.ProbeStatus``); ``metrics_json`` passes the
+# structural fail-closed gate :func:`validate_health_metrics` (probe metric
+# KEYS are open-ended by contract — the gate enforces SHAPE, not a fixed
+# key set). C3: no session/principal columns — a probe result carries
+# probe_id/surface, nothing that could identify a principal. ``detail`` is
+# the probe's one human-readable line (secret-free by probe contract,
+# shape-checked by the sink).
+
+HEALTH_CHECK_RUNS = _table(
+    "health_check_runs",
+    ("id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
+    ("ts", "REAL NOT NULL"),
+    ("run_id", "TEXT NOT NULL"),
+    ("probe_id", "TEXT NOT NULL"),
+    ("surface", "TEXT NOT NULL"),
+    (
+        "status",
+        "TEXT NOT NULL CHECK (status IN ('ok','warn','fail','skip'))",
+    ),
+    ("latency_ms", "REAL NOT NULL"),
+    ("metrics_json", "TEXT"),
+    ("detail", "TEXT"),
+)
+
+#: Legal ``health_check_runs.status`` values (mirrored from the born-final
+#: CHECK — the ``TURN_STATUSES`` precedent: cheap refusal before the write;
+#: the same four states the probe contract pins).
+HEALTH_CHECK_STATUSES: tuple[str, ...] = ("ok", "warn", "fail", "skip")
+
 #: C5 twin for ``codemode_channel.reasons_json`` — the CLOSED key domain of
 #: a reasons counter map. Two families share the set: the server-side skip
 #: enum (:data:`CODEMODE_SKIP_REASONS` — the reconcile row's triage counts)
@@ -675,6 +717,7 @@ TABLE_SCHEMAS: dict[str, TableSchema] = {
         CODEMODE_EVENTS,
         CODEMODE_COVERAGE,
         CODEMODE_CHANNEL,
+        HEALTH_CHECK_RUNS,
     )
 }
 TABLE_NAMES: tuple[str, ...] = tuple(TABLE_SCHEMAS)
@@ -695,6 +738,8 @@ INDEXES_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_codemode_kind_ts ON codemode_events(kind, ts)",
     "CREATE INDEX IF NOT EXISTS idx_codemode_coverage_ts ON codemode_coverage(ts)",
     "CREATE INDEX IF NOT EXISTS idx_codemode_channel_kind_ts ON codemode_channel(kind, ts)",
+    "CREATE INDEX IF NOT EXISTS idx_health_runs_ts ON health_check_runs(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_health_runs_probe_ts ON health_check_runs(probe_id, ts)",
 )
 
 #: C5 — ``meta_json`` allowlist, fail-closed. Unknown key → the write is
@@ -847,6 +892,8 @@ __all__ = [
     "CODEMODE_RUN_REASONS",
     "CODEMODE_SKIP_REASONS",
     "CODEMODE_STOP_REASONS",
+    "HEALTH_CHECK_RUNS",
+    "HEALTH_CHECK_STATUSES",
     "META_ALLOWLIST",
     "RETENTION_DAYS",
     "SCHEMA_SQL",
@@ -1018,4 +1065,52 @@ def validate_awareness_meta(meta: dict[str, Any] | None) -> dict[str, Any] | Non
             clean[key] = value
         else:
             return None
+    return clean
+
+
+# ── Health-check wave (card 5a3651de): the probe-metrics gate ─────────────────
+
+
+#: Probe metric keys are identifier-capped (the ``counters``-key posture,
+#: N4): the probe contract defines metrics as a small JSON-safe scalar map,
+#: so a key that is not a snake-ish identifier is a drifted shape, not a
+#: metric name.
+_HEALTH_METRIC_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
+
+#: Structural bounds of one probe result's metrics map.
+_HEALTH_METRIC_MAX_KEYS = 32
+_HEALTH_METRIC_STR_LIMIT = 64  # short strings by contract; longer = drifted
+_HEALTH_METRIC_NUM_CAP = 10**12  # same sane-report cap as the counters gate
+
+
+def validate_health_metrics(metrics: dict[str, Any] | None) -> dict[str, Any] | None:
+    """C5 twin for ``health_check_runs.metrics_json`` — the structural gate.
+
+    Unlike the allowlist gates above, the KEY SET is open-ended by the
+    probe contract (every probe defines its own metric names), so the gate
+    enforces SHAPE, fail-closed: keys must be short identifiers, the map
+    bounded (<= 32 entries), and every value an int (bools refused), a
+    finite float, or a short string (<= 64 chars). Returns the sanitised
+    dict, or ``None`` when the WHOLE write must be refused — the caller
+    logs the refusal, never silently drops, never fatal to the host.
+    An empty/absent map is legal (``{}``).
+    """
+    if metrics is None:
+        return {}
+    if not isinstance(metrics, dict) or len(metrics) > _HEALTH_METRIC_MAX_KEYS:
+        return None
+    clean: dict[str, Any] = {}
+    for key, value in metrics.items():
+        if not isinstance(key, str) or not _HEALTH_METRIC_KEY_RE.match(key):
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return None
+        if isinstance(value, (int, float)):
+            if not math.isfinite(value) or abs(value) > _HEALTH_METRIC_NUM_CAP:
+                return None
+            clean[key] = value
+        else:
+            if len(value) > _HEALTH_METRIC_STR_LIMIT:
+                return None
+            clean[key] = value
     return clean
