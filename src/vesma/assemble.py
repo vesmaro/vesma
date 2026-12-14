@@ -1091,6 +1091,42 @@ def assemble_context(
             repo_map_stats = {"produced": False, "skip_reason": "absent"}
         result["stats"]["repo_map"] = repo_map_stats
 
+    # Graph-tool palette (card 9b7f2772, wave N4) — the repo-map's
+    # sibling section: the project's cached tool set (CLI commands, MCP
+    # tools, Make targets, scripts, REST-route count) in its OWN hard
+    # sub-budget. Same headroom discipline (ADR-0030 §B.3): rides
+    # OUTSIDE the budget blocks (blocks/tokens.estimated stay byte-
+    # identical), appended AFTER the repo-map and BEFORE the beacon so
+    # the beacon stays the last line. Guest contract: any failure
+    # degrades to absence; the stats key rides ONLY on the knob-on path
+    # (flag-off keeps the whole result shape byte-identical — pinned).
+    tool_palette_stats: dict[str, Any] | None = None
+    if mgr.settings.code_graph.enabled and mgr.settings.code_graph.tool_palette:
+        palette_section: dict[str, Any] | None = None
+        try:
+            graph_service = mgr.get_codegraph_service()
+            if graph_service is not None:
+                palette_section = graph_service.tool_palette_section(
+                    project,
+                    budget_tokens=mgr.settings.code_graph.tool_palette_budget_tokens,
+                )
+        except Exception:
+            logger.debug("codegraph tool-palette skipped (wiring error)", exc_info=True)
+        if palette_section is not None:
+            seg = "\n\n" + palette_section["text"]
+            result["text"] = result["text"] + seg if result["text"] else palette_section["text"]
+            tool_palette_stats = {
+                "produced": True,
+                "counts": palette_section["counts"],
+                "epoch": palette_section["epoch"],
+                "tokens_estimated": palette_section["tokens_estimated"],
+                "budget_tokens": palette_section["budget_tokens"],
+                "skip_reason": None,
+            }
+        else:
+            tool_palette_stats = {"produced": False, "skip_reason": "absent"}
+        result["stats"]["tool_palette"] = tool_palette_stats
+
     # ADR-0032 §3.5 — the project-graph beacon v1: ONE tail line appended
     # AFTER the budget stage. It rides OUTSIDE the budget blocks (never a
     # block, never counted in ``tokens.estimated`` — the ADR-0027 budget

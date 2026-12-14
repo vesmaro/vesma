@@ -18,7 +18,9 @@ registries — the exact source of truth the shell-completion engine
 
 * commands — the typer/click tree built from :mod:`vesma.cli.main`;
 * routes — ``app.routes`` of :mod:`vesma.api.main` (covers every
-  included router: sessions, auth, federation).
+  included router: sessions, auth, federation);
+* MCP tools — the live ``vesma.mcp_server`` manifest registry, the
+  exact ``vesma_*`` tool contract agents call (card 9b7f2772).
 
 Repo binding: nodes live in the graph of the repo BEING INDEXED (the
 marker-detected one), and each node binds to its implementing function
@@ -66,6 +68,7 @@ logger = logging.getLogger(__name__)
 #: package makes the root a defining repo for that surface.
 _CLI_MARKERS = ("src/vesma/cli/main.py", "vesma/cli/main.py")
 _API_MARKERS = ("src/vesma/api/main.py", "vesma/api/main.py")
+_MCP_MARKERS = ("src/vesma/mcp_server.py", "vesma/mcp_server.py")
 
 #: Program name of the CLI tree (the click root's name; the marker
 #: constant documents the contract, the walk reads the live root).
@@ -79,10 +82,17 @@ _PARAM_HELP_CAP = 96
 _MAX_LISTED_PARAMS = 16
 
 #: Defensive ceilings (PG7 spirit): the live trees are bounded (~40
-#: commands, ~60 routes); the caps only stop a runaway future tree from
-#: flooding one publish.
+#: commands, ~60 routes, ~40 MCP tools); the caps only stop a runaway
+#: future tree from flooding one publish.
 _MAX_COMMAND_NODES = 512
 _MAX_ROUTE_NODES = 1024
+_MAX_MCP_TOOLS = 512
+
+#: The MCP manifest introspection runs on a dedicated thread with its
+#: own event loop (the indexer may itself run inside a running loop —
+#: ``asyncio.run`` in the same thread would raise); the timeout only
+#: stops a hung manifest from stalling one index.
+_MCP_INTROSPECT_TIMEOUT_SEC = 15.0
 
 
 def _first_line(text: Any) -> str:
@@ -174,6 +184,9 @@ class VesmaSurfaceSource:
             self._collect_routes(
                 project, api_path, _package_prefix(api_path), symbols, contribution
             )
+        mcp_path = _first_marker(base, _MCP_MARKERS)
+        if mcp_path is not None:
+            self._collect_mcp_tools(project, mcp_path, contribution)
         return contribution
 
     # ── CLI commands (the live typer/click tree — the completion engine's registry) ──
@@ -226,7 +239,12 @@ class VesmaSurfaceSource:
                     name=invocation,
                     qname=invocation,
                     path=rel_path,
-                    metadata={"help": help_text, "options": options, "params": params},
+                    metadata={
+                        "family": "cli",
+                        "help": help_text,
+                        "options": options,
+                        "params": params,
+                    },
                 )
             )
             handler = getattr(cmd, "callback", None)
@@ -331,6 +349,68 @@ class VesmaSurfaceSource:
                             provenance="surface-introspection",
                         )
                     )
+
+    # ── MCP tools (the live manifest registry — card 9b7f2772) ──────────────────────
+
+    def _collect_mcp_tools(
+        self,
+        project: str,
+        rel_path: str,
+        out: SourceContribution,
+    ) -> None:
+        """The engine's own ``vesma_*`` tools as ``Command`` nodes with
+        the ``mcp:`` symbol prefix. NO handler edges — a tool name maps
+        into a dispatch table, not to one indexed function, and garbage
+        edges are worse than absent ones."""
+        for name, help_text in _mcp_tool_rows():
+            if len(out.nodes) >= _MAX_MCP_TOOLS:
+                logger.warning(
+                    "codegraph: vesma surface — mcp tool cap %d reached for %s",
+                    _MAX_MCP_TOOLS,
+                    project,
+                )
+                return
+            node_id = aux_node_id(project, rel_path, f"mcp:{name}")
+            out.nodes.append(
+                CodeGraphNode(
+                    id=node_id,
+                    project=project,
+                    kind="Command",
+                    name=name,
+                    qname=name,
+                    path=rel_path,
+                    metadata={"family": "mcp", "help": help_text},
+                )
+            )
+
+
+def _mcp_tool_rows() -> list[tuple[str, str]]:
+    """The live MCP manifest (name + PG4-safe one-line description) —
+    the exact source of truth the MCP server serves. The coroutine runs
+    on a dedicated thread with its own event loop (the indexer may
+    itself run inside a running loop — ``asyncio.run`` in the same
+    thread would raise). ANY failure degrades to NO nodes (honest
+    absence, the seam contract)."""
+    import asyncio
+    import concurrent.futures
+
+    def _run() -> list[tuple[str, str]]:
+        from vesma.mcp_server import _canonical_tools
+
+        tools = asyncio.run(_canonical_tools())
+        return [
+            (tool.name, _safe(_first_line(getattr(tool, "description", None)))) for tool in tools
+        ]
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_run).result(timeout=_MCP_INTROSPECT_TIMEOUT_SEC)
+    except Exception:
+        logger.warning(
+            "codegraph: vesma surface — mcp manifest unavailable, no mcp nodes",
+            exc_info=True,
+        )
+        return []
 
 
 def _params_meta(cmd: Any) -> tuple[dict[str, str], int]:
