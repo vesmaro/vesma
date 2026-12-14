@@ -4,30 +4,29 @@
 
 > **Scope**: How to operate, debug, and extend the CI pipeline for Vesma.
 > Source of truth: [`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml).
-> **Status (current reality):** GitHub Actions is billing-locked (#117) and
-> does **not** fire — the operative gates are the local scripts
-> (`make local-ci` / `scripts/local-ci.sh`, `scripts/pypi-publish.sh`,
-> `scripts/image-publish.sh`). The workflow files are kept as the spec for
-> when Actions resume; sections describing the Actions UI are marked as such.
+> **Status (current reality):** GitHub Actions fires again — the historical
+> billing lock (#117) was lifted; the 6.22.0 release gate proved a green
+> three-leg run (run 49187373639). The local scripts (`make local-ci` /
+> `scripts/local-ci.sh`, `make ci-floor`, `scripts/pypi-publish.sh`) remain
+> the offline fallback and the byte-for-byte local replicas of the jobs.
 
 ---
 
 ## Pipeline overview
 
-The CI workflow (`.github/workflows/ci.yml`) is written to run on every push
-to `main`, every pull request targeting `main`, and on a weekly drift check
-(Monday 06:00 UTC) — **but it currently does not run** (billing-locked
-#117). It has three jobs:
+The CI workflow (`.github/workflows/ci.yml`) runs on every push to `main`,
+every pull request targeting `main`, and on a weekly drift check (Monday
+06:00 UTC). It has three jobs:
 
 | Job | Runner | Purpose |
 |---|---|---|
 | `verify` | `ubuntu-latest`, Python 3.11 / 3.12 / 3.13 matrix | Lint + format + mypy + bandit + pip-audit + pytest + coverage |
-| `mcp-floor` | `ubuntu-latest`, Python 3.12, one leg | MCP SDK floor leg (ADR-0055 W1): `make ci-floor` — mcp hard-pinned to 2.2.0 (the floor since the 2026-12-14 amendment: 2.0/2.1 carry five CVEs fixed in 2.2.0 — an advisory with a fix is never ignored, the floor moves), the AST-targeted MCP surface + a pip-audit that must be CLEAN; a resolver refusal on the pin is the «the floor became a lie» signal |
+| `mcp-floor` | `ubuntu-latest`, Python 3.12, one leg | MCP SDK floor leg (ADR-0055 W1): `make ci-floor` — mcp pinned to 2.2.0, consistency guard, targeted MCP suite, clean pip-audit |
 | `build-container` | `ubuntu-latest` (rootless buildah) | Smoke-test the `Containerfile` builds and the CLI works in-image (today the legacy hook `vesma --help`) |
 
-The `verify` job is the intended **required status check** for `main` once
-Actions resume (see [Branch protection](#branch-protection)); while they are
-locked, merge gates close through `local-ci.sh`.
+The `verify` job is the intended **required status check** for `main` (see
+[Branch protection](#branch-protection)); `local-ci.sh` remains the offline
+fallback and a fast pre-push sanity check.
 
 ---
 
@@ -66,9 +65,13 @@ patch version, OS libs (e.g. sqlite), or pip resolver behavior.
 `make local-ci-build`): a byte-for-byte replica of the ci.yml `verify` job —
 lint, format, mypy, bandit, pip-audit (same ignore flags), pytest, the
 coverage gate and doctor; `--build` adds the release.yml wheel/sdist build.
-GitHub Actions is billing-locked (#117), so merge and release gates close
-through this script; once Actions resume it remains as a fast pre-push
-sanity check.
+It remains the offline fallback and a fast pre-push sanity check now that
+Actions fire again.
+
+The **`mcp-floor` job replicates locally through `make ci-floor`**: a
+throwaway `.venv-floor` (py3.12), mcp pinned to the declared floor
+(2.2.0), the `uv pip check` consistency guard, the AST-targeted MCP
+surface and a pip-audit that must come back CLEAN (ADR-0055 W1).
 
 A local image build with smoke (what the `build-container` job does — the
 legacy `vesma --help` hook inside the image):
@@ -80,17 +83,17 @@ buildah run vesma-test -- vesma --help
 ```
 
 [`act`](https://github.com/nektos/act) is the alternative for running the
-workflow file in Docker once Actions resume; while billing is locked, runs
-go through `local-ci.sh` only.
+workflow file in Docker; for quick local runs the two scripts above cover
+every job.
 
 ---
 
 ## Branch protection
 
-> Applies **once Actions resume** — while they are billing-locked (#117),
-> a required status check that can never report green would hard-block
-> every merge; merge discipline is enforced locally in the meantime
-> (`make local-ci` before every push, TL re-run before merge).
+> The required status check below is what makes PR merges wait for green
+> CI (an unprotected `main` would let a train merge over red WIP);
+> merge discipline stays locally enforced too (`make local-ci` +
+> `make ci-floor` before every push, TL re-run before merge).
 
 > ⚠️ This is **not** enforced by the workflow — it must be set via the
 > GitHub repository settings (Settings → Branches → Branch protection
@@ -183,8 +186,7 @@ and re-bump manually per the dependency-updates runbook.
 
 ## Container build job
 
-> Actions job — currently not running (billing-locked #117). The local
-> equivalent (`buildah bud` + smoke) is shown in
+> The local equivalent (`buildah bud` + smoke) is shown in
 > [Reproducing CI locally](#reproducing-ci-locally).
 
 The `build-container` job uses `buildah` (rootless, no daemon) instead
@@ -271,9 +273,8 @@ python -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml'))"
 ```
 
 Then push to a feature branch and confirm the green check on a draft PR
-before merging. While Actions are billing-locked (#117) the check will
-not appear — `make local-ci` is the gate that proves the workflow file
-still parses and the steps still pass.
+before merging; `make local-ci` remains the offline gate that proves the
+workflow file still parses and the steps still pass.
 
 ---
 
@@ -284,9 +285,8 @@ still parses and the steps still pass.
   a `v*.*.*` tag is supposed to build the wheel/sdist, the GitHub Release
   and the `ghcr.io/vesmaro/vesma:$VERSION` + `:latest` image (registry
   corrected from the pre-rebrand `korrnals` name); the `release-complete`
-  job fails the run unless every piece lands. The
-  workflow is billing-locked (#117) and does not fire — the operative
-  release train is the local one: `scripts/pypi-publish.sh --publish`
+  job fails the run unless every piece lands. The release train is the
+  local one: `scripts/pypi-publish.sh --publish`
   with its mandatory image phase (`scripts/image-publish.sh`; see
   [`pypi-publish.md`](pypi-publish.md), "Container image"), and, since the
   owner directive 2026-12-14, its CI gate — the train departs only with a

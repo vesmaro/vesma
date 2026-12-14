@@ -1,7 +1,7 @@
 # ADR-0055: Ratification of MCP SDK 2.x for vesma-server
 
 - **Status:** Accepted (conditional) — 2026-12-14 (Architectural Committee verdict "MCP SDK 2.x for vesma-server — ACCEPT conditional"). Closure criterion: the W1 CI-floor leg green, the store-correction records published, and the owner's decision on the CR-058 cross-project gate recorded (decision given and executed the same day). **Amended 2026-12-14 by the owner's directive: the floor is raised to `mcp>=2.2,<3.0` — see [Amendment](#amendment-2026-12-14-the-floor-moves-to-22).**
-- **Implementation:** hardening package W1–W2 pending (implementation wave, outside the committee); W3 (store correction) executed 2026-12-14; W4 executed 2026-12-14 by the owner's word — correction `da32ff68` published in project `gcw` (direct SendToSession to the fleet session was rejected by the harness trust layer; delivery completed via the store channel).
+- **Implementation:** hardening package W1–W2 **executed 2026-12-14** (PR #539, merge `c18b1c0` + the cascade fix wave); W3 (store correction) executed 2026-12-14; W4 executed 2026-12-14 by the owner's word — correction `da32ff68` published in project `gcw` (direct SendToSession to the fleet session was rejected by the harness trust layer; delivery completed via the store channel).
 - **Number:** `0055` reserved against `origin/main` `89ba9853` (max existing ADR-0054; no race, verified 2026-12-14)
 - **Participants:** Tech Lead (chair, specialist `tech-lead`), Product Architect, Senior Security Engineer, Senior System Engineer.
 
@@ -27,20 +27,20 @@ The floor `mcp>=2.0,<3.0` is immutable without a new Architectural Committee dec
 
 ### 2. Mandatory hardening package W1–W4
 
-- **W1 — CI-floor job.** py3.12 with `mcp==2.0.0` (the floor itself), targeted tests: `test_mcp_sdk2_port`, `test_mcp_core_isolation`, `test_mcp_http_endpoint`; plus pip-audit on the floor profile with an ignore-list kept in sync with the Makefile (PYSEC-4146). The AST-targeted suite counts as the full equivalent while the isolation guard is green.
+- **W1 — CI-floor job.** py3.12 with `mcp==2.0.0` (the floor itself), targeted tests: `test_mcp_sdk2_port`, `test_mcp_core_isolation`, `test_mcp_http_endpoint`; plus pip-audit on the floor profile with an ignore-list kept in sync with the Makefile (PYSEC-4146). The AST-targeted suite counts as the full equivalent while the isolation guard is green. **[Amended 2026-12-14: the leg pins `mcp==2.2.0` with a CLEAN audit and an `uv pip check` consistency guard — see Amendment.]**
 - **W2 — guard completion of the `tools/call` leg.** `is_error` plus CWE-209 assertions: an error body carries no paths, stack traces, or exception text. Pin the escape band: the `_track_call` re-raise resolves to a JSON-RPC internal error.
 - **W3 — store correction.** Executed 2026-12-14.
 - **W4 — correction of project `gcw`.** Only by the owner's word — the CR-058 rule on cross-project sends (committee vote 2:1 against a direct write).
 
 ## Amendment (2026-12-14): the floor moves to 2.2
 
-**Authority: the owner's directive in-session, 2026-12-14** («an advisory with an available fix is not ignored — update»; the W1 floor profile surfaced five CVEs published against mcp 2.0.0 itself — CVE-2026-59951/-116684/-116685/-116686/-115563, all fixed in 2.2.0). The "floor immutable" clause above yields: the floor is raised to **`mcp>=2.2,<3.0`** and the W1 leg pins `mcp==2.2.0` with a pip-audit that must be **CLEAN** (no advisory ignores in the leg; the no-fix PYSEC-4146 pyjwt ignore lives only in the lock profile's `make security`/ci.yml verify, where that package actually rides). The "floor became a lie" resolver signal now reads "a core dependency requires mcp>=2.3". Recorded in the store (`7cc7b9e8` wave record, owner-directive addendum); the team-local archcom contract carries the same dated amendment.
+**Authority: the owner's directive in-session, 2026-12-14** («an advisory with an available fix is not ignored — update»; the W1 floor profile surfaced five CVEs published against mcp 2.0.0 itself — CVE-2026-59951/-116684/-116685/-116686/-115563, all fixed in 2.2.0). The "floor immutable" clause above yields: the floor is raised to **`mcp>=2.2,<3.0`** and the W1 leg pins `mcp==2.2.0` with a pip-audit that must be **CLEAN** (no advisory ignores in the leg; the no-fix PYSEC-4146 pyjwt ignore lives only in the lock profile's `make security`/ci.yml verify, where that package actually rides). The "floor became a lie" signal is the `uv pip check` environment-consistency guard (a bare resolver downgrade would silently accept a core dependency that requires mcp>=2.3; the check refuses). Recorded in the store (`7cc7b9e8` wave record, owner-directive addendum); the team-local archcom contract carries the same dated amendment.
 
 ## Consequences
 
 **Positive.** The canon question "which SDK generation" is settled with evidence, ending the re-migration ambiguity; the hardening package converts unverified assumptions (floor installability, error hygiene) into CI-enforced checks; the false-fact exposure in the coordination store is corrected at the source (W3).
 
-**Accepted risks.** The floor is not CI-verified until W1 lands; PYSEC-4146 rides as an accepted-ignore under issue #476; the SBOM carries a dual httpx/httpx2 stack; the escape band is documented by the W2 pin rather than removed; the "AST-targeted = full equivalent" claim depends on a green isolation guard.
+**Accepted risks.** ~~The floor is not CI-verified until W1 lands~~ (closed: W1 landed, PR #539); PYSEC-4146 rides as an accepted-ignore under issue #476; the SBOM carries a dual httpx/httpx2 stack; the escape band is documented by the W2 pin rather than removed (cascade addendum: the band forwards third-party exception text verbatim — path disclosure to an authenticated peer remains an accepted residual, SEC-1); the "AST-targeted = full equivalent" claim depends on a green isolation guard.
 
 **Revisit triggers.** A CVE in `mcp` 2.x with no fix in the 2.3.x line; a breaking SDK 3.x announcement (new committee); a 2.x blocker raised by a fleet session; degradation of the isolation guard.
 

@@ -4,30 +4,29 @@
 
 > **Область**: Работа, отладка и расширение CI-pipeline Vesma.
 > Источник истины: [`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml).
-> **Статус (текущая реальность):** GitHub Actions заблокированы по billing
-> (#117) и **не запускаются** — рабочие гейты закрыта локальными скриптами
-> (`make local-ci` / `scripts/local-ci.sh`, `scripts/pypi-publish.sh`,
-> `scripts/image-publish.sh`). Workflow-файлы хранятся как спецификация на
-> случай возобновления Actions; секции про Actions-интерфейс помечены явно.
+> **Статус (текущая реальность):** GitHub Actions снова запускаются —
+> исторический billing-лок (#117) снят; релизный гейт поезда 6.22.0 прошёл
+> зелёным (run 49187373639, три ноги). Локальные скрипты (`make local-ci` /
+> `scripts/local-ci.sh`, `make ci-floor`, `scripts/pypi-publish.sh`)
+> остаются офлайн-фолбэком и байт-в-байт локальными репликами job'ов.
 
 ---
 
 ## Обзор pipeline
 
-CI workflow (`.github/workflows/ci.yml`) написан на запуск при каждом push
+CI workflow (`.github/workflows/ci.yml`) запускается при каждом push
 в `main`, каждом pull request с целью `main` и еженедельно для drift check
-(понедельник, 06:00 UTC) — **но сейчас он не выполняется** (billing-лок
-#117). Содержит три job'а:
+(понедельник, 06:00 UTC). Содержит три job'а:
 
 | Job | Runner | Назначение |
 |---|---|---|
 | `verify` | `ubuntu-latest`, матрица Python 3.11 / 3.12 / 3.13 | Lint + format + mypy + bandit + pip-audit + pytest + coverage |
-| `mcp-floor` | `ubuntu-latest`, Python 3.12, одна нога | Floor-нога MCP SDK (ADR-0055 W1): `make ci-floor` — mcp жёстко приколот к 2.2.0 (floor с амандмана 2026-12-14: в 2.0/2.1 — пять CVE с фиксом в 2.2.0; advisory с доступным фиксом не игнорируется — floor двигается), AST-таргетированная MCP-поверхность + pip-audit, который обязан быть ЧИСТЫМ; отказ резолвера на пине — сигнал «floor стал ложью» |
+| `mcp-floor` | `ubuntu-latest`, Python 3.12, одна нога | Floor-нога MCP SDK (ADR-0055 W1): `make ci-floor` — mcp приколот к 2.2.0, guard консистентности окружения, целевой MCP-набор, чистый pip-audit |
 | `build-container` | `ubuntu-latest` (rootless buildah) | Smoke-тест сборки `Containerfile` и работы CLI внутри образа (сегодня — легаси-хук `vesma --help`) |
 
-Job `verify` — задуманная **обязательная status check** для `main` после
-возобновления Actions (см. [Защита веток](#защита-веток)); пока они
-заблокированы, merge-гейты замыкаются через `local-ci.sh`.
+Job `verify` — задуманная **обязательная status check** для `main`
+(см. [Защита веток](#защита-веток)); `local-ci.sh` остаётся офлайн-фолбэком
+и быстрым pre-push-санити.
 
 ---
 
@@ -66,9 +65,13 @@ make verify
 `make local-ci-build`): байт-в-байт репликация `verify`-job'а ci.yml — lint,
 format, mypy, bandit, pip-audit (с теми же ignore-флагами), pytest, coverage
 gate и doctor; `--build` добавляет сборку wheel/sdist как в release.yml.
-GitHub Actions заблокирован по billing (#117), поэтому merge- и release-гейты
-замыкаются этим скриптом; при возобновлении Actions он останется быстрым
-pre-push-санити.
+Остаётся офлайн-фолбэком и быстрым pre-push-санити теперь, когда Actions
+снова работают.
+
+**Job `mcp-floor` локально реплицируется через `make ci-floor`**:
+одноразовый `.venv-floor` (py3.12), mcp приколот к объявленному floor'у
+(2.2.0), guard консистентности `uv pip check`, AST-таргетированная
+MCP-поверхность и pip-audit, который обязан быть ЧИСТЫМ (ADR-0055 W1).
 
 Локальная сборка образа с smoke-ом (то, что делает job `build-container`, —
 легаси-CI хук `vesma --help` внутри образа):
@@ -80,18 +83,17 @@ buildah run vesma-test -- vesma --help
 ```
 
 [`act`](https://github.com/nektos/act) — альтернатива для прогонов workflow
-файла в Docker, когда Actions снова заработают; пока биллинг заблокирован,
-прогоны идут только через `local-ci.sh`.
+файла в Docker; для быстрых локальных прогонов два скрипта выше покрывают
+каждый job.
 
 ---
 
 ## Защита веток
 
-> Применимо **после возобновления Actions** — пока они заблокированы по
-> billing (#117), обязательная status check, которая никогда не станет
-> зелёной, наглухо заблокировала бы любой merge; до тех пор merge-дисциплина
-> держится локально (`make local-ci` перед каждым push, повторный прогон TL
-> перед merge).
+> Обязательная status check ниже — то, из-за чего merge PR ждёт зелёного
+> CI (незащищённый `main` позволил бы поезду смержиться поверх красного
+> WIP); merge-дисциплина дополнительно держится локально (`make local-ci` +
+> `make ci-floor` перед каждым push, повторный прогон TL перед merge).
 
 > ⚠️ Это **не** применяется workflow — нужно настроить в настройках репозитория
 > GitHub (Settings → Branches → Branch protection rules → `main`).
@@ -180,8 +182,7 @@ Patch и minor обновления группируются в один PR на
 
 ## Job сборки контейнера
 
-> Actions-job — сейчас не выполняется (billing-лок #117). Локальный
-> эквивалент (`buildah bud` + smoke) показан в
+> Локальный эквивалент (`buildah bud` + smoke) показан в
 > [Воспроизведение CI локально](#воспроизведение-ci-локально).
 
 Job `build-container` использует `buildah` (rootless, без daemon'а) вместо
@@ -210,9 +211,9 @@ Docker, чтобы избежать привилегированного кон�
 
 ## Отладка упавших прогонов
 
-> Actions-интерфейс — применимо после возобновления Actions. Пока они
-> заблокированы, падения проявляются локально: перезапустите упавший гейт
-> из `scripts/local-ci.sh` и читайте вывод в терминале.
+> Упавшие шаги видны и в Actions-интерфейсе, и локально: перезапустите
+> упавший гейт из `scripts/local-ci.sh` / `make ci-floor` и читайте вывод
+> в терминале.
 
 1. Откройте упавший прогон в GitHub Actions.
 2. Найдите упавший шаг. Лог каждого шага сворачивается — разверните его.
@@ -260,9 +261,9 @@ Docker, чтобы избежать привилегированного кон�
 python -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml'))"
 ```
 
-Затем push в feature-ветку и убедитесь в зелёной check на draft PR перед мержем.
-Пока Actions заблокированы по billing (#117), check не появится — гейтом, который
-доказывает, что workflow-файл парсится и шаги проходят, остаётся `make local-ci`.
+Затем push в feature-ветку и убедитесь в зелёной check на draft PR перед мержем;
+`make local-ci` остаётся офлайн-гейтом, доказывающим, что workflow-файл
+парсится и шаги проходят.
 
 ---
 
@@ -273,8 +274,7 @@ python -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml'))"
   тег `v*.*.*` должен собирать wheel/sdist, GitHub Release образ
   `ghcr.io/vesmaro/vesma:$VERSION` + `:latest` (реестр исправлен с
   доребрендингового имени `korrnals`), job `release-complete` считает релиз
-  незавершённым без любой из составляющей. Workflow заблокирован по billing
-  (#117) и не срабатывает — рабочий поезд релиза локальный:
+  незавершённым без любой из составляющей. Рабочий поезд релиза локальный:
   `scripts/pypi-publish.sh --publish` с обязательной image-фазой
   (`scripts/image-publish.sh`; см. [`pypi-publish.md`](pypi-publish.md),
   «Container image») и, с директивы владельца 14.12.2026, с CI-воротами —

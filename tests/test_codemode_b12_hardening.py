@@ -258,6 +258,13 @@ class TestHookSkipEvents:
             tool_name="bash",
             output_text=TOOL_OUTPUT,
             auto_compress=True,
+            # The pin is the EVENT MECHANICS (a successful intercept is not
+            # a skip), not the 300 ms default budget — that budget assumes
+            # RAM-speed temp storage, and a disk-backed basetemp (or a
+            # loaded machine) legitimately exceeds it. Give the call an
+            # explicit generous deadline so the mechanics pin stays
+            # environment-independent (cascade wave-1 fix round).
+            deadline_ms=10_000,
         )
         assert result["compressed"] is True
         assert "unscanned" not in result, "a successful intercept is not a skip"

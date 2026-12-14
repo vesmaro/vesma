@@ -4276,8 +4276,15 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
     # with text. The ❌ prefix is what _on_call_tool reads to set
     # CallToolResult.isError=True on the wire (stdio and streamable HTTP
     # share this handler) — without it a nonexistent tool looked delivered
-    # and the resilience replay counted it as accepted (the silent-loss
-    # class). Pinned by the ADR-0055 W2 section of tests/test_mcp_sdk2_port.py.
+    # and the resilience replay counted it as accepted: the silent-loss
+    # class FOR THE ❌-RENDERED REFUSAL FAMILY, which this return closes.
+    # One refusal family deliberately stays OUTSIDE the convention: the
+    # {'error': ...}-dict refusals of the vesma_awareness / vesma_ambient_brief
+    # / vesma_export / vesma_import arg-guards render success-shaped BY
+    # CONTRACT — typed SDK clients RAISE on isError=True and these tools'
+    # harness consumers parse the dict; the isError flip is a recorded
+    # open question (cascade QUA-2/DES-2, archcom escalation).
+    # Pinned by the ADR-0055 W2 section of tests/test_mcp_sdk2_port.py.
     return f"❌ Unknown tool: {name}"
 
 
@@ -4515,6 +4522,17 @@ async def _on_call_tool(ctx: _CTX_T, params: CallToolRequestParams) -> CallToolR
     # The python attribute is ``is_error``; the SDK serializes it to the
     # wire key ``isError`` (the MCP protocol spelling) — what the replay
     # leg's ``core_answer_accepted`` reads.
+    #
+    # Error conventions on this surface (W2 scope note): the ❌-prefixed
+    # TextContent is the isError=True channel; the {'error': ...}-dict
+    # refusals of the awareness/ambient_brief/export/import arg-guards are
+    # a SECOND, documented convention that renders success-shaped ON
+    # PURPOSE (typed SDK clients raise on isError=True, and those tools'
+    # harness consumers parse the dict body). Known residual: a
+    # peer-authored row whose text begins with ❌ could flip the flag if
+    # any tool ever returns peer text as content[0] (cascade SEC-2) — the
+    # structural fix (an out-of-band error channel) is a recorded open
+    # question, not silently accepted.
     return CallToolResult(content=content, is_error=is_error)
 
 

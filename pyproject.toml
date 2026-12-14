@@ -139,7 +139,8 @@ openvino = [
 mcp = [
     # Empty since ADR-0023 (4.1.0): the MCP SDK moved into core dependencies
     # (#185 history: mcp_server.py was ported off the 1.x runtime-decorator
-    # API; the >=2.0,<3.0 floor moved to `dependencies` unchanged). This extra
+    # API; the floor moved to `dependencies` unchanged back then — it is
+    # >=2.2,<3.0 since the 2026-12-14 amendment, ADR-0055). This extra
     # remains as a no-op alias so legacy commands like
     # `pip install "vesmaro[mcp]"` keeps resolving (the old `mnemos-memory-server` extra matrix gets a deprecation pointer release).
 ]

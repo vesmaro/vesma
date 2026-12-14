@@ -355,6 +355,32 @@ _PATH_ENV_VARS: tuple[str, ...] = (
 
 
 @pytest.fixture(autouse=True)
+def reset_mcp_dispatch_global_state() -> Iterator[None]:
+    """Reset the mcp_server dispatch-wrapper globals between tests (QA-4).
+
+    Two module globals survive tests and leak into dispatch rendering:
+    ``_checkpoint_tracker`` (the ⚠️ checkpoint reminder arms after 12
+    calls or 900s since the last wrapper save — a full-suite run arms it
+    via earlier wrapper-driving tests, and the reminder then appends to
+    EVERY normal-return body, including ❌ refusals, breaking
+    exact-equality asserts by suite ORDER, not by defect) and
+    ``_server_update_state`` (the once-per-process upgrade-notice flag).
+    Both are reset here so body rendering is a function of the test, not
+    of suite ordering or wall clock.
+    """
+    import vesma.mcp_server as ms
+
+    tracker = getattr(ms, "_checkpoint_tracker", None)
+    if isinstance(tracker, dict):
+        tracker["calls_since_save"] = 0
+        tracker["last_save_ts"] = 0.0
+    update_state = getattr(ms, "_server_update_state", None)
+    if isinstance(update_state, dict) and "pending" in update_state:
+        update_state["pending"] = None
+    yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_store_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
     """Isolate EVERY test from the invoking user's real store home.
 

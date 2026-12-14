@@ -1861,6 +1861,25 @@ class TestCoreAnswerAccepted:
         }
         assert core_answer_accepted(answer) is False
 
+    def test_unknown_tool_refusal_pocketed_rejected_permanent(self) -> None:
+        """ADR-0055 W2 replay pin: the literal unknown-tool refusal body.
+
+        Cascade QA-6: the generic ❌ scan covers the mechanism; this pin
+        drives the EXACT body the W2 fix renders (`❌ Unknown tool: …`,
+        isError=True on the wire since W2) through the acceptance
+        predicate to document that a name-skewed replay row pockets
+        rejected-permanent instead of being counted delivered.
+        """
+        answer = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": "❌ Unknown tool: vesma_renamed_away"}],
+                "isError": True,
+            },
+        }
+        assert core_answer_accepted(answer) is False
+
     def test_jsonrpc_error_object_refused(self) -> None:
         assert core_answer_accepted({"jsonrpc": "2.0", "id": 1, "error": {"code": -1}}) is False
 

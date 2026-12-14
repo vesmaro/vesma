@@ -53,6 +53,16 @@ Expected outcomes:
 - A new CVE in a transitive → add a direct pin per the policy above (or bump the parent
   when the fixed release is the parent itself).
 
+> **The MCP floor leg is a second, ignore-free audit surface** (ADR-0055 W1,
+> amended 2026-12-14): `make ci-floor` runs `pip-audit` on the mcp==2.2.0
+> floor profile with ZERO ignore flags — it must stay CLEAN. Never apply
+> the "add an ignore" guidance above to the floor leg: an advisory with an
+> available fix moves the floor instead (owner directive; see the ADR-0055
+> amendment and the five-CVE rationale). Only a NO-fix advisory (the
+> PYSEC-2026-4146 pyjwt class, #476) may take a tracked ignore — and that
+> lives in `make security`, where the package actually rides. The `mcp`
+> floor lives in the pin families: `mcp>=2.2,<3.0` since 2026-12-14.
+
 ## Full dependency refresh
 
 ```bash
