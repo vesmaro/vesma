@@ -18,12 +18,15 @@
 # test_mcp_http_endpoint; AST-targeted = the full equivalent while the
 # isolation guard is green) and a pip-audit that must come back CLEAN.
 #
-# Advisory policy of this audit: ZERO ignore flags, by contract. If a
-# NO-FIX advisory ever fires on a floor-visible package (the PYSEC-2026-4146
-# pyjwt class, #476), the sanctioned answer is the no-fix ignore WITH
-# tracking — the same pattern `make security`/ci.yml verify carry for the
-# lock profile — never a silently red leg. Advisories WITH a fix move the
-# floor instead (owner directive 2026-12-14).
+# Advisory policy of this audit: ZERO ignore flags, by contract — here AND
+# in every other audit surface (cascade S2-4 dropped the stale flags
+# 2026-12-14: the advisory DB does not return PYSEC-2026-4146 for the
+# locked pyjwt 2.15.1, and chromadb left the runtime). If a NO-FIX
+# advisory ever fires on a floor-visible package (the PYSEC-2026-4146
+# pyjwt class, #476), the sanctioned answer is the tracked no-fix ignore
+# applied UNIFORMLY (make security + ci.yml verify + local-ci.sh + here)
+# — never a silently red leg. Advisories WITH a fix move the floor
+# instead (owner directive 2026-12-14).
 #
 # Bootstrap order below MUST match the ci.yml `verify` job's install step
 # (deps-first → gen-proto → project install); edit both together.
@@ -64,7 +67,7 @@ echo "ci-floor: syncing the locked dependency set into $FLOOR_VENV"
 # --locked: pyproject/uv.lock drift must FAIL LOUD here, never re-resolve
 # into an unreviewed dependency set (cascade S2-1/Q2-7).
 UV_PROJECT_ENVIRONMENT="$PWD/$FLOOR_VENV" uv sync --locked --no-install-project --extra dev
-PYTHON="$FLOOR_PY" bash scripts/gen-proto.sh
+PYTHON="$FLOOR_PY" RUNTIME_PY="$FLOOR_PY" bash scripts/gen-proto.sh
 UV_PROJECT_ENVIRONMENT="$PWD/$FLOOR_VENV" uv sync --locked --extra dev
 
 echo "ci-floor: pinning the floor itself (mcp==$FLOOR_MCP_VERSION)"

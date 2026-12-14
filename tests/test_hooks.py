@@ -349,6 +349,7 @@ class TestPostToolCall:
             tool_name="bash",
             output_text=TOOL_OUTPUT,
             auto_compress=True,
+            deadline_ms=10_000,
         )
 
         assert result["auto_compress"] is True
@@ -387,6 +388,7 @@ class TestPostToolCall:
                 tool_name="bash",
                 output_text=TOOL_OUTPUT,
                 auto_compress=True,
+                deadline_ms=10_000,
             )
 
     def test_tool_name_required(self, manager: MemoryManager) -> None:
@@ -400,6 +402,7 @@ class TestPostToolCall:
                 tool_name=" ",
                 output_text=TOOL_OUTPUT,
                 auto_compress=True,
+                deadline_ms=10_000,
             )
 
     def test_over_cap_output_skips_compression_not_scan(self, manager: MemoryManager) -> None:
@@ -420,6 +423,7 @@ class TestPostToolCall:
             tool_name="bash",
             output_text=oversized,
             auto_compress=True,
+            deadline_ms=10_000,
         )
         assert result["compressed"] is False
         assert result["skip_reason"] == "over_cap"
@@ -462,6 +466,7 @@ class TestPostToolCall:
             tool_name="bash",
             output_text=TOOL_OUTPUT,
             auto_compress=True,
+            deadline_ms=10_000,
         )
         assert result["compressed"] is True
 

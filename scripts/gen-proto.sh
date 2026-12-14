@@ -22,17 +22,18 @@
 #
 # TARGET-VENV RESOLUTION (CLI topology v2 wave D): the runtime side of the
 # comparison is the protobuf ACTUALLY installed in the interpreter that
-# will IMPORT the stubs — the worktree venv — NEVER the generation
-# interpreter's own runtime. A bare PATH `python` (or an explicit $PYTHON)
-# can be a FOREIGN venv (another product's environment): it then
-# self-consistently generates 6.33 gencode against its own 6.33 runtime,
-# the guard passes, and the stubs still fail under this checkout's 5.29
-# venv (wave-A finding: test_cli_mesh_stubs red on base, gencode 6.33.5 vs
-# runtime 5.29.6). Two independent resolutions:
+# will IMPORT the stubs. A bare PATH `python` (or an explicit $PYTHON used
+# as the RUNTIME) can be a FOREIGN venv (another product's environment):
+# it then self-consistently generates 6.33 gencode against its own 6.33
+# runtime, the guard passes, and the stubs still fail under this
+# checkout's 5.29 venv (wave-A finding: test_cli_mesh_stubs red on base,
+# gencode 6.33.5 vs runtime 5.29.6). Two independent resolutions
+# (cascade Q3-7/Q3-8: the caller OWNS its import runtime — pass both when
+# they differ, as the ci-floor leg does):
 #   GEN python (protoc): $PYTHON → ./.venv/bin/python → PATH python
-#   RUNTIME python (guard): ./.venv/bin/python when it exists — the
-#     canonical import environment for the suite and the wheel build —
-#     else the generation interpreter (nothing better to anchor to).
+#   RUNTIME python (guard): $RUNTIME_PY → $PYTHON → ./.venv/bin/python →
+#     PATH python — an explicit $RUNTIME_PY is the caller's declared
+#     import runtime and wins; without it the repo venv anchors the guard.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,9 +49,9 @@ if [ -z "${PYTHON}" ]; then
   fi
 fi
 # Runtime side = the interpreter that will IMPORT the generated stubs: an
-# explicit $PYTHON (the caller knows its import runtime — the ci-floor leg
-# passes the floor venv, ci.yml passes .venv), else the repo venv.
-RUNTIME_PY="${PYTHON:-.venv/bin/python}"
+# explicit $RUNTIME_PY (the caller's declared import runtime), else the
+# explicit $PYTHON, else the repo venv.
+RUNTIME_PY="${RUNTIME_PY:-${PYTHON:-.venv/bin/python}}"
 [ -x "${RUNTIME_PY}" ] || RUNTIME_PY="python"
 GEN_DIR="federation/gen/python"
 TMP_DIR="$(mktemp -d)"

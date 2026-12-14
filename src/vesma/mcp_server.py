@@ -2537,7 +2537,17 @@ async def _known_tool_names() -> frozenset[str]:
         try:
             _KNOWN_TOOLS_CACHE = frozenset(t.name for t in await list_tools())
         except Exception:
-            _KNOWN_TOOLS_CACHE = frozenset()
+            # Cascade S3-1/D3-5/K3-5: do NOT memoize the failure — an empty
+            # frozenset cached here would permanently disarm the D2-5 head
+            # refusal and blind the verb ledger for the process lifetime.
+            # Return an UNCACHED empty set (callers get a valid frozenset;
+            # the head check fails open, the next call retries) and log
+            # loudly so the degradation is visible.
+            logger.warning(
+                "tool manifest unavailable (list_tools failed) — the "
+                "unknown-name pre-check is skipped for this call and will retry"
+            )
+            return frozenset()
     return _KNOWN_TOOLS_CACHE
 
 
@@ -2545,13 +2555,32 @@ def _sanitize_echo(name: str) -> str:
     """Make a caller-supplied name safe to echo into a refusal body.
 
     Strips non-printable characters (control chars, ESC, DEL — the
-    ANSI/OSC terminal-injection class, CWE-150) and caps the length, so a
-    crafted tool name cannot forge multi-line "server" output in the
-    operator's transcript (cascade S2-2). The render sites are the
-    unknown-tool refusal and the search-branch status echo.
+    ANSI/OSC terminal-injection class, CWE-150; ``isprintable()`` already
+    excludes DEL, the explicit clause is deliberate belt-and-braces) and
+    caps the length, so a crafted tool name cannot forge multi-line
+    "server" output in the operator's transcript (cascade S2-2). The
+    render sites are the unknown-tool refusal and the search-branch
+    status echo.
     """
     cleaned = "".join(ch for ch in name if ch.isprintable() and ch != "\x7f")
     return cleaned[:120] if cleaned else "<unnamed>"
+
+
+def _sanitize_detail(text: str) -> str:
+    """Sanitize an exception message for a caller-facing error body.
+
+    Cascade S3-3 (CWE-209): the generic-catch render keeps the
+    REMEDIATION text (validation ValueErrors carry the caller's fixing
+    hint — the reject-LOUD contract) but must not leak filesystem paths
+    or control characters: absolute-path-looking spans are redacted and
+    control chars stripped. Tracebacks never ride this channel (the full
+    exception goes to the server log).
+    """
+    import re as _re
+
+    cleaned = "".join(ch for ch in text if ch.isprintable())
+    cleaned = _re.sub(r"(?:/?[\w.\-]+(?:/[\w.\-]+)+)", "<path>", cleaned)
+    return cleaned[:600]
 
 
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
@@ -2655,17 +2684,25 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
         try:
             return [TextContent(type="text", text=await _handle_vesma_code_text(arguments))]
         except Exception as exc:
+            # Cascade Q3-2/K3-1: the failure rides the FIXED four-key
+            # machine envelope ({status, reason, run_id, detail}) with the
+            # contract vocabulary (status "error"; "INTERNAL" is
+            # out-of-vocabulary and the harness fallback seam cannot
+            # classify it), a minted run_id for correlation, and a
+            # sanitized detail — the full traceback goes to the server
+            # log only (the wire must not carry store paths/SDK text).
+            import uuid
+
             logger.exception("Tool vesma_code failed: %s", exc)
             return [
                 TextContent(
                     type="text",
                     text=json.dumps(
                         {
-                            "status": "INTERNAL",
-                            "reason": (
-                                "vesma_code failed internally — see the "
-                                "server log for the sanitized detail"
-                            ),
+                            "status": "error",
+                            "reason": "internal_error",
+                            "run_id": uuid.uuid4().hex,
+                            "detail": "internal_failure",
                         },
                         default=str,
                         ensure_ascii=False,
@@ -2696,7 +2733,7 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
         # row-ownership refusals (assert_rows_owned /
         # enforce_bulk_rename_prefixes — base class) stay hintless: a
         # foreign-ROW mutation has no specialist-shaped fix.
-        text = f"❌ Namespace violation (ADR-0050):\n{exc}"
+        text = f"❌ Namespace violation (ADR-0050):\n{_sanitize_echo(str(exc))}"
         if isinstance(exc, AgentNamespaceViolationError):
             text = (
                 f"{text}\n"
@@ -2707,22 +2744,43 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
             )
         return [TextContent(type="text", text=text)]
     except TagContractError as exc:
-        return [TextContent(type="text", text=f"❌ Tag contract violation:\n{exc}")]
+        tag_text = f"❌ Tag contract violation:\n{_sanitize_echo(str(exc))}"
+        return [TextContent(type="text", text=tag_text)]
     except Exception as exc:
         logger.exception("Tool %s failed: %s", name, exc)
-        return [TextContent(type="text", text=f"❌ Error: {exc}")]
+        # Cascade S3-3 (CWE-209): this in-catch render is NOT covered by
+        # the SEC-1 escape-band acceptance. The body keeps the REMEDIATION
+        # text (validation ValueErrors carry the caller's fixing hint —
+        # the reject-LOUD contract) but exception text is sanitized:
+        # control chars stripped, path-like spans redacted, tracebacks
+        # never riding (full detail in the server log). The ❌ prefix
+        # keeps the isError mapping and the replay classification intact.
+        return [
+            TextContent(
+                type="text",
+                text=f"❌ Error: {_sanitize_detail(str(exc))}",
+            )
+        ]
 
     text = (
         result if isinstance(result, str) else json.dumps(result, default=str, ensure_ascii=False)
     )
-    if update_hint:
-        text += update_hint
-        # #464 P3-1: the meta re-stamp lands only when the notice
-        # actually rode a response — a failed dispatch above left it
-        # pending and the next dispatch delivers it instead.
-        _commit_server_update_hint(get_manager())
-    if reminder:
-        text += reminder
+    # Cascade D3-6: refusal-family bodies (❌-prefixed) are suffix-EXEMPT —
+    # the same carve-out the vesma_code machine contract has. A refusal
+    # body is one line naming the failure and nothing else; appending the
+    # ⚠️ reminder / upgrade notice would (a) break the exact-equality
+    # CWE-209 pins against suite ORDER (the fixture, not the product,
+    # kept them stable) and (b) forge multi-line "server" output after a
+    # failure line. The suffixes keep riding SUCCESS bodies only.
+    if not text.startswith("❌"):
+        if update_hint:
+            text += update_hint
+            # #464 P3-1: the meta re-stamp lands only when the notice
+            # actually rode a response — a failed dispatch above left it
+            # pending and the next dispatch delivers it instead.
+            _commit_server_update_hint(get_manager())
+        if reminder:
+            text += reminder
     return [TextContent(type="text", text=text)]
 
 
@@ -3261,14 +3319,16 @@ def _bulk_tag_affected_rows(mgr: Any, action: str, args: dict[str, Any]) -> list
 
 
 async def _dispatch(name: str, args: dict[str, Any]) -> Any:
-    # Cascade D2-5: an unknown name must NOT pay manager construction or a
-    # codegraph auto-index hint (an amplification knob on the error path —
-    # a hostile /mcp client spamming bogus names would enqueue index jobs
-    # keyed on its own "project"). The allowlist is cheap; unknown names
-    # refuse here and reach nothing. Fail-open guard: an EMPTY allowlist
-    # (a transient list_tools failure — the cache stores an empty
-    # frozenset on exception) skips the early check entirely so a
-    # registry hiccup can never brick the whole tool surface.
+    # Cascade D2-5: an unknown name refuses BEFORE the dispatch body and
+    # the codegraph auto-index hint (the per-call amplification knob — a
+    # hostile /mcp client spamming bogus names would otherwise enqueue
+    # index jobs keyed on its own "project"; the one-time manager
+    # construction still happens in the wrapper above and is unavoidable
+    # there, cascade K3-4). Fail-open guard: an EMPTY allowlist (a
+    # list_tools failure — the failure is NOT memoized, cascade S3-1, so
+    # the next call retries) skips the early check entirely so a registry
+    # hiccup can never brick the whole tool surface. The backstop
+    # fall-through at the tail still refuses with the same body.
     known = await _known_tool_names()
     if known and name not in known:
         return f"❌ Unknown tool: {_sanitize_echo(name)}"
@@ -4327,8 +4387,9 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
     # ADR-0055 W2 defense-in-depth: this line is normally UNREACHABLE —
     # _dispatch's head refuses unknown names against the manifest
     # allowlist before any store work. It stays as the backstop if the
-    # manifest and the dispatch map ever drift apart (the routing test
-    # pins their equivalence). ADR-0055 W2 semantics: an unknown tool is
+    # manifest and the dispatch map ever drift apart (the routing pin in
+    # tests/test_mcp_server.py guards each manifest name through
+    # _dispatch). ADR-0055 W2 semantics: an unknown tool is
     # a SEMANTIC tool error, not a success with text — the ❌ prefix is
     # what _on_call_tool reads to set isError=True on the wire; without
     # it a nonexistent tool looked delivered and the resilience replay
@@ -4339,7 +4400,8 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
     # the arg-guard tools AND the graph band) render success-shaped BY
     # CONTRACT — typed SDK clients RAISE on isError=True and harness
     # consumers parse the dict body; the isError flip is a recorded open
-    # question (cascade QUA-2/DES-2, archcom escalation 20280615).
+    # question (store escalation card 20280615, project:vesma,
+    # 2026-12-14).
     # Pinned by the ADR-0055 W2 section of tests/test_mcp_sdk2_port.py.
     return f"❌ Unknown tool: {_sanitize_echo(name)}"
 
