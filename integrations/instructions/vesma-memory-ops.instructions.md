@@ -539,7 +539,7 @@ for new installs):
 - Invalid subtype (not in whitelist) → `TagContractError`.
 - Malformed slug (bad characters) → `TagContractError`.
 - **Legacy alias auto-migration**: legacy-prefixed tags with valid
-  subtypes (e.g. the pre-rebrand `mnemos:<valid-subtype>`) are accepted
+  subtypes (e.g. the pre-rebrand `mnemos:<subtype>`) are accepted
   and silently migrated to `vesma:<subtype>`. This is NOT an error.
 
 In lax mode (`strict_tag_contract=false`, for migrations), missing required
