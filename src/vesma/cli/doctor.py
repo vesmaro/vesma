@@ -422,9 +422,11 @@ def _check_mcp_server() -> CheckResult:
     """
     from vesma.cli.integration import (
         MCP_SERVER_KEY,
+        ZCODE_CARRIER_TARGETS,
         find_plugin_carrier,
         find_zcode_plugin_carrier,
         load_targets,
+        read_stamp,
     )
 
     try:
@@ -573,6 +575,32 @@ def _check_mcp_server() -> CheckResult:
                 "both zcode plugin carrier and a harness-config vesma entry "
                 "present — consider `vesma integration update` reconciliation"
             )
+        # Flat-skills reconciliation (carrier-skills wave, 2026-12-14): the
+        # carrier carries the SAME skills the CLI once deployed flat — a
+        # stamped flat copy left in a zcode-family skills directory is the
+        # resurrection class (the 6.21.0 self-update re-deploy minted them
+        # back beside the live carrier). Registry-driven scan, stamped-only
+        # (files without the vesma-integration stamp are never ours and are
+        # not reported); report-only, same reconciliation semantics as the
+        # note above — `vesma integration update` removes them.
+        for carrier_target in sorted(ZCODE_CARRIER_TARGETS):
+            tgt = cfg.get(carrier_target)
+            skills_dir = tgt.deploy_map.get("skills") if tgt is not None else None
+            if skills_dir is None or not skills_dir.is_dir():
+                continue
+            stamped = [
+                path
+                for path in sorted(skills_dir.rglob("*"))
+                if path.is_file()
+                and path.name != ".gitkeep"
+                and read_stamp(path.read_text(encoding="utf-8", errors="replace")) is not None
+            ]
+            if stamped:
+                notes.append(
+                    f"{carrier_target}: {len(stamped)} stamped flat skill(s) in "
+                    f"{skills_dir} beside the plugin carrier — consider "
+                    "`vesma integration update` reconciliation"
+                )
 
     if vesma_seen:
         extra = f" ({absent} registry surface(s) absent)" if absent else ""

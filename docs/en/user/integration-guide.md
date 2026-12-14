@@ -181,6 +181,13 @@ both are deployed, the memory store is the same, so nothing conflicts.
 | `zcode` | `~/.zcode/skills/<name>/SKILL.md` | `~/.zcode/cli/config.json` → `mcp.servers` (JSON merge, other servers preserved) |
 | `agents` | `~/.agents/skills/<name>/SKILL.md` | `~/.agents/mcp.json` → top-level `mcpServers` |
 
+> **Plugin carrier (6.21.0+):** when the vesma plugin from the
+> `Korrnals/agent-plugins` hub is installed, it IS the skills carrier for
+> these targets — `setup`/`update` skip the flat skill copies and remove
+> previously stamped ones (stamped-only; your own files stay untouched),
+> and `verify` reports the surface as carrier-owned. Uninstall still
+> removes stamped flat copies.
+
 The `agents` target works for **any harness** that reads the AGENTS.md
 standard locations (ZCode, Claude Code, Codex, Cursor, …) — one install,
 every tool. The MCP merge is additive: existing servers, plugins, and a
@@ -263,7 +270,7 @@ target environment launches vesma through a wrapper or a different path.
 | `generic-copilot` | — | — | — | `~/.config/Code/User/prompts/` |
 | `cursor` | `~/.cursor/rules/` | — | — | MCP in `~/.cursor/mcp.json` |
 | `hermes` | `~/.hermes/skills/` | `~/.hermes/skills/` (+ plugin in `~/.hermes/plugins/vesma/`) | — | — |
-| `zcode` | — | `~/.zcode/skills/<name>/SKILL.md` | `~/.zcode/agents/<name>.md` | MCP in `~/.zcode/cli/config.json` |
+| `zcode` | — | `~/.zcode/skills/<name>/SKILL.md` | `~/.zcode/agents/<name>.md` | MCP in `~/.zcode/cli/config.json` | *(skills: plugin carrier owns this surface when the hub plugin is installed — see the carrier note above)*
 | `agents` | — | `~/.agents/skills/<name>/SKILL.md` | — | MCP in `~/.agents/mcp.json` |
 | `claude-code` | always-on block in `~/.claude/CLAUDE.md` | — | — | MCP in `~/.claude.json` |
 | `codex` | always-on block in `~/.codex/AGENTS.md` | — | — | MCP in `~/.codex/config.toml` (TOML) |
