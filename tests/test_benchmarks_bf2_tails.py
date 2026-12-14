@@ -143,9 +143,15 @@ class TestPyprojectMcpFloor:
         ]
         assert mcp_lines, "the mcp dependency line vanished from pyproject.toml"
         spec = mcp_lines[0]
-        assert ">=2.0" in spec, (
-            f"mcp floor regressed below 2.0 ({spec}) — the SDK-2.x port "
-            "(#185) speaks the 2.x constructor API; 1.x cannot run it"
+        # Floor amended 2026-12-14 (owner directive): >=2.2 — the earliest
+        # version with the five 2.0.0/2.1.x CVEs fixed (an advisory with an
+        # available fix is never ignored). 2.x itself remains the port's
+        # API floor (#185 constructor API; 1.x cannot run it).
+        assert ">=2.2" in spec, (
+            f"mcp floor regressed below 2.2 ({spec}) — the amended floor "
+            "(ADR-0055 amendment) keeps the five CVEs of mcp 2.0.0/2.1.x "
+            "out; the SDK-2.x port (#185) speaks the 2.x constructor API, "
+            "1.x cannot run it"
         )
         assert "<3.0" in spec, (
             f"mcp upper bound missing ({spec}) — the <3.0 cap protects "

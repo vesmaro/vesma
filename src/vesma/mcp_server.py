@@ -4272,7 +4272,13 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
     if name in _GRAPH_TOOLS:
         return _handle_graph(name, mgr, args)
 
-    return f"Unknown tool: {name}"
+    # ADR-0055 W2: an unknown tool is a SEMANTIC tool error, not a success
+    # with text. The ❌ prefix is what _on_call_tool reads to set
+    # CallToolResult.isError=True on the wire (stdio and streamable HTTP
+    # share this handler) — without it a nonexistent tool looked delivered
+    # and the resilience replay counted it as accepted (the silent-loss
+    # class). Pinned by the ADR-0055 W2 section of tests/test_mcp_sdk2_port.py.
+    return f"❌ Unknown tool: {name}"
 
 
 # ── project graph handlers (ADR-0032 PG-0 slice 4) ───────────────────────────
