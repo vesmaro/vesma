@@ -116,6 +116,31 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  mcp-floor:
+    # ADR-0055 W1: the declared floor mcp>=2.0,<3.0 is proven ON the floor
+    # itself — py3.12, mcp hard-pinned to 2.0.0, the AST-targeted MCP
+    # surface (test_mcp_sdk2_port + test_mcp_core_isolation +
+    # test_mcp_http_endpoint) plus a pip-audit of the floor profile. A
+    # resolver refusal in `make ci-floor` is the contracted "the floor
+    # became a lie" signal (a core dependency now requires mcp>=2.1).
+    name: MCP SDK floor leg (py3.12, mcp==2.0.0)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        # Same uv floor as the verify job (PEP 735 lock read support, #337).
+        run: pip install --upgrade "uv>=0.5.21"
+
+      - name: Floor leg (targeted MCP suite + pip-audit on mcp==2.0.0)
+        run: make ci-floor
+
   build-container:
     name: Container build smoke
     runs-on: ubuntu-latest

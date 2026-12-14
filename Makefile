@@ -1,4 +1,4 @@
-.PHONY: help install bootstrap check-venv test lint lint-shell format typecheck security coverage clean verify doctor security-reminder update-deps build-dist build-image push-image check-version pypi-publish bench-s1 bench-s1-record bench-s4 bench-s4-record bench-s2-smoke bench-s2-nightly bench-s3 bench-s3-record bench-report
+.PHONY: help install bootstrap check-venv test lint lint-shell format typecheck security ci-floor coverage clean verify doctor security-reminder update-deps build-dist build-image push-image check-version pypi-publish bench-s1 bench-s1-record bench-s4 bench-s4-record bench-s2-smoke bench-s2-nightly bench-s3 bench-s3-record bench-report
 
 # Read version from pyproject.toml — keeps local build targets in sync with the package version.
 VERSION := $(shell grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
@@ -20,6 +20,7 @@ help:
 	@echo "  make format     - Run ruff formatter"
 	@echo "  make typecheck  - Run mypy"
 	@echo "  make security   - Run bandit + pip-audit"
+	@echo "  make ci-floor   - MCP SDK floor leg: targeted MCP suite + pip-audit on mcp==2.0.0 (ADR-0055)"
 	@echo "  make security-reminder - Show pinned CVE reminder for manual dependency review"
 	@echo "  make update-deps - Upgrade all deps and re-run audit"
 	@echo "  make coverage   - Run pytest with coverage"
@@ -71,6 +72,13 @@ typecheck:
 security:
 	$(VENV)/bandit -r src/ -f json -o bandit-report.json
 	$(VENV)/pip-audit --ignore-vuln CVE-2026-45829 --ignore-vuln PYSEC-2026-4146  # PYSEC-2026-4146: no fixed pyjwt yet — tracked in #476, drop when fixed
+
+# MCP SDK floor leg (ADR-0055 W1) — one entry for local and CI (ci.yml job
+# mcp-floor): a throwaway py3.12 venv pinned to mcp==2.0.0, the AST-targeted
+# MCP surface + pip-audit of the floor profile. A resolver refusal on the
+# floor pin is the contracted "the floor became a lie" signal.
+ci-floor:
+	bash scripts/ci-floor.sh
 
 security-reminder:
 	@echo "⚠️  SECURITY REMINDER: review the pip-audit output weekly (make security / make update-deps);"
