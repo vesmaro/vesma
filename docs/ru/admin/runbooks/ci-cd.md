@@ -17,11 +17,12 @@
 CI workflow (`.github/workflows/ci.yml`) написан на запуск при каждом push
 в `main`, каждом pull request с целью `main` и еженедельно для drift check
 (понедельник, 06:00 UTC) — **но сейчас он не выполняется** (billing-лок
-#117). Содержит два job'а:
+#117). Содержит три job'а:
 
 | Job | Runner | Назначение |
 |---|---|---|
 | `verify` | `ubuntu-latest`, матрица Python 3.11 / 3.12 / 3.13 | Lint + format + mypy + bandit + pip-audit + pytest + coverage |
+| `mcp-floor` | `ubuntu-latest`, Python 3.12, одна нога | Floor-нога MCP SDK (ADR-0055 W1): `make ci-floor` — mcp жёстко приколот к 2.0.0, AST-таргетированная MCP-поверхность + pip-audit floor-профиля; отказ резолвера на пине — сигнал «floor стал ложью» |
 | `build-container` | `ubuntu-latest` (rootless buildah) | Smoke-тест сборки `Containerfile` и работы CLI внутри образа (сегодня — легаси-хук `vesma --help`) |
 
 Job `verify` — задуманная **обязательная status check** для `main` после
