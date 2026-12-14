@@ -421,6 +421,25 @@ if $ON_TAG && [[ "$TAGV" != "$PYV" ]]; then
   else echo "⚠ [G2 warning]: tag $TAG != pyproject $PYV"; fi
 fi
 
+# Stage counters are initialized BEFORE the first stage that uses them —
+# the G5 CI gate below (release-train re-cut #1 for 6.22.0: under `set -u`
+# the first-ever end-to-end --publish run crashed here with
+# "IDX: unbound variable" before any upload).
+# steps: changelog preflight -> image [preflight (+ build+smoke in --publish)]
+#        -> per dist [G0 -> build -> G3 -> twine check -> G4 metadata smoke ->
+#        [full smoke] -> [upload]] -> [image push+verify in --publish]
+ND="${#CANDIDATE_DISTS[@]}"
+TOTAL=$(( 1 + ND*5 ))
+if $FULL_SMOKE; then TOTAL=$((TOTAL+ND)); fi
+if $PUBLISH; then TOTAL=$((TOTAL+ND)); fi
+# image phase rows: check mode = 1 (preflight); --publish = 3 (preflight,
+# build+smoke, push+verify — the phase is unconditional, there is no skip)
+if $PUBLISH; then TOTAL=$((TOTAL+3)); else TOTAL=$((TOTAL+1)); fi
+# CI gate row: hard gate in --publish, informational line otherwise
+# (owner directive 2026-12-14 — card b89130a5)
+if $PUBLISH; then TOTAL=$((TOTAL+1)); fi
+IDX=0
+
 # G5 — CI gate (owner directive 2026-12-14, card b89130a5): the release
 # train departs ONLY with green CI on the release commit. Hard gate in
 # --publish (fail closed: red, in-flight, no-run, API failure, bad response
@@ -445,21 +464,6 @@ else
     ci_gate info || true
   fi
 fi
-
-# steps: changelog preflight -> image [preflight (+ build+smoke in --publish)]
-#        -> per dist [G0 -> build -> G3 -> twine check -> G4 metadata smoke ->
-#        [full smoke] -> [upload]] -> [image push+verify in --publish]
-ND="${#CANDIDATE_DISTS[@]}"
-TOTAL=$(( 1 + ND*5 ))
-if $FULL_SMOKE; then TOTAL=$((TOTAL+ND)); fi
-if $PUBLISH; then TOTAL=$((TOTAL+ND)); fi
-# image phase rows: check mode = 1 (preflight); --publish = 3 (preflight,
-# build+smoke, push+verify — the phase is unconditional, there is no skip)
-if $PUBLISH; then TOTAL=$((TOTAL+3)); else TOTAL=$((TOTAL+1)); fi
-# CI gate row: hard gate in --publish, informational line otherwise
-# (owner directive 2026-12-14 — card b89130a5)
-if $PUBLISH; then TOTAL=$((TOTAL+1)); fi
-IDX=0
 
 # --- image phase (MANDATORY in --publish — owner directive 2026-10-05,
 #     card vesma-ghcr-5x-parity). Build + smoke run BEFORE any upload so
