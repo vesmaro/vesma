@@ -1509,7 +1509,7 @@ def test_the_plan_matches_the_contract_form(machine: fm.Machine) -> None:
                     "hooks wrapper",
                     "stale (differs)",
                     "6.19.0",
-                    "refresh from package — 1 of 2 files",
+                    "refresh from package — 1 of 3 files",
                 ),
                 "",
                 "health before update",
