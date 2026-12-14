@@ -366,17 +366,27 @@ def reset_mcp_dispatch_global_state() -> Iterator[None]:
     exact-equality asserts by suite ORDER, not by defect) and
     ``_server_update_state`` (the once-per-process upgrade-notice flag).
     Both are reset here so body rendering is a function of the test, not
-    of suite ordering or wall clock.
+    of suite ordering or wall clock. Cascade A2-2/K2-5: the reset goes
+    through the product seam and FAILS LOUD on shape drift — a silent
+    no-op here would resurrect the order flake it exists to kill.
     """
     import vesma.mcp_server as ms
 
     tracker = getattr(ms, "_checkpoint_tracker", None)
-    if isinstance(tracker, dict):
-        tracker["calls_since_save"] = 0
-        tracker["last_save_ts"] = 0.0
-    update_state = getattr(ms, "_server_update_state", None)
-    if isinstance(update_state, dict) and "pending" in update_state:
-        update_state["pending"] = None
+    if not isinstance(tracker, dict) or "calls_since_save" not in tracker:
+        raise AssertionError(
+            "vesma.mcp_server._checkpoint_tracker drifted from the dict "
+            "shape the reset fixture depends on — update the fixture"
+        )
+    tracker["calls_since_save"] = 0
+    tracker["last_save_ts"] = 0.0
+    reset_update_state = getattr(ms, "_reset_server_update_state", None)
+    if not callable(reset_update_state):
+        raise AssertionError(
+            "vesma.mcp_server._reset_server_update_state vanished — the "
+            "reset fixture depends on this product seam"
+        )
+    reset_update_state()
     yield
 
 

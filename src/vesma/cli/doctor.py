@@ -297,8 +297,8 @@ def _check_mcp_transport() -> CheckResult:
             "MCP transport",
             CheckStatus.FAIL,
             f"MCP transport broken: unexpected {type(exc).__name__}: {exc}; "
-            "reinstall vesma (mcp core since 4.1.0; required range "
-            "mcp>=2.2,<3.0)",
+            "reinstall vesma (mcp is a core dependency since 4.1.0; "
+            "required range mcp>=2.2,<3.0)",
         )
 
 

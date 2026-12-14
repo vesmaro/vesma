@@ -47,8 +47,11 @@ if [ -z "${PYTHON}" ]; then
          "only compare against that same runtime." >&2
   fi
 fi
-RUNTIME_PY=".venv/bin/python"
-[ -x "${RUNTIME_PY}" ] || RUNTIME_PY="${PYTHON}"
+# Runtime side = the interpreter that will IMPORT the generated stubs: an
+# explicit $PYTHON (the caller knows its import runtime — the ci-floor leg
+# passes the floor venv, ci.yml passes .venv), else the repo venv.
+RUNTIME_PY="${PYTHON:-.venv/bin/python}"
+[ -x "${RUNTIME_PY}" ] || RUNTIME_PY="python"
 GEN_DIR="federation/gen/python"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT

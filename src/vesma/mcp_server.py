@@ -2541,6 +2541,19 @@ async def _known_tool_names() -> frozenset[str]:
     return _KNOWN_TOOLS_CACHE
 
 
+def _sanitize_echo(name: str) -> str:
+    """Make a caller-supplied name safe to echo into a refusal body.
+
+    Strips non-printable characters (control chars, ESC, DEL — the
+    ANSI/OSC terminal-injection class, CWE-150) and caps the length, so a
+    crafted tool name cannot forge multi-line "server" output in the
+    operator's transcript (cascade S2-2). The render sites are the
+    unknown-tool refusal and the search-branch status echo.
+    """
+    cleaned = "".join(ch for ch in name if ch.isprintable() and ch != "\x7f")
+    return cleaned[:120] if cleaned else "<unnamed>"
+
+
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     """Time one MCP tool call, record it as a verb, attach the heartbeat.
 
@@ -2632,8 +2645,33 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
         # The envelope is a MACHINE contract (§4.1 fallback seam: the
         # harness parses {status, reason, run_id, detail}) — it must
         # never carry the checkpoint reminder or the upgrade notice
-        # appended, so this branch bypasses the suffix machinery.
-        return [TextContent(type="text", text=await _handle_vesma_code_text(arguments))]
+        # appended, so this branch bypasses the suffix machinery. It also
+        # sits OUTSIDE the dispatch try-block, so per the never-raises
+        # envelope discipline (cascade S2-3) the handler must be TOTAL:
+        # wrap it against the escape band — an unexpected internal failure
+        # surfaces as the structured error envelope, never as a
+        # wire-escaping exception (store paths/SDK text on the wire to an
+        # authenticated peer).
+        try:
+            return [TextContent(type="text", text=await _handle_vesma_code_text(arguments))]
+        except Exception as exc:
+            logger.exception("Tool vesma_code failed: %s", exc)
+            return [
+                TextContent(
+                    type="text",
+                    text=json.dumps(
+                        {
+                            "status": "INTERNAL",
+                            "reason": (
+                                "vesma_code failed internally — see the "
+                                "server log for the sanitized detail"
+                            ),
+                        },
+                        default=str,
+                        ensure_ascii=False,
+                    ),
+                )
+            ]
     reminder = _checkpoint_reminder()
     # #456: the one-time upgrade notice rides the FIRST dispatch of the
     # process (checked once, fail-open on any store error).
@@ -3223,6 +3261,17 @@ def _bulk_tag_affected_rows(mgr: Any, action: str, args: dict[str, Any]) -> list
 
 
 async def _dispatch(name: str, args: dict[str, Any]) -> Any:
+    # Cascade D2-5: an unknown name must NOT pay manager construction or a
+    # codegraph auto-index hint (an amplification knob on the error path —
+    # a hostile /mcp client spamming bogus names would enqueue index jobs
+    # keyed on its own "project"). The allowlist is cheap; unknown names
+    # refuse here and reach nothing. Fail-open guard: an EMPTY allowlist
+    # (a transient list_tools failure — the cache stores an empty
+    # frozenset on exception) skips the early check entirely so a
+    # registry hiccup can never brick the whole tool surface.
+    known = await _known_tool_names()
+    if known and name not in known:
+        return f"❌ Unknown tool: {_sanitize_echo(name)}"
     mgr = get_manager()
     settings = mgr.settings
     # ADR-0050 W3 — the request identity (ADR-0050 §4): set by the /mcp
@@ -3297,7 +3346,10 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
                 status = MemoryStatus(status_str)
             except ValueError:
                 valid = ", ".join(s.value for s in MemoryStatus)
-                return f"❌ Invalid status '{status_str}'. Valid values: {valid}"
+                # Cascade S2-2: the caller-supplied status string is echoed
+                # into a refusal body — sanitize it against control-char /
+                # ANSI injection (CWE-150) like the unknown-tool echo.
+                return f"❌ Invalid status '{_sanitize_echo(status_str)}'. Valid values: {valid}"
         results = mgr.search(
             query=args["query"],
             tags=args.get("tags"),
@@ -4272,20 +4324,24 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
     if name in _GRAPH_TOOLS:
         return _handle_graph(name, mgr, args)
 
-    # ADR-0055 W2: an unknown tool is a SEMANTIC tool error, not a success
-    # with text. The ❌ prefix is what _on_call_tool reads to set
-    # CallToolResult.isError=True on the wire (stdio and streamable HTTP
-    # share this handler) — without it a nonexistent tool looked delivered
-    # and the resilience replay counted it as accepted: the silent-loss
-    # class FOR THE ❌-RENDERED REFUSAL FAMILY, which this return closes.
-    # One refusal family deliberately stays OUTSIDE the convention: the
-    # {'error': ...}-dict refusals of the vesma_awareness / vesma_ambient_brief
-    # / vesma_export / vesma_import arg-guards render success-shaped BY
-    # CONTRACT — typed SDK clients RAISE on isError=True and these tools'
-    # harness consumers parse the dict; the isError flip is a recorded
-    # open question (cascade QUA-2/DES-2, archcom escalation).
+    # ADR-0055 W2 defense-in-depth: this line is normally UNREACHABLE —
+    # _dispatch's head refuses unknown names against the manifest
+    # allowlist before any store work. It stays as the backstop if the
+    # manifest and the dispatch map ever drift apart (the routing test
+    # pins their equivalence). ADR-0055 W2 semantics: an unknown tool is
+    # a SEMANTIC tool error, not a success with text — the ❌ prefix is
+    # what _on_call_tool reads to set isError=True on the wire; without
+    # it a nonexistent tool looked delivered and the resilience replay
+    # counted it as accepted: the silent-loss class FOR THE ❌-RENDERED
+    # REFUSAL FAMILY, which this return closes. One refusal family
+    # deliberately stays OUTSIDE the convention: ALL in-tool arg-guard /
+    # manager refusals returning {"error": ...} dicts (~77 sites across
+    # the arg-guard tools AND the graph band) render success-shaped BY
+    # CONTRACT — typed SDK clients RAISE on isError=True and harness
+    # consumers parse the dict body; the isError flip is a recorded open
+    # question (cascade QUA-2/DES-2, archcom escalation 20280615).
     # Pinned by the ADR-0055 W2 section of tests/test_mcp_sdk2_port.py.
-    return f"❌ Unknown tool: {name}"
+    return f"❌ Unknown tool: {_sanitize_echo(name)}"
 
 
 # ── project graph handlers (ADR-0032 PG-0 slice 4) ───────────────────────────
@@ -4523,16 +4579,16 @@ async def _on_call_tool(ctx: _CTX_T, params: CallToolRequestParams) -> CallToolR
     # wire key ``isError`` (the MCP protocol spelling) — what the replay
     # leg's ``core_answer_accepted`` reads.
     #
-    # Error conventions on this surface (W2 scope note): the ❌-prefixed
-    # TextContent is the isError=True channel; the {'error': ...}-dict
-    # refusals of the awareness/ambient_brief/export/import arg-guards are
-    # a SECOND, documented convention that renders success-shaped ON
-    # PURPOSE (typed SDK clients raise on isError=True, and those tools'
-    # harness consumers parse the dict body). Known residual: a
-    # peer-authored row whose text begins with ❌ could flip the flag if
-    # any tool ever returns peer text as content[0] (cascade SEC-2) — the
-    # structural fix (an out-of-band error channel) is a recorded open
-    # question, not silently accepted.
+    # Error conventions on this surface (W2 scope note, cascade Q2-3/S2-5):
+    # the ❌-prefixed TextContent is the isError=True channel. The SECOND
+    # convention is mechanical, not a per-tool list: ALL in-tool arg-guard /
+    # manager refusals returning {"error": ...} dicts (the arg-guard tools
+    # AND the graph band) render success-shaped ON PURPOSE — typed SDK
+    # clients raise on isError=True and harness consumers parse the dict
+    # body. Known residual: a peer-authored row whose text begins with ❌
+    # could flip the flag if any tool ever returns peer text as content[0]
+    # (cascade SEC-2) — the structural fix (an out-of-band error channel)
+    # is a recorded open question, not silently accepted.
     return CallToolResult(content=content, is_error=is_error)
 
 

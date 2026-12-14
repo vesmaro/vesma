@@ -3,7 +3,7 @@
 Two contracts are pinned here:
 
 1. **Import isolation** — `mcp` is imported ONLY by `vesma.mcp_server`,
-   which itself is loaded only by the `mnemos mcp-server` CLI subcommand
+   which itself is loaded only by the `vesma mcp-server` CLI subcommand
    handler. No other core path may pull the SDK (security review condition,
    architectural committee 2026-09-06): it keeps CLI/API/storage startups
    free of the SDK import surface and makes the isolation property
@@ -73,7 +73,7 @@ def test_mcp_sdk_imported_only_by_mcp_server() -> None:
 
 def test_mcp_server_itself_declares_its_imports() -> None:
     assert "mcp_server.py" in _mcp_import_files(), (
-        "guard contract drift: mnemos/mcp_server.py no longer imports the mcp "
+        "guard contract drift: vesma/mcp_server.py no longer imports the mcp "
         "SDK directly — re-point ALLOWED_FILES at the real consumer"
     )
 
@@ -146,11 +146,14 @@ def test_distribution_declares_mcp_as_core_requirement() -> None:
         f"mcp is not a core requirement of the installed dist: {core_requires}"
     )
     # The floor itself: the amendment (ADR-0055) requires >=2.2,<3.0.
+    # Parsed as a specifier (not substring — cascade K2-4/Q2-5: a plain
+    # substring assert misfires on a legitimate floor bump) and compared
+    # against the exact bounds, mirroring the bf2 floor guard.
     mcp_requires = [
         Requirement(r) for r in requires if r.startswith("mcp") and "; extra ==" not in r
     ]
     assert mcp_requires, f"mcp requirement line missing from dist metadata: {requires}"
-    spec = str(mcp_requires[0].specifier)
-    assert ">=2.2" in str(spec) and "<3.0" in str(spec), (
-        f"installed dist mcp specifier drifted from the amended floor: {spec}"
-    )
+    spec = mcp_requires[0].specifier
+    assert spec.contains(Version("2.2.0"), prereleases=True) and not spec.contains(
+        Version("3.0.0")
+    ), f"installed dist mcp specifier drifted from the amended floor: {spec}"

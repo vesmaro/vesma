@@ -31,7 +31,6 @@ import asyncio
 import json
 import os
 import stat
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -1893,13 +1892,16 @@ class TestF1RealOnCallTool:
     carries isError=True and the front predicate refuses it."""
 
     @pytest.fixture
-    def real_store(self, monkeypatch: pytest.MonkeyPatch) -> Any:
+    def real_store(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         from unittest.mock import MagicMock
 
         from vesma import mcp_server
         from vesma.manager import MemoryManager
 
-        tmp = Path(tempfile.mkdtemp())
+        # tmp_path (pytest-managed, cascade A2-4) instead of a bare
+        # tempfile.mkdtemp — the old form leaked a vault+data+sqlite trio
+        # per invocation, outside pytest's cleanup world.
+        tmp = tmp_path
         settings = Settings(
             vesma={
                 "vault_path": str(tmp / "vault"),
