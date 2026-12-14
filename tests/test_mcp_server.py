@@ -334,11 +334,16 @@ async def test_no_legacy_mnemos_tools_registered() -> None:
 
 
 async def test_legacy_mnemos_call_is_not_dispatched() -> None:
-    """Regression (6.0.0): a legacy ``mnemos_*`` call hits the unknown-tool sentinel."""
+    """Regression (6.0.0): a legacy ``mnemos_*`` call hits the unknown-tool sentinel.
+
+    ADR-0055 W2: the sentinel carries the ❌ prefix — the refusal is a
+    semantic tool error on the wire (isError=True), the same
+    unknown-name fall-through as any other nonexistent tool.
+    """
     mock_mgr = _make_mock_manager()
     with patch("vesma.mcp_server.get_manager", return_value=mock_mgr):
         result = await _dispatch("mnemos_search", {"query": "smoke"})
-    assert result == "Unknown tool: mnemos_search"
+    assert result == "❌ Unknown tool: mnemos_search"
 
 
 # ---------------------------------------------------------------------------

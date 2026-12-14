@@ -18,7 +18,8 @@ import asyncio
 import builtins
 import contextlib
 import sys
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -371,7 +372,174 @@ def test_sys_modules_stub_note() -> None:
     """Guard: this file must not import the conftest stubs as the real SDK.
 
     If the real mcp package is absent, sys.modules holds the conftest stub;
-    the handshake probe must skip, not fail, in that environment.
+    the handshake probe must skip, not fail, in a stub-only environment.
     """
     if not _REAL_MCP_INSTALLED:
         assert "mcp" in sys.modules  # conftest stub installed
+
+
+# ── ADR-0055 W2: the tools/call wire guard ──────────────────────────────────────
+#
+# The guard-completion of the SDK 2.x ratification — three pins over the
+# tools/call leg:
+#
+# 1. A nonexistent tool is a SEMANTIC tool error on the wire. The
+#    ❌-prefixed dispatch refusal maps to CallToolResult.isError=True in
+#    _on_call_tool (stdio and streamable HTTP share `server`); before W2
+#    an unknown tool answered isError=False and the resilience replay
+#    counted the unapplied call as delivered — the silent-loss class.
+# 2. CWE-209: error bodies name the caller's input and nothing else —
+#    no filesystem paths, tripwires for traceback and exception
+#    machinery.
+# 3. The escape band is PINNED, not fixed: an exception escaping the
+#    dispatch wrapper (the _track_call band — it runs BEFORE the try
+#    block of _call_tool_dispatch) resolves to a PROTOCOL-level error at
+#    the client, never a success-shaped result. Measured identical on
+#    the floor (mcp 2.0.0) and the lock (2.3.x): the stdio/memory leg
+#    answers code=0 with the bare exception text (the SDK dispatcher's
+#    v1-compat pin; its modern HTTP entry maps the same class to
+#    INTERNAL_ERROR -32603). The exact-equality message assert below is
+#    the CWE-209 guard for this band: any future path/traceback
+#    decoration turns the test red.
+
+_UNKNOWN_TOOL = "vesma_nonexistent_wire_probe"
+_ESCAPE_SENTINEL = "sentinel-boom-checkpoint-tracker"
+
+#: CWE-209 denylist for the unknown-tool body: one line naming the
+#: caller's tool, nothing structural.
+_CWE209_BODY_DENYLIST = ("/", ".py", "Traceback", "Exception", "\n")
+
+
+def _run_wire_probe(driver: Callable[[Any], Awaitable[None]]) -> None:
+    """Drive a real-SDK tools/call round-trip over in-memory streams.
+
+    ``driver(session)`` runs inside the live, initialized ClientSession.
+    Call within :func:`_real_mcp_modules` so ``import mcp`` binds the
+    real distribution. A raised exception propagates out of the task
+    group to the caller (anyio collapses the single-exception group).
+    """
+    import anyio
+    from mcp.client.session import ClientSession
+    from mcp.shared.memory import create_client_server_memory_streams
+
+    import vesma.mcp_server as ms
+
+    server = ms.server
+
+    async def _runner() -> None:
+        async with create_client_server_memory_streams() as (
+            client_streams,
+            server_streams,
+        ):
+            client_read, client_write = client_streams
+            server_read, server_write = server_streams
+
+            async def _run_server() -> None:
+                await server.run(
+                    server_read,
+                    server_write,
+                    server.create_initialization_options(),
+                )
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_run_server)
+                async with ClientSession(client_read, client_write) as session:
+                    await session.initialize()
+                    await driver(session)
+
+    asyncio.run(_runner())
+
+
+def test_unknown_tool_dispatch_renders_tool_error_prefix() -> None:
+    """The unknown-tool fall-through carries the ❌ prefix — the is_error key.
+
+    Environment-independent pin (drives _dispatch directly; the
+    fall-through branch reads no store): _on_call_tool derives
+    isError=True from exactly this prefix, so the mapping alone makes
+    every transport report an unknown tool as a tool error.
+    """
+    from vesma.mcp_server import _dispatch
+
+    result = asyncio.run(_dispatch(_UNKNOWN_TOOL, {}))
+    # _dispatch returns the raw string; _call_tool_dispatch wraps it into
+    # TextContent verbatim (str passes through unmodified).
+    assert result == f"❌ Unknown tool: {_UNKNOWN_TOOL}", result
+
+
+@pytest.mark.skipif(
+    not _REAL_MCP_INSTALLED,
+    reason="real mcp SDK 2.x not installed (stub env / 1.x ambient)",
+)
+def test_wire_unknown_tool_is_semantic_error_with_clean_body() -> None:
+    """Real-SDK probe: tools/call of a nonexistent tool → isError=True.
+
+    The body names the caller's tool and nothing else (CWE-209) — exact
+    equality, so any path/traceback/exception-text leak turns the test
+    red. The one-time upgrade notice never rides this branch: a fresh
+    store baseline is silent and the notice is once-per-process, so the
+    exact-equality body assert is stable.
+    """
+    seen: dict = {}
+
+    async def _visit(session: Any) -> None:
+        # The client-side model attribute is is_error (snake_case); the
+        # WIRE key is isError (camelCase) — the SDK parses the wire back
+        # into this attribute.
+        result = await session.call_tool(_UNKNOWN_TOOL, {"a": 1})
+        seen["is_error"] = bool(result.is_error)
+        seen["body"] = result.content[0].text
+
+    with _real_mcp_modules():
+        _run_wire_probe(_visit)
+
+    assert seen["is_error"] is True, seen
+    assert seen["body"] == f"❌ Unknown tool: {_UNKNOWN_TOOL}", seen["body"]
+    for leak in _CWE209_BODY_DENYLIST:
+        assert leak not in seen["body"], seen["body"]
+
+
+@pytest.mark.skipif(
+    not _REAL_MCP_INSTALLED,
+    reason="real mcp SDK 2.x not installed (stub env / 1.x ambient)",
+)
+def test_wire_escape_band_resolves_to_protocol_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-0055 W2 pin: the _track_call escape band → a JSON-RPC protocol error.
+
+    ``_track_call`` runs BEFORE the dispatch try-block, so a raise there
+    escapes the ❌-rendering wrapper: `call_tool` re-raises after
+    telemetry (never masks), `_on_call_tool` has no catch, and the SDK
+    server answers the request with a protocol-level error. This test IS
+    the documented behavior (ADR-0055: documented by test, not by a
+    comment); it drives a real ClientSession over in-memory streams —
+    the exact wire a harness sees.
+    """
+    from mcp.shared.exceptions import MCPError
+
+    def _boom(is_save: bool = False) -> None:
+        raise RuntimeError(_ESCAPE_SENTINEL)
+
+    seen: dict = {}
+
+    async def _visit(session: Any) -> None:
+        with pytest.raises(MCPError) as excinfo:
+            await session.call_tool("vesma_stats", {})
+        err = excinfo.value.error
+        seen["code"] = err.code
+        seen["message"] = err.message
+        seen["data"] = err.data
+
+    with _real_mcp_modules():
+        import vesma.mcp_server as ms
+
+        monkeypatch.setattr(ms, "_track_call", _boom)
+        _run_wire_probe(_visit)
+
+    # Protocol-level error, not a success-shaped result: a success would
+    # have been a RETURNED CallToolResult — unreachable behind the raise.
+    assert seen["code"] == 0, seen  # stdio/memory v1-compat pin (see section note)
+    # CWE-209: the wire message is the bare exception text — exact
+    # equality: no traceback, no paths, no extra decoration from our layer.
+    assert seen["message"] == _ESCAPE_SENTINEL, seen
+    assert seen["data"] is None, seen
