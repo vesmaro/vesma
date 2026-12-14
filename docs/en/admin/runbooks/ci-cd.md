@@ -6,7 +6,9 @@
 > Source of truth: [`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml).
 > **Status (current reality):** GitHub Actions fires again — the historical
 > billing lock (#117) was lifted; the 6.22.0 release gate proved a green
-> three-leg run (run 49187373639). The local scripts (`make local-ci` /
+> run (run 49187373639: the verify matrix 3.11/3.12/3.13 + the container
+> job — the `mcp-floor` leg entered the workflow after that release). The
+> local scripts (`make local-ci` /
 > `scripts/local-ci.sh`, `make ci-floor`, `scripts/pypi-publish.sh`) remain
 > the offline fallback and the byte-for-byte local replicas of the jobs.
 
@@ -83,8 +85,8 @@ buildah run vesma-test -- vesma --help
 ```
 
 [`act`](https://github.com/nektos/act) is the alternative for running the
-workflow file in Docker; for quick local runs the two scripts above cover
-every job.
+workflow file in Docker; for quick local runs the two scripts above plus
+the buildah snippet cover every job.
 
 ---
 
@@ -109,17 +111,21 @@ Recommended settings for `main`:
 | Require review from Code Owners | ❌ (no `CODEOWNERS` yet) |
 | Require status checks to pass before merging | ✅ |
 | Require branches to be up to date before merging | ✅ |
-| Required status checks | `Lint + Test + Type + Security (Python 3.12)` |
+| Required status checks | `Lint + Test + Type + Security (Python 3.12)` + `MCP SDK floor leg (py3.12, mcp==2.2.0)` |
 | Require conversation resolution before merging | ✅ |
 | Require signed commits | ❌ (too friction for now) |
-| Require linear history | ✅ (squash-merge) |
+| Require linear history | ❌ (the merge discipline is `--no-ff` — merge commits are the house form) |
 | Include administrators | ✅ |
 
-The required status check is the **middle** matrix entry
-(`Python 3.12`) on purpose: it's the version we develop against and
-the one Codecov uploads from. All other matrix entries + the
-container job are informational — they fail loudly on PRs but don't
-block merge on their own.
+The required status checks are the **middle** matrix entry
+(`Python 3.12`) on purpose — it's the version we develop against and
+the one Codecov uploads from — plus the **`mcp-floor` leg** (ADR-0055
+W1): the floor proof is exactly the enforcement the floor policy
+depends on, so a red floor leg must block the merge, not just the
+later release gate. The remaining matrix entries stay informational
+on PRs; NOTE that every job still gates the release train through the
+G5 CI gate (a red `build-container` or `mcp-floor` fails the whole
+release run), so "informational" applies to merges only.
 
 To apply via the GitHub UI: Settings → Branches → Add rule → branch
 pattern `main` → enable the above. The Terraform equivalent is in
@@ -200,8 +206,8 @@ runners. Steps:
 
 > The smoke step runs the CLI (plus a Python version print) inside
 > the built image, so it validates the CLI entrypoint, not just the base image.
-> The name `vesma` is the legacy entry-point hook still shipped in the image
-> (dual period until 6.0); the canonical CLI is `vesma`.
+> The pre-6.0 rebrand-era dual entry points (the `mnemos`/`vesmaro` names) are
+> gone; `vesma` is the one canonical CLI since 6.0.
 
 If the container job fails, inspect the log for:
 
@@ -216,9 +222,9 @@ If the container job fails, inspect the log for:
 
 ## Debugging failed runs
 
-> Actions UI workflow — applies when Actions resume. While they are
-> locked, failures surface locally: re-run the failing gate from
-> `scripts/local-ci.sh` and read its terminal output.
+> Failures surface in the Actions UI AND locally: re-run the failing
+> gate from `scripts/local-ci.sh` (verify), `make ci-floor` (the floor
+> leg) and read the terminal output.
 
 1. Open the failed run on GitHub Actions.
 2. Find the step that failed. Each step's log is collapsible —

@@ -6,8 +6,9 @@ Covers:
   AttributeError — the two #185 failure classes) fails LOUDLY with the
   remediation hint.
 - In-memory MCP handshake probe (SDK 2.x ``create_client_server_memory_streams``):
-  initialize → tools/list must return the 27-tool contract (#254 added
-  vesma_awareness). Skipped when the
+  initialize → tools/list must return the tool-count contract pinned by
+  ``EXPECTED_TOOL_COUNT`` below (the increment history lives in its
+  comment block). Skipped when the
   real ``mcp`` SDK is not installed (the stub environment cannot drive a
   real session).
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import contextlib
+import json
 import sys
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
@@ -219,7 +221,8 @@ def test_doctor_json_includes_mcp_transport(tmp_path, monkeypatch: pytest.Monkey
     reason="real mcp SDK 2.x not installed (stub env / 1.x ambient)",
 )
 def test_in_memory_handshake_lists_full_tool_manifest() -> None:
-    """initialize + tools/list over an in-memory session returns the 28 tools.
+    """initialize + tools/list over an in-memory session returns the pinned
+    tool count (``EXPECTED_TOOL_COUNT``).
 
     This is the #185 acceptance probe: it exercises the exact SDK 2.x
     server wiring (constructor-registered handlers) through a real
@@ -334,6 +337,35 @@ def test_on_call_tool_adapter_wraps_result(monkeypatch: pytest.MonkeyPatch) -> N
     assert result.content[0].text == "ok"
 
 
+def test_dict_refusal_family_renders_success_shaped_by_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-0055 W2 scope pin: the {'error': ...}-dict family is isError=False.
+
+    The second error convention is mechanical (cascade Q2-3/S2-5: ALL
+    in-tool arg-guard/manager refusals returning error dicts, the graph
+    band included) — this pin locks the CURRENT contract so an accidental
+    half-flip toward isError=True ships red; when the archcom resolves
+    the open question (escalation 20280615), this test flips WITH the
+    decision, deliberately.
+    """
+    from vesma import mcp_server
+    from vesma.mcp_server import _on_call_tool
+
+    async def fake_dict_refusal(name: str, arguments: dict) -> list:
+        payload = {"error": "invalid arguments for the probe", "code": "refused"}
+        return [mcp_server.TextContent(type="text", text=json.dumps(payload))]
+
+    monkeypatch.setattr(mcp_server, "call_tool", fake_dict_refusal)
+    params = mcp_server.CallToolRequestParams(name="vesma_awareness", arguments={})
+    result = asyncio.run(_on_call_tool(None, params))
+    assert result.is_error is False, (
+        "the dict-refusal convention flipped — this is the archcom open "
+        "question (20280615); flip this pin deliberately with the decision"
+    )
+    assert '"error"' in result.content[0].text  # the dict body survives
+
+
 def test_on_list_tools_adapter_wraps_result() -> None:
     """The SDK 2.x adapter returns ListToolsResult with the full manifest."""
     from vesma.mcp_server import _on_list_tools
@@ -367,9 +399,12 @@ def test_mcp_sdk_version_helper(monkeypatch: pytest.MonkeyPatch) -> None:
 
     v = mcp_sdk_version()
     assert isinstance(v, str) and v  # never raises, always a string
+    # The helper is the doctor detail's version source: patching it must
+    # actually flow into the check detail (cascade A2-3 — the old assert
+    # True block verified nothing).
     with patch("vesma.cli.doctor.mcp_sdk_version", return_value="9.9.9"):
-        # The helper is also patchable for deterministic doctor details.
-        assert True
+        result = _check_mcp_transport()
+        assert "9.9.9" in result.detail, result.detail
 
 
 def test_sys_modules_stub_note() -> None:
@@ -490,9 +525,13 @@ def test_wire_unknown_tool_is_semantic_error_with_clean_body() -> None:
 
     The body names the caller's tool and nothing else (CWE-209) — exact
     equality, so any path/traceback/exception-text leak turns the test
-    red. The one-time upgrade notice never rides this branch: a fresh
-    store baseline is silent and the notice is once-per-process, so the
-    exact-equality body assert is stable.
+    red. The exact-equality body assert is stable BY CONSTRUCTION: the
+    one-time upgrade notice is once-per-process (a fresh store baseline
+    is silent), AND the conftest ``reset_mcp_dispatch_global_state``
+    fixture zeroes the checkpoint reminder before every test — without
+    that reset the ⚠️ reminder would append to this normal-return body
+    after 12 wrapper calls anywhere earlier in the suite (cascade K2-6:
+    the fixture is load-bearing for this pin; do not remove it).
     """
     seen: dict = {}
 

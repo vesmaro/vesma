@@ -6,7 +6,9 @@
 > Источник истины: [`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml).
 > **Статус (текущая реальность):** GitHub Actions снова запускаются —
 > исторический billing-лок (#117) снят; релизный гейт поезда 6.22.0 прошёл
-> зелёным (run 49187373639, три ноги). Локальные скрипты (`make local-ci` /
+> зелёным (run 49187373639: матрица verify 3.11/3.12/3.13 + контейнерный
+> job — нога `mcp-floor` вошла в workflow уже после того релиза).
+> Локальные скрипты (`make local-ci` /
 > `scripts/local-ci.sh`, `make ci-floor`, `scripts/pypi-publish.sh`)
 > остаются офлайн-фолбэком и байт-в-байт локальными репликами job'ов.
 
@@ -83,8 +85,8 @@ buildah run vesma-test -- vesma --help
 ```
 
 [`act`](https://github.com/nektos/act) — альтернатива для прогонов workflow
-файла в Docker; для быстрых локальных прогонов два скрипта выше покрывают
-каждый job.
+файла в Docker; для быстрых локальных прогонов два скрипта выше плюс
+buildah-сниппет покрывают каждый job.
 
 ---
 
@@ -108,16 +110,21 @@ buildah run vesma-test -- vesma --help
 | Require review from Code Owners | ❌ (нет `CODEOWNERS` пока) |
 | Require status checks to pass before merging | ✅ |
 | Require branches to be up to date before merging | ✅ |
-| Required status checks | `Lint + Test + Type + Security (Python 3.12)` |
+| Required status checks | `Lint + Test + Type + Security (Python 3.12)` + `MCP SDK floor leg (py3.12, mcp==2.2.0)` |
 | Require conversation resolution before merging | ✅ |
 | Require signed commits | ❌ (слишком много трения сейчас) |
-| Require linear history | ✅ (squash-merge) |
+| Require linear history | ❌ (дисциплина мержа — `--no-ff`, merge-коммиты — дом form) |
 | Include administrators | ✅ |
 
-Обязательная status check — **средняя** запись матрицы (`Python 3.12`):
+Обязательные status checks — **средняя** запись матрицы (`Python 3.12`):
 это версия, которую мы используем для разработки, и та, с которой Codecov
-загружает данные. Все остальные записи матрицы и контейнерный job
-информационны — они краснеют на PR, но не блокируют merge самостоятельно.
+загружает данные, плюс **нога `mcp-floor`** (ADR-0055 W1): доказательство
+floor'а — ровно то, что держит floor-политика, поэтому красная floor-нога
+блокирует merge, а не только отложенный релизный гейт. Остальные записи
+матрицы информационны на PR; НО каждый job всё равно держит релизный
+поезд через G5 CI-гейт (красный `build-container` или `mcp-floor`
+валит весь релизный прогон), так что «информационность» касается только
+merge.
 
 Настройка через UI GitHub: Settings → Branches → Add rule → pattern ветки
 `main` → включить указанные пункты. Эквивалент на Terraform — в platform repo
@@ -195,9 +202,9 @@ Docker, чтобы избежать привилегированного кон�
 4. `buildah run vesma-test -- vesma --help` — smoke-тест (плюс вывод версии Python)
 
 > Smoke-шаг запускает CLI внутри собранного образа, поэтому проверяет
-> CLI-точку входа, а не только базовый образ. Имя `vesma` — легаси-хук
-> точки входа, который в образе остаётся (двойной период до 6.0); canonical
-> CLI — `vesma`.
+> CLI-точку входа, а не только базовый образ. Доребрендинговые двойные
+> точки входа (имена `mnemos`/`vesmaro`) ушли — `vesma` единственный
+> канонический CLI с 6.0.
 
 При падении контейнерного job'а проверьте лог на:
 

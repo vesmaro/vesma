@@ -63,10 +63,12 @@ jobs:
           # (--no-install-project skips the project build), generate the
           # stubs with the locked toolchain, then install the project.
           # This order MUST match scripts/ci-floor.sh (the mcp-floor job
-          # bootstraps the same way); edit both together.
-          uv sync --no-install-project --extra dev
+          # bootstraps the same way); edit both together. --locked: a
+          # pyproject/uv.lock drift must fail loud, never re-resolve
+          # into an unreviewed dependency set (cascade S2-1/Q2-7).
+          uv sync --locked --no-install-project --extra dev
           PYTHON=".venv/bin/python" bash scripts/gen-proto.sh
-          uv sync --extra dev
+          uv sync --locked --extra dev
           uv pip install "ruff>=0.15,<0.16"
 
       - name: Lint (ruff)
@@ -88,10 +90,14 @@ jobs:
         run: source .venv/bin/activate && bandit -r src/ -f json -o bandit-report.json
 
       - name: Security (pip-audit)
-        # Ignore list MUST match the Makefile `security` target: CVE-2026-45829
-        # has no upstream fix (tracked in dependency-updates.md); PYSEC-2026-4146
-        # is pyjwt with no fixed release yet (tracked in #476, drop when fixed).
-        run: source .venv/bin/activate && pip-audit --ignore-vuln CVE-2026-45829 --ignore-vuln PYSEC-2026-4146
+        # Zero ignores (cascade S2-4, 2026-12-14): the advisory DB does not
+        # return PYSEC-2026-4146 for the locked pyjwt 2.15.1 (probed) and
+        # chromadb left the runtime (NM-1c) — the old flags were no-ops and
+        # were dropped per the standing "drop when fixed" rule. If an
+        # advisory re-fires here, re-add a TRACKED ignore only for the
+        # no-fix class (#476 pattern); an advisory with a fix moves the
+        # dependency instead (owner directive). Must match `make security`.
+        run: source .venv/bin/activate && pip-audit
 
       - name: Test (pytest)
         run: source .venv/bin/activate && pytest tests/ -q --tb=short

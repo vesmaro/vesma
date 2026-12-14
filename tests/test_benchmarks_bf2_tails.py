@@ -171,17 +171,24 @@ class TestPyprojectMcpFloor:
         # from scripts/ci-floor.sh and require the pyproject floor's
         # minimum to be installable there (cascade DES-4/QA-4: a forgotten
         # script edit must not leave the leg proving a stale floor).
+        # Q2-8: strip BOTH quote styles (single-quoted TOML/bash strings
+        # are legal) and include the scanned line in the vanished-branch
+        # message so the editor lands in the right file.
         floor_script = ROOT / "scripts" / "ci-floor.sh"
         assert floor_script.is_file(), "scripts/ci-floor.sh missing"
         floor_pin: str | None = None
+        pin_line = ""
         for line in floor_script.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if stripped.startswith("FLOOR_MCP_VERSION="):
-                floor_pin = stripped.split("=", 1)[1].strip().strip('"')
+                floor_pin = stripped.split("=", 1)[1].strip().strip("\"'")
+                pin_line = stripped
                 break
         assert floor_pin is not None, (
-            "FLOOR_MCP_VERSION vanished from scripts/ci-floor.sh — the "
-            "floor leg no longer names its pin"
+            "FLOOR_MCP_VERSION not found in scripts/ci-floor.sh — the "
+            "floor leg no longer names its pin; scanned lines looked like: "
+            f"{pin_line!r} (the assignment must be a plain "
+            'FLOOR_MCP_VERSION="X.Y.Z" line)'
         )
         floor_version = Version(floor_pin)
         assert req.specifier.contains(floor_version, prereleases=True), (
@@ -200,3 +207,16 @@ class TestPyprojectMcpFloor:
             f"minimum ({min(lower_bounds)}) — the leg must prove the floor "
             "itself; bump the script pin together with pyproject"
         )
+        # And the leg's TARGETED SURFACE must stay named: the script is
+        # the single source ci.yml and Makefile trust; silently dropping a
+        # target weakens the floor proof with no red anywhere (A2-6).
+        script_text = floor_script.read_text(encoding="utf-8")
+        for target in (
+            "tests/test_mcp_sdk2_port.py",
+            "tests/test_mcp_core_isolation.py",
+            "tests/test_mcp_http_endpoint.py",
+        ):
+            assert target in script_text, (
+                f"{target} vanished from scripts/ci-floor.sh PYTEST_TARGETS "
+                "— the floor leg's proof surface shrank silently"
+            )

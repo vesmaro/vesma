@@ -109,3 +109,13 @@ Gate: guard test green plus a full `make verify`.
 - Architectural Committee session of 2026-09-06 (protocol and contract) —
   archived with the committee records, team-local, not part of this
   repository; see the mnemos entries above.
+
+---
+
+> **Amendment pointer (2026-12-14):** the floor declared here as
+> `mcp>=2.0,<3.0` was amended by [ADR-0055](0055-vesma-mcp-sdk2-ratification.md)
+> (ArchCom ACCEPT conditional + the owner's same-day directive): the floor is
+> now **`mcp>=2.2,<3.0`** — mcp 2.0.0/2.1.x carry five published CVEs fixed in
+> 2.2.0, and an advisory with an available fix moves the floor instead of
+> taking an ignore. The import-isolation guard and the pip-audit/SBOM binding
+> of this ADR stand unchanged.

@@ -2,18 +2,14 @@
 # local-ci.sh — local replica of .github/workflows/ci.yml, run on the active venv.
 #
 # WHY THIS EXISTS:
-#   GitHub Actions on vesmaro/vesma is locked due to a billing issue
-#   (account locked — all jobs fail with "your account is locked due to a
-#   billing issue"). Until the owner resolves billing via the GitHub UI,
-#   ALL release/merge decisions MUST be verified locally. This script
-#   replicates the CI `verify` job (lint + format + mypy + bandit +
-#   pip-audit + pytest + coverage gate + doctor) and, with `--build`,
-#   the release.yml wheel/sdist build step.
-#
-#   Memory entry: b9f022f8 (documents the billing blocker + local-CI
-#   workaround policy). Revisit when billing is resolved — at that point
-#   this script becomes a fast pre-push sanity check rather than the
-#   primary gate.
+#   Historical note: GitHub Actions on vesmaro/vesma was billing-locked
+#   for a period (memory entry b9f022f8), and this script carried the
+#   merge/release gates then. As of 2026-12-14 Actions fire again (the
+#   lock was lifted; the 6.22.0 release gate ran green), so this script
+#   is the offline fallback and the fast pre-push sanity check — still
+#   the byte-for-byte replica of the CI `verify` job (lint + format +
+#   mypy + bandit + pip-audit + pytest + coverage gate + doctor; with
+#   `--build`, the release.yml wheel/sdist build step).
 #
 # Usage:
 #   scripts/local-ci.sh           # run all verify steps (1-8)
@@ -138,7 +134,7 @@ print_summary_and_exit() {
 
 # ── venv setup ─────────────────────────────────────────────────────────
 echo "=== Local CI — vesma (replica of .github/workflows/ci.yml) ==="
-echo "Reason: GitHub Actions billing-locked. See memory entry b9f022f8."
+echo "Offline fallback + fast pre-push sanity (Actions fire again as of 2026-12-14; history: memory entry b9f022f8)."
 echo ""
 
 VENV_DIR="$ROOT_DIR/.venv"
@@ -244,7 +240,9 @@ echo ""
 echo "=== [5/$TOTAL_STEPS] Security (pip-audit) ==="
 PIP_AUDIT_LOG="$(mktemp)"
 set +e
-pip-audit --ignore-vuln CVE-2026-45829 > "$PIP_AUDIT_LOG" 2>&1
+# Zero ignores — must match the Makefile `security` target and ci.yml verify
+# (cascade S2-4/C2-1: the stale chromadb/pyjwt flags were no-ops and dropped).
+pip-audit > "$PIP_AUDIT_LOG" 2>&1
 pip_audit_rc=$?
 set -e
 cat "$PIP_AUDIT_LOG"

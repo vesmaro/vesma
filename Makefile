@@ -71,20 +71,25 @@ typecheck:
 
 security:
 	$(VENV)/bandit -r src/ -f json -o bandit-report.json
-	$(VENV)/pip-audit --ignore-vuln CVE-2026-45829 --ignore-vuln PYSEC-2026-4146  # PYSEC-2026-4146: no fixed pyjwt yet — tracked in #476, drop when fixed
+	$(VENV)/pip-audit
+# Cascade S2-4 (2026-12-14): the stale ignores were dropped — the advisory DB
+# does not return PYSEC-2026-4146 for the locked pyjwt 2.15.1 (probed) and
+# chromadb left the runtime in NM-1c (0 hits in uv.lock). Per the standing
+# "drop when fixed" rule both flags are gone; if an advisory re-fires here,
+# re-add a TRACKED ignore only for the no-fix class (#476 pattern), never for
+# one with an available fix — that moves the dependency instead.
 
 # MCP SDK floor leg (ADR-0055 W1, floor amended to 2.2 by the owner's
 # directive 2026-12-14) — one entry for local and CI (ci.yml job mcp-floor):
 # a throwaway py3.12 venv pinned to the floor itself, the AST-targeted MCP
-# surface + a pip-audit that must be CLEAN. A resolver refusal on the floor
-# pin is the contracted "the floor became a lie" signal.
+# surface + a pip-audit that must be CLEAN. The contracted "the floor became
+# a lie" signal is the `uv pip check` environment-consistency guard inside
+# scripts/ci-floor.sh (a bare resolver would silently accept a downgrade).
 ci-floor:
 	bash scripts/ci-floor.sh
 
 security-reminder:
-	@echo "⚠️  SECURITY REMINDER: review the pip-audit output weekly (make security / make update-deps);"
-	@echo "⚠️  chromadb and its ignored CVE-2026-45829 left the runtime in NM-1c — remove the"
-	@echo "⚠️  stale --ignore-vuln flag below once no environment still carries chromadb."
+	@echo "⚠️  SECURITY REMINDER: review the pip-audit output weekly (make security / make update-deps)."
 
 update-deps:
 	pip install --upgrade -e ".[dev]"
