@@ -1,6 +1,6 @@
 # ADR-0055: Ratification of MCP SDK 2.x for vesma-server
 
-- **Status:** Accepted (conditional) — 2026-12-14 (Architectural Committee verdict "MCP SDK 2.x for vesma-server — ACCEPT conditional"). Closure criterion: the W1 CI-floor leg green, the store-correction records published, and the owner's decision on the CR-058 cross-project gate recorded (decision given and executed the same day).
+- **Status:** Accepted (conditional) — 2026-12-14 (Architectural Committee verdict "MCP SDK 2.x for vesma-server — ACCEPT conditional"). Closure criterion: the W1 CI-floor leg green, the store-correction records published, and the owner's decision on the CR-058 cross-project gate recorded (decision given and executed the same day). **Amended 2026-12-14 by the owner's directive: the floor is raised to `mcp>=2.2,<3.0` — see [Amendment](#amendment-2026-12-14-the-floor-moves-to-22).**
 - **Implementation:** hardening package W1–W2 pending (implementation wave, outside the committee); W3 (store correction) executed 2026-12-14; W4 executed 2026-12-14 by the owner's word — correction `da32ff68` published in project `gcw` (direct SendToSession to the fleet session was rejected by the harness trust layer; delivery completed via the store channel).
 - **Number:** `0055` reserved against `origin/main` `89ba9853` (max existing ADR-0054; no race, verified 2026-12-14)
 - **Participants:** Tech Lead (chair, specialist `tech-lead`), Product Architect, Senior Security Engineer, Senior System Engineer.
@@ -31,6 +31,10 @@ The floor `mcp>=2.0,<3.0` is immutable without a new Architectural Committee dec
 - **W2 — guard completion of the `tools/call` leg.** `is_error` plus CWE-209 assertions: an error body carries no paths, stack traces, or exception text. Pin the escape band: the `_track_call` re-raise resolves to a JSON-RPC internal error.
 - **W3 — store correction.** Executed 2026-12-14.
 - **W4 — correction of project `gcw`.** Only by the owner's word — the CR-058 rule on cross-project sends (committee vote 2:1 against a direct write).
+
+## Amendment (2026-12-14): the floor moves to 2.2
+
+**Authority: the owner's directive in-session, 2026-12-14** («an advisory with an available fix is not ignored — update»; the W1 floor profile surfaced five CVEs published against mcp 2.0.0 itself — CVE-2026-59951/-116684/-116685/-116686/-115563, all fixed in 2.2.0). The "floor immutable" clause above yields: the floor is raised to **`mcp>=2.2,<3.0`** and the W1 leg pins `mcp==2.2.0` with a pip-audit that must be **CLEAN** (no advisory ignores in the leg; the no-fix PYSEC-4146 pyjwt ignore lives only in the lock profile's `make security`/ci.yml verify, where that package actually rides). The "floor became a lie" resolver signal now reads "a core dependency requires mcp>=2.3". Recorded in the store (`7cc7b9e8` wave record, owner-directive addendum); the team-local archcom contract carries the same dated amendment.
 
 ## Consequences
 
