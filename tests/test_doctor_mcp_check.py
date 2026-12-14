@@ -507,3 +507,55 @@ def test_zcode_carrier_silent_when_absent(fake_home: Path) -> None:
     assert result.status == CheckStatus.PASS
     assert "zcode: plugin carrier detected" not in result.detail
     assert "both zcode" not in result.detail
+
+
+# ── zcode-family carrier vs flat skills (carrier-skills wave, 2026-12-14) ─────
+
+
+def _install_zcode_cache_carrier(home: Path) -> None:
+    """Materialize the zcode cache carrier layout (versioned dir + manifest)."""
+    vesma = home / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+    (vesma / "6.21.0" / ".zcode-plugin").mkdir(parents=True)
+    (vesma / "6.21.0" / ".zcode-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "vesma", "version": "6.21.0"}), encoding="utf-8"
+    )
+
+
+def _seed_flat_skill(home: Path, rel: str, *, stamped: bool) -> Path:
+    """Write a flat skill file under home; optionally vesma-stamped."""
+    dest = home / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    stamp = "\n<!-- vesma-integration: v6.21.0 -->\n" if stamped else ""
+    dest.write_text(f"# Flat skill\n{stamp}", encoding="utf-8")
+    return dest
+
+
+def test_zcode_carrier_flags_stamped_flat_skills(fake_home: Path) -> None:
+    """Carrier + stamped flat skills in a zcode-family skills dir → the
+    informational reconciliation note per target (report-only)."""
+    _install_zcode_cache_carrier(fake_home)
+    _seed_flat_skill(fake_home, ".zcode/skills/vesma-recall/SKILL.md", stamped=True)
+    _seed_flat_skill(fake_home, ".agents/skills/vesma-recall/SKILL.md", stamped=True)
+    result = _check_mcp_server()
+    assert "zcode: 1 stamped flat skill(s) in" in result.detail
+    assert "agents: 1 stamped flat skill(s) in" in result.detail
+    assert "consider `vesma integration update` reconciliation" in result.detail
+
+
+def test_zcode_carrier_ignores_unstamped_flat_skills(fake_home: Path) -> None:
+    """Foreign (unstamped) flat files are never reported — the sweep and
+    the note are stamped-only."""
+    _install_zcode_cache_carrier(fake_home)
+    _seed_flat_skill(fake_home, ".zcode/skills/user-own/SKILL.md", stamped=False)
+    result = _check_mcp_server()
+    assert "stamped flat skill(s)" not in result.detail
+
+
+def test_flat_skills_note_requires_carrier(fake_home: Path) -> None:
+    """Stamped flat skills WITHOUT a carrier get no note — the note lives
+    in the carrier block (without a carrier the flat layer is the owned,
+    correct state, not a reconciliation candidate)."""
+    _seed_flat_skill(fake_home, ".zcode/skills/vesma-recall/SKILL.md", stamped=True)
+    result = _check_mcp_server()
+    assert "zcode: plugin carrier detected" not in result.detail
+    assert "stamped flat skill(s)" not in result.detail

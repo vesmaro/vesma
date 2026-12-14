@@ -28,6 +28,7 @@ from vesma.cli.integration import (
     SCHEMAS_MANIFEST_NAME,
     SCHEMAS_SOURCE_PIN,
     ZCODE_CARRIER_MCP_NOTE,
+    ZCODE_CARRIER_SKILLS_NOTE,
     DeployResult,
     DeployStatus,
     IntegrationManager,
@@ -5717,6 +5718,134 @@ class TestZcodePluginCarrier:
         assert result.mcp_registered is True
         assert result.mcp_note == ZCODE_CARRIER_MCP_NOTE
         assert not (home / ".zcode" / "cli" / "config.json").exists()
+
+    # ── carrier-skills: flat deploy skip + stamped-only sweep (2026-12-14) ───
+
+    @staticmethod
+    def _seed_stamped_skill(home: Path, rel: Path, *, version: str = "6.20.0") -> Path:
+        """Mint a stamped flat skill copy the way the installer re-deploy did
+        (the 6.21.0 self-update resurrected the flat layer this way)."""
+        dest = home / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(
+            stamp_content("# Stale flat skill\n\nResurrected by the re-deploy.\n", version),
+            encoding="utf-8",
+        )
+        return dest
+
+    def test_setup_skips_flat_skills_and_sweeps_stamped_copies(self, zcode_env) -> None:
+        """РЕСУРРЕКЦИЯ-ПИН (carrier-skills): carrier present → setup writes NO
+        flat skills and REMOVES the stamped flat copies the self-update
+        minted back; a foreign unstamped file in the same directory
+        survives untouched; every other artefact kind deploys as before."""
+        mgr, home = zcode_env
+        self._install_zcode_carrier(home)
+        skills_dir = mgr.targets.get("zcode").deploy_map["skills"]
+        stale = self._seed_stamped_skill(home, Path(".zcode/skills/vesma-recall/SKILL.md"))
+        user_file = skills_dir / "keeper" / "user-note.md"
+        user_file.parent.mkdir(parents=True, exist_ok=True)
+        user_file.write_text("user's own skill\n", encoding="utf-8")
+
+        result = mgr.setup("zcode", vesma_bin="/bin/vesma")
+
+        assert not stale.exists(), "stamped flat copy swept beside the live carrier"
+        assert user_file.exists(), "unstamped foreign file is never touched"
+        skips = [r for r in result.files if r.note == ZCODE_CARRIER_SKILLS_NOTE]
+        assert skips, "every pack skill gets an honest SKIPPED row"
+        assert all(r.status == DeployStatus.SKIPPED for r in skips)
+        removed = [
+            r
+            for r in result.files
+            if r.destination == stale and "stamped flat copy removed" in r.note
+        ]
+        assert len(removed) == 1
+        # The rest of the zcode deploy map is unaffected: agents files land,
+        # the agents_md block is injected, the schemas manifest is written.
+        assert any((home / ".zcode" / "agents").glob("*.md"))
+        assert (
+            read_agents_md_version((home / ".zcode" / "AGENTS.md").read_text(encoding="utf-8"))
+            == "9.9.9"
+        )
+        assert (home / ".zcode" / "schemas" / SCHEMAS_MANIFEST_NAME).is_file()
+
+    def test_setup_deploys_flat_skills_without_carrier(self, zcode_env) -> None:
+        """Bare machine: no carrier → the skills leg is bit-for-bit the old
+        behavior — flat skills deploy (stamped), no carrier-skip rows."""
+        mgr, home = zcode_env
+        stale = self._seed_stamped_skill(home, Path(".zcode/skills/vesma-recall/SKILL.md"))
+        result = mgr.setup("zcode", vesma_bin="/bin/vesma")
+        skills_dir = mgr.targets.get("zcode").deploy_map["skills"]
+        deployed = [p for p in sorted(skills_dir.rglob("*")) if p.is_file()]
+        assert deployed, "flat skills deploy without a carrier"
+        assert stale.exists(), "the seeded copy is refreshed in place, not swept"
+        assert read_stamp(stale.read_text(encoding="utf-8")) == "9.9.9"
+        assert not [r for r in result.files if r.note == ZCODE_CARRIER_SKILLS_NOTE]
+
+    def test_update_sweeps_stamped_flat_skills_with_carrier(self, zcode_env) -> None:
+        """update() rides the same skip+cleanup through deploy — the flat
+        layer minted back by a self-update is swept on the next update."""
+        mgr, home = zcode_env
+        self._install_zcode_carrier(home)
+        stale = self._seed_stamped_skill(home, Path(".zcode/skills/vesma-recall/SKILL.md"))
+        result = mgr.update("zcode")
+        assert not stale.exists()
+        assert any(r.note == ZCODE_CARRIER_SKILLS_NOTE for r in result.files)
+
+    def test_agents_target_sweeps_and_skips_with_carrier(self, zcode_env) -> None:
+        """The generic ``agents`` target follows the same rule (same vestige
+        class): skills skipped + stamped copies swept, schemas/agents_md
+        unaffected, foreign files untouched."""
+        mgr, home = zcode_env
+        self._install_zcode_carrier(home)
+        stale = self._seed_stamped_skill(home, Path(".agents/skills/vesma-recall/SKILL.md"))
+        user_file = home / ".agents" / "skills" / "notes.md"
+        user_file.write_text("user's own note\n", encoding="utf-8")
+        result = mgr.setup("agents", vesma_bin="/bin/vesma")
+        assert not stale.exists()
+        assert user_file.exists()
+        assert any(r.note == ZCODE_CARRIER_SKILLS_NOTE for r in result.files)
+        assert (home / ".agents" / "schemas" / SCHEMAS_MANIFEST_NAME).is_file()
+        assert (
+            read_agents_md_version((home / ".agents" / "AGENTS.md").read_text(encoding="utf-8"))
+            == "9.9.9"
+        )
+
+    def test_agents_target_deploys_skills_without_carrier(self, zcode_env) -> None:
+        """Bare machine, agents target: flat skills deploy as before."""
+        mgr, _home = zcode_env
+        result = mgr.setup("agents", vesma_bin="/bin/vesma")
+        skills_dir = mgr.targets.get("agents").deploy_map["skills"]
+        assert any(p.name == "SKILL.md" for p in skills_dir.rglob("*"))
+        assert not [r for r in result.files if r.note == ZCODE_CARRIER_SKILLS_NOTE]
+
+    def test_uninstall_removes_stamped_skills_even_with_carrier(self, zcode_env) -> None:
+        """Uninstall discipline unchanged: stamped flat skills are removed
+        even when the carrier is live (the carrier itself is the plugin
+        manager's property and is never touched); user files survive."""
+        mgr, home = zcode_env
+        self._install_zcode_carrier(home)
+        stale = self._seed_stamped_skill(home, Path(".zcode/skills/vesma-recall/SKILL.md"))
+        user_file = home / ".zcode" / "skills" / "notes.md"
+        user_file.write_text("user's own note\n", encoding="utf-8")
+        result = mgr.uninstall("zcode")
+        assert stale in result.removed
+        assert not stale.exists()
+        assert user_file in result.skipped_user_files
+        assert user_file.exists()
+
+    def test_verify_skips_skills_kind_with_carrier(self, zcode_env) -> None:
+        """verify attests only what the CLI owns: with a live carrier the
+        skills kind is the carrier's surface — no MISSING rows for pack
+        skills, the remaining kinds verify as before (update_cmd's
+        status row must not nag `setup` forever)."""
+        mgr, home = zcode_env
+        self._install_zcode_carrier(home)
+        mgr.setup("zcode", vesma_bin="/bin/vesma")
+        verify = mgr.verify("zcode")
+        assert not [r for r in verify.files if r.status == DeployStatus.MISSING], (
+            "carrier-owned skills are not the CLI's surface — nothing missing"
+        )
+        assert verify.all_current
 
 
 class TestMemoryStatusCodex:

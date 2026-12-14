@@ -280,6 +280,20 @@ ZCODE_CARRIER_MCP_NOTE = (
 #: plugin carrier and keep their own registration story.
 ZCODE_CARRIER_TARGETS = frozenset({"zcode", "agents"})
 
+#: ``deploy`` note for the skills artefact kind on the zcode-family targets
+#: (carrier-skills wave, 2026-12-14): the plugin carrier carries the SAME
+#: skills the CLI once deployed flat, so a live carrier owns the skills
+#: surface — the flat deploy leg is skipped and the stamped flat copies
+#: found in the destination are removed. Skipping without the sweep would
+#: resurrect the duplicate layer: the 6.21.0 self-update re-deploy minted
+#: the flat skills back beside the live carrier (the exact vestige class
+#: the owner demolished in canon wave-3 — plugin = skills carrier, CLI =
+#: supervisor, «не дублируется»).
+ZCODE_CARRIER_SKILLS_NOTE = (
+    "flat skills handled by the zcode plugin carrier (agent-plugins/vesma) "
+    "— flat copies removed (stamped-only)"
+)
+
 
 @dataclass(frozen=True)
 class PluginCarrier:
@@ -1321,6 +1335,19 @@ class IntegrationManager:
                 result.files.extend(self._deploy_schemas(dest_dir, files, dry_run=dry_run))
                 continue
 
+            if kind is ArtefactKind.SKILLS and self._carrier_owns_skills(target):
+                # Carrier-skills wave (2026-12-14): a live zcode plugin
+                # carrier IS the skills surface for the zcode-family
+                # targets — the flat deploy leg is skipped (honest SKIPPED
+                # rows, every other kind deploys as before) and the stamped
+                # flat copies already in the destination are removed (the
+                # duplicate layer the owner demolished). Unstamped foreign
+                # files are never touched.
+                result.files.extend(
+                    self._skip_carrier_skills(target, files, dest_dir, dry_run=dry_run)
+                )
+                continue
+
             for src in files:
                 rel = src.relative_to(self.pack_root / kind.value)
                 dest = target.dest_for(kind.value, rel)
@@ -1332,6 +1359,75 @@ class IntegrationManager:
             result.files.append(self._deploy_agents_md(agents_md_dest, dry_run=dry_run))
 
         return result
+
+    def _carrier_owns_skills(self, target: Target) -> bool:
+        """True when the zcode plugin carrier owns this target's skills surface.
+
+        Carrier-skills canon (canon wave-3; one-organism wave 2026-12-11):
+        on the zcode-family targets (:data:`ZCODE_CARRIER_TARGETS`) a live
+        zcode plugin carrier carries the SAME skills the CLI once deployed
+        flat — the CLI never mints flat copies beside it, the same vestige
+        rule as the MCP registration skip. Keyed by TARGET NAME (the
+        ``agents`` compat layer shares its format with carrier-less
+        harnesses, which keep their own story when no carrier is installed).
+        """
+        return (
+            target.name in ZCODE_CARRIER_TARGETS
+            and find_zcode_plugin_carrier(self.home) is not None
+        )
+
+    def _skip_carrier_skills(
+        self, target: Target, files: list[Path], dest_dir: Path, *, dry_run: bool
+    ) -> list[FileResult]:
+        """Skip the flat-skills deploy leg under a live carrier, then sweep.
+
+        One SKIPPED ``FileResult`` per pack skill carrying
+        :data:`ZCODE_CARRIER_SKILLS_NOTE` (honest record: nothing written),
+        followed by the stamped-only sweep: flat copies already in the
+        destination carrying a valid ``vesma-integration`` stamp are
+        removed with a note — the resurrection class (the 6.21.0
+        self-update re-deploy minted the flat layer back beside the live
+        carrier on 2026-12-14). Files without the stamp are never ours and
+        stay untouched — the same discipline as :meth:`_remove_orphans`.
+        """
+        results: list[FileResult] = []
+        for src in files:
+            rel = src.relative_to(self.pack_root / ArtefactKind.SKILLS.value)
+            results.append(
+                FileResult(
+                    source=src,
+                    destination=target.dest_for(ArtefactKind.SKILLS.value, rel),
+                    status=DeployStatus.SKIPPED,
+                    note=ZCODE_CARRIER_SKILLS_NOTE,
+                )
+            )
+
+        if dest_dir.is_dir():
+            for path in sorted(dest_dir.rglob("*")):
+                if not path.is_file() or path.name == ".gitkeep":
+                    continue
+                content = path.read_text(encoding="utf-8", errors="replace")
+                deployed_version = read_stamp(content)
+                if deployed_version is None:
+                    # User file — not ours, leave it alone.
+                    continue
+                # Stamped flat copy beside the carrier — duplicate layer,
+                # remove it (the carrier serves the same skills).
+                if not dry_run:
+                    path.unlink()
+                    self._cleanup_empty_parents(path, dest_dir)
+                results.append(
+                    FileResult(
+                        source=Path("<carrier-skills>"),
+                        destination=path,
+                        status=DeployStatus.UPDATED,
+                        deployed_version=deployed_version,
+                        note=(
+                            "stamped flat copy removed — skills owned by the zcode plugin carrier"
+                        ),
+                    )
+                )
+        return results
 
     def _assemble_agents_md_file(self, existing: str, block_body: str) -> tuple[str, str | None]:
         """Build the desired full content of an AGENTS.md file.
@@ -1511,6 +1607,18 @@ class IntegrationManager:
                 continue
             dest_dir = target.deploy_map.get(kind.value)
             if dest_dir is None:
+                continue
+
+            if kind is ArtefactKind.SKILLS and self._carrier_owns_skills(target):
+                # Carrier-skills wave (2026-12-14): with a live zcode plugin
+                # carrier the skills surface of the zcode-family targets is
+                # the carrier's, not the CLI's — verify has nothing to
+                # attest, so the kind is skipped entirely (the same
+                # not-applicable treatment as a kind missing from the
+                # deploy map). Reporting the pack skills as MISSING would
+                # nag forever: the deploy skip (:meth:`_skip_carrier_skills`)
+                # guarantees they never exist. Reconciliation surfacing for
+                # leftover flat copies lives in doctor (report-only).
                 continue
 
             if kind is ArtefactKind.SCHEMAS:
@@ -1825,6 +1933,11 @@ class IntegrationManager:
         ``mcp.disabled: true`` additionally gets the legacy-editor cleanup
         leg (:meth:`_cleanup_disabled_legacy_mcp`) — the stale vesma entry
         is removed from the deprecated editor ``mcp.json``.
+
+        Carrier-skills (2026-12-14): on the zcode-family targets a live
+        zcode plugin carrier rides the same skip+cleanup through
+        ``deploy`` (:meth:`_skip_carrier_skills`) — flat skills are not
+        re-minted and the stamped flat copies are swept.
         """
         # deploy() already updates stale in-pack files in place.
         result = self.deploy(target_name, dry_run=dry_run)
@@ -2853,6 +2966,11 @@ class IntegrationManager:
         leg (:meth:`_cleanup_disabled_legacy_mcp`) — the stale vesma entry
         is removed from the deprecated editor ``mcp.json`` so the harness
         config stays the only user-level carrier.
+
+        Carrier-skills (2026-12-14): with a live zcode plugin carrier the
+        skills leg of ``deploy`` is skipped and stamped flat copies are
+        swept (:meth:`_skip_carrier_skills`) — re-running setup can no
+        longer resurrect the flat duplicate layer beside the carrier.
         """
         result = self.deploy(target_name, dry_run=dry_run)
         # Self-heal: clear stamped orphans the pack no longer deploys
