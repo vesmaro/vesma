@@ -110,11 +110,14 @@ def test_mcp_server_imports_cleanly() -> None:
 
 
 def test_distribution_declares_mcp_as_core_requirement() -> None:
-    """The installed dist metadata must require mcp at the ADR-0023 floor.
+    """The installed dist metadata must require mcp at the ADR-0055 floor.
 
-    Skipped when the environment's dist metadata is stale (editable install
-    predating the rename) — the metadata condition is asserted in CI and in
-    any freshly built wheel.
+    Queries the CURRENT dist name (``vesma``) with the pre-rename name as
+    a fallback; skips only when no dist metadata exists at all (a bare
+    environment). Cascade QA finding QA-3: the previous lookup keyed on
+    the pre-rename name only, which never resolves on any current
+    install — the guard test skipped in every environment, leaving the
+    install-time floor verification silent.
     """
     from importlib import metadata
 
@@ -122,14 +125,18 @@ def test_distribution_declares_mcp_as_core_requirement() -> None:
     from packaging.requirements import Requirement
     from packaging.version import Version
 
-    try:
-        dist_version = metadata.version("mnemos-memory-server")
-        requires = metadata.requires("mnemos-memory-server") or []
-    except metadata.PackageNotFoundError:
-        pytest.skip(
-            "no mnemos-memory-server dist metadata in this environment — "
-            "reinstall `pip install -e .`"
-        )
+    dist_name = None
+    requires: list[str] | None = None
+    for candidate in ("vesma", "mnemos-memory-server"):
+        try:
+            dist_version = metadata.version(candidate)
+            requires = metadata.requires(candidate) or []
+            dist_name = candidate
+            break
+        except metadata.PackageNotFoundError:
+            continue
+    if dist_name is None or requires is None:
+        pytest.skip("no vesma dist metadata in this environment — reinstall `pip install -e .`")
     if Version(dist_version) < Version("4.1.0"):
         pytest.skip(
             f"stale dist metadata {dist_version} predates ADR-0023 — reinstall `pip install -e .`"
@@ -137,4 +144,13 @@ def test_distribution_declares_mcp_as_core_requirement() -> None:
     core_requires = [Requirement(r).name for r in requires if "; extra ==" not in r]
     assert "mcp" in core_requires, (
         f"mcp is not a core requirement of the installed dist: {core_requires}"
+    )
+    # The floor itself: the amendment (ADR-0055) requires >=2.2,<3.0.
+    mcp_requires = [
+        Requirement(r) for r in requires if r.startswith("mcp") and "; extra ==" not in r
+    ]
+    assert mcp_requires, f"mcp requirement line missing from dist metadata: {requires}"
+    spec = str(mcp_requires[0].specifier)
+    assert ">=2.2" in str(spec) and "<3.0" in str(spec), (
+        f"installed dist mcp specifier drifted from the amended floor: {spec}"
     )

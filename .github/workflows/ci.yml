@@ -62,6 +62,8 @@ jobs:
           # needs grpc_tools from the dev deps. Install deps only first
           # (--no-install-project skips the project build), generate the
           # stubs with the locked toolchain, then install the project.
+          # This order MUST match scripts/ci-floor.sh (the mcp-floor job
+          # bootstraps the same way); edit both together.
           uv sync --no-install-project --extra dev
           PYTHON=".venv/bin/python" bash scripts/gen-proto.sh
           uv sync --extra dev
@@ -121,11 +123,11 @@ jobs:
     # starts at 2.2 — the earliest version with the five 2.0.0 CVEs fixed;
     # an advisory with an available fix is never ignored): the declared
     # floor mcp>=2.2,<3.0 is proven ON the floor itself — py3.12, mcp
-    # hard-pinned to 2.2.0, the AST-targeted MCP surface
+    # hard-pinned to 2.2.0, an `uv pip check` environment-consistency guard
+    # (the contracted "the floor became a lie" signal: a core dependency
+    # now requiring mcp>=2.3 refuses), the AST-targeted MCP surface
     # (test_mcp_sdk2_port + test_mcp_core_isolation + test_mcp_http_endpoint)
-    # plus a pip-audit of the floor profile that must be CLEAN. A resolver
-    # refusal in `make ci-floor` is the contracted "the floor became a lie"
-    # signal (a core dependency now requires mcp>=2.3).
+    # plus a pip-audit of the floor profile that must be CLEAN.
     name: MCP SDK floor leg (py3.12, mcp==2.2.0)
     runs-on: ubuntu-latest
     steps:

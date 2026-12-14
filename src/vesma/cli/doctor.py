@@ -279,8 +279,8 @@ def _check_mcp_transport() -> CheckResult:
             "MCP transport",
             CheckStatus.FAIL,
             f"MCP transport broken: {exc}; reinstall the package "
-            "(pip install --force-reinstall vesma) — mcp>=2.2,<3.0 is a "
-            "core dependency since 4.1.0",
+            "(pip install --force-reinstall vesma) — mcp is a core "
+            "dependency since 4.1.0; required range mcp>=2.2,<3.0",
         )
     except AttributeError as exc:
         # Classic 1.x-decorator-on-2.x-SDK (or vice versa) signature break.
@@ -297,7 +297,8 @@ def _check_mcp_transport() -> CheckResult:
             "MCP transport",
             CheckStatus.FAIL,
             f"MCP transport broken: unexpected {type(exc).__name__}: {exc}; "
-            "reinstall vesma (mcp>=2.2,<3.0 is core since 4.1.0)",
+            "reinstall vesma (mcp core since 4.1.0; required range "
+            "mcp>=2.2,<3.0)",
         )
 
 

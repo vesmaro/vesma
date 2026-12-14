@@ -170,6 +170,10 @@ def test_check_mcp_transport_unexpected_error_still_fails(
     assert result.status == CheckStatus.FAIL, result.detail
     assert result.detail.startswith("MCP transport broken:")
     assert "RuntimeError" in result.detail
+    # The third remediation string carries the floor too — pinned like the
+    # other two classes so a floor drift back to a pre-amendment value
+    # turns red here as well.
+    assert "mcp>=2.2,<3.0" in result.detail
 
 
 def test_check_mcp_transport_registered_in_doctor_run() -> None:
@@ -394,13 +398,16 @@ def test_sys_modules_stub_note() -> None:
 # 3. The escape band is PINNED, not fixed: an exception escaping the
 #    dispatch wrapper (the _track_call band — it runs BEFORE the try
 #    block of _call_tool_dispatch) resolves to a PROTOCOL-level error at
-#    the client, never a success-shaped result. Measured identical on
-#    the floor (mcp 2.0.0) and the lock (2.3.x): the stdio/memory leg
-#    answers code=0 with the bare exception text (the SDK dispatcher's
-#    v1-compat pin; its modern HTTP entry maps the same class to
-#    INTERNAL_ERROR -32603). The exact-equality message assert below is
-#    the CWE-209 guard for this band: any future path/traceback
-#    decoration turns the test red.
+#    the client, never a success-shaped result. Measured on mcp 2.0.0
+#    (pre-amendment probe) and re-proved on 2.2.0 (the floor leg) and
+#    2.3.x (the lock): the stdio/memory leg answers code=0 with the bare
+#    exception text — an SDK dispatcher v1-compat pin the SDK itself has
+#    a TODO to replace with INTERNAL_ERROR (jsonrpc_dispatcher.py, TODO
+#    L58), so the CODE is asserted informationally, never exactly; the
+#    modern HTTP entry maps the same class to INTERNAL_ERROR -32603
+#    (observed manually, not pinned here). The exact-equality message
+#    assert below is the CWE-209 guard for this band: any future
+#    path/traceback decoration turns the test red.
 
 _UNKNOWN_TOOL = "vesma_nonexistent_wire_probe"
 _ESCAPE_SENTINEL = "sentinel-boom-checkpoint-tracker"
@@ -416,7 +423,11 @@ def _run_wire_probe(driver: Callable[[Any], Awaitable[None]]) -> None:
     ``driver(session)`` runs inside the live, initialized ClientSession.
     Call within :func:`_real_mcp_modules` so ``import mcp`` binds the
     real distribution. A raised exception propagates out of the task
-    group to the caller (anyio collapses the single-exception group).
+    group to the caller wrapped in an anyio ExceptionGroup (anyio 4.x
+    always groups — pytest.raises must expect the group or sit INSIDE
+    the driver, which is how the tests below use it). The client session
+    carries a bounded read timeout so a stalled server task turns into a
+    red test instead of a hung one.
     """
     import anyio
     from mcp.client.session import ClientSession
@@ -443,7 +454,11 @@ def _run_wire_probe(driver: Callable[[Any], Awaitable[None]]) -> None:
 
             async with anyio.create_task_group() as tg:
                 tg.start_soon(_run_server)
-                async with ClientSession(client_read, client_write) as session:
+                async with ClientSession(
+                    client_read,
+                    client_write,
+                    read_timeout_seconds=10.0,
+                ) as session:
                     await session.initialize()
                     await driver(session)
 
@@ -538,7 +553,10 @@ def test_wire_escape_band_resolves_to_protocol_error(
 
     # Protocol-level error, not a success-shaped result: a success would
     # have been a RETURNED CallToolResult — unreachable behind the raise.
-    assert seen["code"] == 0, seen  # stdio/memory v1-compat pin (see section note)
+    # The CODE is asserted informationally: the SDK dispatcher pins code=0
+    # for v1 compat (its own TODO L58 plans INTERNAL_ERROR), so the pin
+    # tolerates both spellings instead of pinning an SDK accident.
+    assert seen["code"] in (0, -32603), seen
     # CWE-209: the wire message is the bare exception text — exact
     # equality: no traceback, no paths, no extra decoration from our layer.
     assert seen["message"] == _ESCAPE_SENTINEL, seen

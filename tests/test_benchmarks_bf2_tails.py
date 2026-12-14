@@ -7,10 +7,12 @@
   search and the leg silently degrades to FTS-only (measured,
   honest-looking, wrong). The test pins the CORRECT behaviour: distinct
   roots, distinct database files, and no cross-dim contamination.
-* **pyproject floor guard** (F1 #205): the `mcp[cli]>=2.0,<3.0` floor
-  from the #185 SDK-2.x port must not silently regress to `>=1.0` — a
-  pip consumer could resolve an SDK that no longer matches the code.
-  A 5-line guard parses pyproject and reddens on the floor's removal.
+* **pyproject floor guard** (F1 #205): the `mcp>=2.2,<3.0` floor
+  (amended 2026-12-14 by the owner's directive — 2.0/2.1 carry five CVEs
+  fixed in 2.2.0) from the #185 SDK-2.x port must not silently regress
+  below 2.2 — a pip consumer could resolve an SDK that no longer matches
+  the code. The guard parses pyproject properly (packaging) and also
+  pins the floor leg's script pin to the same minimum.
 """
 
 from __future__ import annotations
@@ -128,9 +130,13 @@ class TestS1mRootIsolation:
 
 
 class TestPyprojectMcpFloor:
-    """`mcp[cli]>=2.0,<3.0` — a floor rollback must fail this test."""
+    """`mcp>=2.2,<3.0` (ADR-0055 amendment, 2026-12-14) — a rollback below
+    2.2 or a dropped cap must fail this test."""
 
     def test_mcp_dependency_floor_and_cap(self) -> None:
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
         pyproject = ROOT / "pyproject.toml"
         assert pyproject.is_file(), "pyproject.toml missing at repo root"
         text = pyproject.read_text(encoding="utf-8")
@@ -142,18 +148,55 @@ class TestPyprojectMcpFloor:
             or line.strip().startswith('"mcp=')
         ]
         assert mcp_lines, "the mcp dependency line vanished from pyproject.toml"
-        spec = mcp_lines[0]
+        # Parse as a Requirement and compare specifiers properly — a plain
+        # substring assert misfires on a legitimate floor bump (">=2.3"
+        # does not contain ">=2.2") and reads a revert-inviting message.
+        req = Requirement(mcp_lines[0].strip().strip(",").strip('"'))
+        assert req.name == "mcp", mcp_lines[0]
         # Floor amended 2026-12-14 (owner directive): >=2.2 — the earliest
         # version with the five 2.0.0/2.1.x CVEs fixed (an advisory with an
         # available fix is never ignored). 2.x itself remains the port's
         # API floor (#185 constructor API; 1.x cannot run it).
-        assert ">=2.2" in spec, (
-            f"mcp floor regressed below 2.2 ({spec}) — the amended floor "
-            "(ADR-0055 amendment) keeps the five CVEs of mcp 2.0.0/2.1.x "
-            "out; the SDK-2.x port (#185) speaks the 2.x constructor API, "
-            "1.x cannot run it"
+        assert req.specifier.contains(Version("2.2.0"), prereleases=True), (
+            f"mcp floor regressed below 2.2 ({mcp_lines[0]}) — the amended "
+            "floor (ADR-0055 amendment) keeps the five CVEs of mcp "
+            "2.0.0/2.1.x out; the SDK-2.x port (#185) speaks the 2.x "
+            "constructor API, 1.x cannot run it"
         )
-        assert "<3.0" in spec, (
-            f"mcp upper bound missing ({spec}) — the <3.0 cap protects "
-            "against unvetted SDK 3.x removals"
+        assert not req.specifier.contains(Version("3.0.0"), prereleases=True), (
+            f"mcp upper bound missing ({mcp_lines[0]}) — the <3.0 cap "
+            "protects against unvetted SDK 3.x removals"
+        )
+        # The floor leg must prove the SAME floor: parse FLOOR_MCP_VERSION
+        # from scripts/ci-floor.sh and require the pyproject floor's
+        # minimum to be installable there (cascade DES-4/QA-4: a forgotten
+        # script edit must not leave the leg proving a stale floor).
+        floor_script = ROOT / "scripts" / "ci-floor.sh"
+        assert floor_script.is_file(), "scripts/ci-floor.sh missing"
+        floor_pin: str | None = None
+        for line in floor_script.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("FLOOR_MCP_VERSION="):
+                floor_pin = stripped.split("=", 1)[1].strip().strip('"')
+                break
+        assert floor_pin is not None, (
+            "FLOOR_MCP_VERSION vanished from scripts/ci-floor.sh — the "
+            "floor leg no longer names its pin"
+        )
+        floor_version = Version(floor_pin)
+        assert req.specifier.contains(floor_version, prereleases=True), (
+            f"the floor leg's pin mcp=={floor_pin} is outside the declared "
+            f"pyproject floor {req.specifier} — one of them is stale"
+        )
+        # And it must be the floor's MINIMUM: the leg proves the floor
+        # itself, not some convenient newer point. The ">=X" clause of the
+        # specifier IS that minimum.
+        lower_bounds = [
+            Version(str(s.version)) for s in req.specifier if s.operator in (">=", "==")
+        ]
+        assert lower_bounds, f"no >= clause in the mcp specifier: {req.specifier}"
+        assert Version(str(min(lower_bounds))) == floor_version, (
+            f"FLOOR_MCP_VERSION={floor_pin} is not the declared floor's "
+            f"minimum ({min(lower_bounds)}) — the leg must prove the floor "
+            "itself; bump the script pin together with pyproject"
         )

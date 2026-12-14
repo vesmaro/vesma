@@ -269,6 +269,28 @@ class TestMcpHttpContracts:
         assert result["serverInfo"]["version"]
         assert result["protocolVersion"] in _HANDSHAKE_PROTOCOL_VERSIONS
 
+    def test_unknown_tool_is_semantic_error_over_http(self, client: McpHarness) -> None:
+        """tools/call of a nonexistent tool over HTTP → isError=true (ADR-0055 W2).
+
+        The stdio/memory probe pins the mapping; this pin closes the same
+        contract on the STREAMABLE HTTP leg (cascade QA-1): a regression
+        that survives unit probes but breaks after HTTP CallToolResult
+        serialization turns red here.
+        """
+        resp = _post(
+            client,
+            client.issue_token(),
+            _rpc(
+                "tools/call",
+                {"name": "vesma_nonexistent_http_probe", "arguments": {"a": 1}},
+            ),
+        )
+        assert resp.status_code == 200
+        result = resp.json()["result"]
+        assert result["isError"] is True, result
+        body = result["content"][0]["text"]
+        assert body == "❌ Unknown tool: vesma_nonexistent_http_probe", body
+
     def test_tools_list_returns_canonical_set(self, client: McpHarness) -> None:
         resp = _post(client, client.issue_token(), _rpc("tools/list", {}))
         assert resp.status_code == 200
