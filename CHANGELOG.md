@@ -5,6 +5,12 @@ All notable changes to Vesma (formerly Mnemos).
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The release train departs only with green CI: `scripts/pypi-publish.sh --publish` now gates on a completed, successful CI run on the release commit** (card b89130a5, owner directive 2026-12-14) (`scripts/pypi-publish.sh` the `ci_gate()` gate — HEAD sha + owner/repo from `git remote get-url origin`, `GET /actions/runs?head_sha=` for the project's CI workflow (`.github/workflows/ci.yml`, event `push`), token `GHCR_TOKEN`→`GITHUB_TOKEN`→`GH_TOKEN`; red / in-flight / no-run / API failure / missing token all refuse the upload fail-closed, NO bypass flag; gate runs right after the tag checks, before any upload or image work — in check/dry-run mode the same logic prints an informational line; docs `docs/{en,ru}/dev/release-pipeline.md`, `docs/{en,ru}/admin/runbooks/pypi-publish.md`, `docs/{en,ru}/admin/runbooks/ci-cd.md`, `AGENTS.md` train rule; tests `tests/test_pypi_publish_ci_gate.py` 16 pins with a fake curl + the structural before-first-upload pin) — this replaces the 2026-10-06 precedent "a train may ride main with in-flight red gates" (6.19.1/6.20.0 rode main on red CI); coverage on main measured at 89% (run 49187373639, three green legs).
+
 ## [6.21.0] — 2026-12-14
 
 ### Added

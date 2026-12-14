@@ -276,7 +276,10 @@ python -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml'))"
   (#117) и не срабатывает — рабочий поезд релиза локальный:
   `scripts/pypi-publish.sh --publish` с обязательной image-фазой
   (`scripts/image-publish.sh`; см. [`pypi-publish.md`](pypi-publish.md),
-  «Container image»), а `scripts/local-release.sh` — устаревший fallback.
+  «Container image») и, с директивы владельца 14.12.2026, с CI-воротами —
+  поезд отправляется только при завершённом успешном прогоне CI на релизном
+  коммите (обхода нет; см. [`pypi-publish.md`](pypi-publish.md), «Гейты»,
+  G5), а `scripts/local-release.sh` — устаревший fallback.
   Использование контейнеров — в
   [`container-deployment.md`](container-deployment.md).
 - **Self-hosted runner** — не нужен в текущем масштабе. GitHub-hosted

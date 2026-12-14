@@ -136,6 +136,187 @@ print_summary() {
   echo "✅ Complete — $skipped skipped, $warned warned."; exit 0
 }
 
+# --- CI gate (owner directive 2026-12-14, card b89130a5) ----------------------
+# A release train departs ONLY with green CI on the release commit. In
+# --publish mode this is a HARD gate: without a completed, successful CI run
+# on HEAD (workflow .github/workflows/ci.yml, event push) the upload is
+# refused — red, in-flight, or missing runs all stop the train, and so does
+# an unreachable API, a bad response, or a missing token (fail closed).
+# NO bypass flag exists. Replaces the 2026-10-06 precedent "a train may ride
+# main with in-flight red gates" (owner decision recorded 2026-12-14).
+# In check/dry-run mode the same logic prints an informational line only.
+
+ci_gate() {
+  # usage: ci_gate publish  (hard gate, non-zero on refusal)
+  #        ci_gate info     (informational, never fails)
+  local mode="$1"
+  local sha="" repo="" remote_url="" token="" runs_file="" http_code="" verdict="" detail=""
+  sha="$(git rev-parse HEAD 2>/dev/null)" || sha=""
+  if [[ -z "$sha" ]]; then
+    if [[ "$mode" == "publish" ]]; then
+      echo "ERROR [CI gate]: cannot resolve HEAD sha via git — publishing is REFUSED (fail closed)." >&2
+      return 1
+    fi
+    echo "⚠ [CI gate info]: cannot resolve HEAD sha via git — CI status unknown"
+    return 0
+  fi
+
+  remote_url="$(git remote get-url origin 2>/dev/null)" || remote_url=""
+  # git@github.com:owner/repo.git  |  https://github.com/owner/repo.git
+  if [[ "$remote_url" =~ ^git@([^:]+):([^/]+)/(.+)$ ]]; then
+    repo="${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+  elif [[ "$remote_url" =~ ^https://[^/]+/([^/]+)/(.+)$ ]]; then
+    repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+  else
+    repo=""
+  fi
+  repo="${repo%.git}"
+  if [[ -z "$repo" ]]; then
+    if [[ "$mode" == "publish" ]]; then
+      echo "ERROR [CI gate]: cannot determine owner/repo from 'git remote get-url origin' (got: ${remote_url:-<none>}) — publishing is REFUSED (fail closed)." >&2
+      return 1
+    fi
+    echo "⚠ [CI gate info]: cannot determine owner/repo — CI status unknown"
+    return 0
+  fi
+
+  token="${GHCR_TOKEN:-}"
+  if [[ -z "$token" ]]; then token="${GITHUB_TOKEN:-}"; fi
+  if [[ -z "$token" ]]; then token="${GH_TOKEN:-}"; fi
+  if [[ -z "$token" && "$mode" == "publish" ]]; then
+    echo "ERROR [CI gate]: no GitHub token in GHCR_TOKEN / GITHUB_TOKEN / GH_TOKEN — cannot verify CI on the release commit; publishing is REFUSED (fail closed)." >&2
+    return 1
+  fi
+  if [[ -z "$token" ]]; then
+    echo "⚠ [CI gate info]: no GitHub token — CI status unknown (--publish would refuse here)"
+    return 0
+  fi
+
+  if ! command -v curl >/dev/null 2>&1; then
+    if [[ "$mode" == "publish" ]]; then
+      echo "ERROR [CI gate]: curl not found — cannot verify CI on the release commit; publishing is REFUSED (fail closed)." >&2
+      return 1
+    fi
+    echo "⚠ [CI gate info]: curl not found — CI status unknown"
+    return 0
+  fi
+
+  runs_file="$(mktemp "${TMPDIR:-/tmp}/vesma-ci-gate.XXXXXX")" || runs_file=""
+  if [[ -z "$runs_file" ]]; then
+    if [[ "$mode" == "publish" ]]; then
+      echo "ERROR [CI gate]: mktemp failed — cannot query the CI state; publishing is REFUSED (fail closed)." >&2
+      return 1
+    fi
+    echo "⚠ [CI gate info]: mktemp failed — CI status unknown"
+    return 0
+  fi
+
+  http_code="$(curl -sS -o "$runs_file" -w '%{http_code}' -m 30 \
+    -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$repo/actions/runs?head_sha=$sha&per_page=30")" || http_code="000"
+  if [[ "$http_code" != "200" ]]; then
+    rm -f -- "$runs_file"
+    if [[ "$mode" == "publish" ]]; then
+      echo "ERROR [CI gate]: GitHub API request failed (HTTP $http_code) — cannot verify CI on $repo@${sha:0:12}; publishing is REFUSED (fail closed)." >&2
+      return 1
+    fi
+    echo "⚠ [CI gate info]: GitHub API request failed (HTTP $http_code) — CI status unknown"
+    return 0
+  fi
+
+  verdict="$(CI_RUNS_FILE="$runs_file" python3 - <<'PYEOF'
+import json
+import os
+
+try:
+    with open(os.environ["CI_RUNS_FILE"], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception as exc:
+    print("APIERR")
+    print(f"could not read/parse the GitHub API response: {exc}")
+    raise SystemExit(0)
+
+runs = [
+    r
+    for r in data.get("workflow_runs", [])
+    if r.get("path") == ".github/workflows/ci.yml" and r.get("event") == "push"
+]
+if not runs:
+    print("NONE")
+    print("no CI runs found for this commit")
+    raise SystemExit(0)
+
+green = [r for r in runs if r.get("status") == "completed" and r.get("conclusion") == "success"]
+if green:
+    print("PASS")
+    print(f"run {green[0].get('id')}, event {green[0].get('event')}")
+    raise SystemExit(0)
+
+running = [r for r in runs if r.get("status") != "completed"]
+if running:
+    print("RUNNING")
+    print(f"run {running[0].get('id')}, status {running[0].get('status')}")
+    raise SystemExit(0)
+
+print("RED")
+kinds = ", ".join(sorted({str(r.get("conclusion")) for r in runs}))
+print(f"all {len(runs)} CI run(s) finished non-success: {kinds}")
+PYEOF
+)" || verdict=""
+  rm -f -- "$runs_file"
+  detail="${verdict#*$'\n'}"
+  verdict="${verdict%%$'\n'*}"
+
+  if [[ -z "$verdict" ]]; then
+    if [[ "$mode" == "publish" ]]; then
+      echo "ERROR [CI gate]: could not run the response parser — publishing is REFUSED (fail closed)." >&2
+      return 1
+    fi
+    echo "⚠ [CI gate info]: could not run the response parser — CI status unknown"
+    return 0
+  fi
+
+  case "$verdict" in
+    PASS)
+      if [[ "$mode" == "publish" ]]; then
+        echo "✓ [CI gate]: CI on $repo@${sha:0:12} is GREEN ($detail) — release gate satisfied."
+      else
+        echo "→ [CI gate info]: CI on $repo@${sha:0:12} is GREEN ($detail)"
+      fi
+      return 0
+      ;;
+    RUNNING)
+      if [[ "$mode" == "publish" ]]; then
+        echo "ERROR [CI gate]: CI on $repo@${sha:0:12} is STILL IN FLIGHT ($detail) — wait for it to finish before publishing." >&2
+        return 1
+      fi
+      echo "⚠ [CI gate info]: CI on $repo@${sha:0:12} is STILL IN FLIGHT ($detail)"
+      ;;
+    RED)
+      if [[ "$mode" == "publish" ]]; then
+        echo "ERROR [CI gate]: CI on $repo@${sha:0:12} is RED ($detail) — fix and push; the release train departs only with green CI." >&2
+        return 1
+      fi
+      echo "⚠ [CI gate info]: CI on $repo@${sha:0:12} is RED ($detail)"
+      ;;
+    NONE)
+      if [[ "$mode" == "publish" ]]; then
+        echo "ERROR [CI gate]: NO CI run on commit ${sha:0:12} (workflow .github/workflows/ci.yml, event push) — push and wait for CI before publishing." >&2
+        return 1
+      fi
+      echo "⚠ [CI gate info]: NO CI run on commit ${sha:0:12} (workflow .github/workflows/ci.yml, event push)"
+      ;;
+    *)
+      if [[ "$mode" == "publish" ]]; then
+        echo "ERROR [CI gate]: $detail — publishing is REFUSED (fail closed)." >&2
+        return 1
+      fi
+      echo "⚠ [CI gate info]: $detail"
+      ;;
+  esac
+  return 0
+}
+
 # --- pyproject.toml name-substitution safety net -----------------------------
 # The mirror dist is built by rewriting the [project] name in
 # pyproject.toml. The restore is guaranteed: a backup plus EXIT/INT/TERM
@@ -240,6 +421,31 @@ if $ON_TAG && [[ "$TAGV" != "$PYV" ]]; then
   else echo "⚠ [G2 warning]: tag $TAG != pyproject $PYV"; fi
 fi
 
+# G5 — CI gate (owner directive 2026-12-14, card b89130a5): the release
+# train departs ONLY with green CI on the release commit. Hard gate in
+# --publish (fail closed: red, in-flight, no-run, API failure, bad response
+# or missing token all refuse the upload); informational line in check/
+# dry-run mode. NO bypass flag.
+if $PUBLISH; then
+  IDX=$((IDX+1))
+  echo ""
+  echo "=== [$IDX/$TOTAL] CI gate (release departs ONLY with green CI on HEAD) ==="
+  if $DRY_RUN; then
+    echo "→ DRY-RUN: ci_gate — GET https://api.github.com/repos/<owner>/<repo>/actions/runs?head_sha=$(git rev-parse --short HEAD 2>/dev/null || echo HEAD)"
+    record "CI gate" "SKIP"
+  elif ci_gate publish; then
+    record "CI gate" "PASS"
+  else
+    record "CI gate" "FAIL"; print_summary
+  fi
+else
+  if $DRY_RUN; then
+    echo "→ DRY-RUN: CI gate (informational) — GET .../actions/runs?head_sha=$(git rev-parse --short HEAD 2>/dev/null || echo HEAD)"
+  else
+    ci_gate info || true
+  fi
+fi
+
 # steps: changelog preflight -> image [preflight (+ build+smoke in --publish)]
 #        -> per dist [G0 -> build -> G3 -> twine check -> G4 metadata smoke ->
 #        [full smoke] -> [upload]] -> [image push+verify in --publish]
@@ -250,6 +456,9 @@ if $PUBLISH; then TOTAL=$((TOTAL+ND)); fi
 # image phase rows: check mode = 1 (preflight); --publish = 3 (preflight,
 # build+smoke, push+verify — the phase is unconditional, there is no skip)
 if $PUBLISH; then TOTAL=$((TOTAL+3)); else TOTAL=$((TOTAL+1)); fi
+# CI gate row: hard gate in --publish, informational line otherwise
+# (owner directive 2026-12-14 — card b89130a5)
+if $PUBLISH; then TOTAL=$((TOTAL+1)); fi
 IDX=0
 
 # --- image phase (MANDATORY in --publish — owner directive 2026-10-05,

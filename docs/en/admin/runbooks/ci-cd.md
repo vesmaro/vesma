@@ -287,7 +287,10 @@ still parses and the steps still pass.
   workflow is billing-locked (#117) and does not fire — the operative
   release train is the local one: `scripts/pypi-publish.sh --publish`
   with its mandatory image phase (`scripts/image-publish.sh`; see
-  [`pypi-publish.md`](pypi-publish.md), "Container image"), while
+  [`pypi-publish.md`](pypi-publish.md), "Container image"), and, since the
+  owner directive 2026-12-14, its CI gate — the train departs only with a
+  completed, successful CI run on the release commit (no bypass; see
+  [`pypi-publish.md`](pypi-publish.md), "Gates", G5), while
   `scripts/local-release.sh` is the deprecated fallback.
   Container use is covered by [`container-deployment.md`](container-deployment.md).
 - **Self-hosted runner** — not needed at this scale. GitHub-hosted

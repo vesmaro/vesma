@@ -94,7 +94,7 @@ name would mean a new, parallel project.
 | default (check) | CL changelog preflight + G0–G4 gates, wheel/sdist build, `twine check`, offline metadata smoke — for EVERY candidate dist |
 | `--dists "a b"` | restrict the candidate dist list (default: `vesma vesma-memory-server`; env override `CANDIDATE_DISTS`) |
 | `--full-smoke` | additionally installs each wheel WITH deps into a throwaway venv, runs `vesma --version` (needs pypi.org) |
-| `--publish` | image preflight + build + smoke, then `twine upload` per dist, then image push + anonymous verify (release tag, PyPI credentials AND `GHCR_TOKEN` required; NO image skip path) |
+| `--publish` | CI gate + image preflight + build + smoke, then `twine upload` per dist, then image push + anonymous verify (green CI on the release commit, release tag, PyPI credentials AND `GHCR_TOKEN` required; NO image skip path, NO CI bypass) |
 | `--publish --full-smoke` | recommended pre-upload combination |
 | `--i-own-name` | required to upload when the PyPI project already exists (updates of our own project only) |
 | `--reuse-dist` | skip the build when `dist/<name>/` already holds matching artifacts |
@@ -123,10 +123,21 @@ entry points — only the distribution name differs.
 | G2 | tag version == `pyproject.toml` version (once) | `--publish` mode |
 | G3 | wheel + sdist filename versions == `pyproject.toml` version (per dist) | `--publish` mode |
 | G4 | smoke-installed package version == `pyproject.toml` version (per dist) | always (artifact proof) |
+| G5 | CI gate: a completed, successful CI run exists on HEAD (workflow `.github/workflows/ci.yml`, event `push`); red, in-flight, or no run — and API failure or missing token — refuse (fail closed); NO bypass flag | `--publish` mode |
 
 G4 verifies the post-rebrand wheel layout: it checks the installed
 `vesma` package resources (`integrations/`, `scripts/`), not the
 deprecated `vesma` shim.
+
+G5 (owner directive 2026-12-14) is the green-CI release gate: the train
+departs ONLY with green CI on the release commit. The gate resolves the
+token from `GHCR_TOKEN` → `GITHUB_TOKEN` → `GH_TOKEN` and queries
+`GET /repos/<owner>/<repo>/actions/runs?head_sha=<HEAD>` for the project's
+CI workflow runs on that exact commit; a re-run keeps `event: push` and its
+verdict counts. The gate runs right after the tag checks and BEFORE any
+upload or image work; in check/dry-run mode the same logic prints an
+informational line instead of gating (covered by
+`tests/test_pypi_publish_ci_gate.py`).
 
 G0 stays as a hard safety net now that the projects are live: a rebuild of
 an already-published version fails cleanly BEFORE any upload attempt
