@@ -183,6 +183,13 @@ vesma integration setup --target all               # все обнаруженн
 | `zcode` | `~/.zcode/skills/<имя>/SKILL.md` | `~/.zcode/cli/config.json` → `mcp.servers` (JSON-слияние, остальные серверы сохраняются) |
 | `agents` | `~/.agents/skills/<имя>/SKILL.md` | `~/.agents/mcp.json` → ключ `mcpServers` верхнего уровня |
 
+> **Носитель-плагин (6.21.0+):** когда установлен плагин vesma из хаба
+> `Korrnals/agent-plugins`, он и есть носитель скиллов для этих таргетов —
+> `setup`/`update` пропускают плоские копии и снимают прежде
+> проштампованные (только штампованные; ваши файлы не трогаются), а
+> `verify` показывает поверхность как принадлежащую носителю. Удаление
+> по-прежнему снимает штампованные плоские копии.
+
 Цель `agents` работает в **любом харнессе**, читающем стандартные
 расположения AGENTS.md (ZCode, Claude Code, Codex, Cursor, …) — одна
 установка на все инструменты. Слияние MCP аддитивное: существующие серверы,
@@ -269,7 +276,7 @@ vesma integration setup --target zcode \
 | `generic-copilot` | — | — | — | `~/.config/Code/User/prompts/` |
 | `cursor` | `~/.cursor/rules/` | — | — | MCP в `~/.cursor/mcp.json` |
 | `hermes` | `~/.hermes/skills/` | `~/.hermes/skills/` (+ плагин в `~/.hermes/plugins/vesma/`) | — | — |
-| `zcode` | — | `~/.zcode/skills/<имя>/SKILL.md` | `~/.zcode/agents/<имя>.md` | MCP в `~/.zcode/cli/config.json` |
+| `zcode` | — | `~/.zcode/skills/<имя>/SKILL.md` | `~/.zcode/agents/<имя>.md` | MCP в `~/.zcode/cli/config.json` | *(скиллы: при установленном плагине хаба поверхность принадлежит носителю — см. ноту выше)*
 | `agents` | — | `~/.agents/skills/<имя>/SKILL.md` | — | MCP в `~/.agents/mcp.json` |
 | `claude-code` | always-on блок в `~/.claude/CLAUDE.md` | — | — | MCP в `~/.claude.json` |
 | `codex` | always-on блок в `~/.codex/AGENTS.md` | — | — | MCP в `~/.codex/config.toml` (TOML) |
