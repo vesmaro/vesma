@@ -1,46 +1,37 @@
 #!/usr/bin/env bash
-# MCP SDK floor leg (ADR-0055 W1) — the declared floor mcp>=2.0,<3.0 is a
-# lie unless the targeted MCP surface actually passes ON the floor itself.
+# MCP SDK floor leg (ADR-0055 W1, floor amended to 2.2 by the owner's
+# directive 2026-12-14): the declared floor mcp>=2.2,<3.0 is a lie unless
+# the targeted MCP surface actually passes ON the floor itself — and the
+# floor environment must audit CLEAN. The floor starts at 2.2.0 because
+# mcp 2.0.0/2.1.x carry five published CVEs (fixed in 2.2.0); an advisory
+# with an available fix is never ignored — the floor moves.
 #
 # One throwaway venv (.venv-floor, py3.12): the locked dependency set from
-# uv.lock, then a HARD downgrade to mcp==2.0.0 (the floor itself). A future
-# core dependency requiring mcp>=2.1 fails HERE — the resolver refusal is
+# uv.lock, then a HARD downgrade to mcp==2.2.0 (the floor itself). A future
+# core dependency requiring mcp>=2.3 fails HERE — the resolver refusal is
 # the contract's "floor became a lie" signal. Then the AST-targeted MCP
 # surface (test_mcp_sdk2_port + test_mcp_core_isolation +
 # test_mcp_http_endpoint; AST-targeted = the full equivalent while the
-# isolation guard is green) and a pip-audit of the floor profile.
+# isolation guard is green) and a pip-audit that must come back CLEAN.
+#
+# The shared advisory ignores of the LOCK profile (PYSEC-2026-4146, the
+# no-fixed-release pyjwt, #476; CVE-2026-45829, the stale chromadb flag)
+# live in the Makefile `security` target and the ci.yml verify job — NOT
+# here: the floor environment must be clean on its own.
 #
 # Synchronous Makefile entry: `make ci-floor`. CI runs exactly this target
 # (.github/workflows/ci.yml, job mcp-floor).
-#
-# The pip-audit ignore list MUST stay in sync with the Makefile `security`
-# target and the ci.yml verify job for the shared ignores; the floor-only
-# ignores are annotated per entry.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 FLOOR_VENV="${FLOOR_VENV:-.venv-floor}"
 FLOOR_PY="$FLOOR_VENV/bin/python"
-FLOOR_MCP_VERSION="2.0.0"
+FLOOR_MCP_VERSION="2.2.0"
 PYTEST_TARGETS=(
   tests/test_mcp_sdk2_port.py
   tests/test_mcp_core_isolation.py
   tests/test_mcp_http_endpoint.py
-)
-# Keep the two shared ignores in sync with the Makefile `security` target
-# and the ci.yml verify job. Floor-only ignores are annotated per entry.
-PIP_AUDIT_IGNORES=(
-  --ignore-vuln CVE-2026-45829  # chromadb left the runtime (NM-1c); kept for list sync
-  --ignore-vuln PYSEC-2026-4146  # pyjwt: no fixed release yet — #476
-  # The five CVEs published against mcp 2.0.0 itself (fixed in 2.2.0): the
-  # floor pin is a compatibility sentinel, production ships the lock 2.3.x
-  # where they are fixed. Drop these five ignores if the floor ever moves.
-  --ignore-vuln CVE-2026-59951
-  --ignore-vuln CVE-2026-116684
-  --ignore-vuln CVE-2026-116685
-  --ignore-vuln CVE-2026-116686
-  --ignore-vuln CVE-2026-115563
 )
 
 command -v uv >/dev/null 2>&1 || { echo "ci-floor: uv is required" >&2; exit 2; }
@@ -59,7 +50,7 @@ UV_PROJECT_ENVIRONMENT="$PWD/$FLOOR_VENV" uv sync --extra dev
 
 echo "ci-floor: pinning the floor itself (mcp==$FLOOR_MCP_VERSION)"
 # A resolver refusal on this line is the CONTRACTED signal that the floor
-# became a lie (a core dependency now requires mcp>=2.1) — fail the leg loudly.
+# became a lie (a core dependency now requires mcp>=2.3) — fail the leg loudly.
 uv pip install --python "$FLOOR_PY" "mcp==$FLOOR_MCP_VERSION"
 
 # Fail-loud version guard: the leg only proves anything ON the floor.
@@ -73,7 +64,10 @@ echo "ci-floor: mcp==$installed confirmed"
 echo "ci-floor: targeted MCP suite on the floor"
 "$FLOOR_PY" -m pytest "${PYTEST_TARGETS[@]}" -q --tb=short
 
-echo "ci-floor: pip-audit on the full floor profile"
-"$FLOOR_VENV/bin/pip-audit" "${PIP_AUDIT_IGNORES[@]}"
+echo "ci-floor: pip-audit on the floor profile — must be CLEAN"
+# No ignore flags here, by contract: an advisory with an available fix is
+# never ignored (owner directive 2026-12-14) — the floor moves instead. The
+# no-fix pyjwt ignore of the LOCK profile lives in `make security`/ci.yml.
+"$FLOOR_VENV/bin/pip-audit"
 
-echo "ci-floor: GREEN (mcp==$FLOOR_MCP_VERSION, targeted suite + audit)"
+echo "ci-floor: GREEN (mcp==$FLOOR_MCP_VERSION, targeted suite + clean audit)"

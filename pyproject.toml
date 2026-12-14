@@ -42,7 +42,7 @@ dependencies = [
     # (typer + python-dotenv were already core). Import isolation: the SDK is
     # imported ONLY by vesma.mcp_server via the CLI subcommand handler
     # (guard test test_mcp_core_isolation).
-    "mcp>=2.0,<3.0",
+    "mcp>=2.2,<3.0",
     # Project code graph (ADR-0032, owner decision 2026-09-28 «graphs on by
     # default»): ecosystem components build on the graphs, so the parser
     # stack is CORE, not an extra — a default-enabled flag over a missing

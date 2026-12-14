@@ -279,7 +279,7 @@ def _check_mcp_transport() -> CheckResult:
             "MCP transport",
             CheckStatus.FAIL,
             f"MCP transport broken: {exc}; reinstall the package "
-            "(pip install --force-reinstall vesma) — mcp>=2.0,<3.0 is a "
+            "(pip install --force-reinstall vesma) — mcp>=2.2,<3.0 is a "
             "core dependency since 4.1.0",
         )
     except AttributeError as exc:
@@ -288,7 +288,7 @@ def _check_mcp_transport() -> CheckResult:
             "MCP transport",
             CheckStatus.FAIL,
             f"MCP transport broken: {exc!r} — the installed mcp SDK version "
-            "does not match vesma.mcp_server (expects mcp>=2.0,<3.0); "
+            "does not match vesma.mcp_server (expects mcp>=2.2,<3.0); "
             "reinstall the package (pip install --force-reinstall vesma) "
             "or fix the installed mcp SDK version",
         )
@@ -297,7 +297,7 @@ def _check_mcp_transport() -> CheckResult:
             "MCP transport",
             CheckStatus.FAIL,
             f"MCP transport broken: unexpected {type(exc).__name__}: {exc}; "
-            "reinstall vesma (mcp>=2.0,<3.0 is core since 4.1.0)",
+            "reinstall vesma (mcp>=2.2,<3.0 is core since 4.1.0)",
         )
 
 

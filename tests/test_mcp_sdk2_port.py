@@ -145,7 +145,7 @@ def test_check_mcp_transport_broken_import_is_loud_fail(
     assert "reinstall" in result.detail and "force-reinstall vesma" in result.detail, (
         "must name the reinstall remediation"
     )
-    assert "mcp>=2.0,<3.0" in result.detail, "must name the SDK floor/cap"
+    assert "mcp>=2.2,<3.0" in result.detail, "must name the SDK floor/cap"
 
 
 def test_check_mcp_transport_attribute_error_is_loud_fail(
@@ -158,7 +158,7 @@ def test_check_mcp_transport_attribute_error_is_loud_fail(
     result = _check_mcp_transport()
     assert result.status == CheckStatus.FAIL, result.detail
     assert result.detail.startswith("MCP transport broken:")
-    assert "mcp>=2.0,<3.0" in result.detail
+    assert "mcp>=2.2,<3.0" in result.detail
 
 
 def test_check_mcp_transport_unexpected_error_still_fails(
