@@ -153,6 +153,33 @@ harness-side runner budget — keep it ABOVE each script's internal deadline
 (10 s for the wrapper; 5 s HTTP for the sender) so the script's own
 fail-open answer always wins the race.
 
+## The compaction probe (card 657b3bd0 PoC — operator opt-in)
+
+`vesma-sessionstart-compact.py` is the compaction bridge's evidence
+step: the zcode hook surface has NO compaction event, but SessionStart
+hooks DO run with `source="compact"` after a compaction. The probe
+appends ONE JSONL row per firing to
+`$XDG_RUNTIME_DIR/vesma-compaction/probe.jsonl`
+(`VESMA_COMPACTION_PROBE_LEDGER_DIR` overrides): the payload's key
+NAMES, safe ids (source/session/cwd), and the transcript file's
+existence/size/mtime — never payload values, never content, nothing is
+sent anywhere. After one real compaction the ledger answers whether the
+in-repo bridge is possible (the recovered window is POSTed to
+`POST /context/rewrite`, the ADR-0018 REST twin) or a harness-side
+PreCompact hook is required (cross-project — the owner's call).
+
+Activate (opt-in, same manual-fragment precedent):
+
+```json
+"SessionStart": [{ "matcher": "compact", "hooks": [{ "type": "command",
+  "command": "python3 -I <stable-path>/vesma-sessionstart-compact.py", "timeout": 5 }] }]
+```
+
+Verify: after a real compaction the ledger carries a row with
+`"event": "sessionstart-compact"`; the transcript object tells whether
+the pre-compaction content is reachable. Fail-open: the script exits 0
+on every error path and never blocks a session start.
+
 ## Verify the channel
 
 ```sh

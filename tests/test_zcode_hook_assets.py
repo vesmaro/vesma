@@ -894,3 +894,78 @@ class TestSenderProjectSlugNormalization:
         )
         assert sender.resolve_project({}) is None
         assert sender.resolve_project({"cwd": ""}) is None
+
+
+# ── the compaction probe (card 657b3bd0 PoC, wave N4) ────────────────────────
+
+
+compact_probe = _load_module("vesma-sessionstart-compact.py", "n4_sessionstart_compact_probe")
+
+
+class TestSessionStartCompactProbe:
+    """The PoC probe pins: source-gating (compact only), the ledger row
+    shape (key NAMES + safe ids + transcript metadata, never payload
+    VALUES), and the fail-open contract."""
+
+    def _run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        payload: dict[str, Any],
+        ledger_dir: Path,
+        stdin_text: str | None = None,
+    ) -> int:
+        monkeypatch.setenv("VESMA_COMPACTION_PROBE_LEDGER_DIR", str(ledger_dir))
+        monkeypatch.setattr("sys.stdin", io.StringIO(stdin_text or json.dumps(payload)))
+        return compact_probe.main()
+
+    def test_compact_source_writes_one_row(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        transcript = tmp_path / "transcript.jsonl"
+        transcript.write_text('{"role": "user"}\n', encoding="utf-8")
+        payload = {
+            "hook_event_name": "SessionStart",
+            "source": "compact",
+            "session_id": "sess-abc",
+            "cwd": str(tmp_path),
+            "transcript_path": str(transcript),
+            "secret_value": "AKIAIOSFODNN7EXAMPLE",
+        }
+        ledger = tmp_path / "ledger"
+        rc = self._run(monkeypatch, payload, ledger)
+        assert rc == 0
+        rows = (compact_probe.ledger_path()).read_text(encoding="utf-8").splitlines()
+        assert len(rows) == 1
+        row = json.loads(rows[0])
+        assert row["event"] == "sessionstart-compact"
+        assert row["source"] == "compact"
+        assert row["session_id"] == "sess-abc"
+        assert "secret_value" in row["payload_keys"]  # the NAME rides
+        assert "AKIAIOSFODNN7EXAMPLE" not in rows[0]  # the VALUE never does
+        assert row["transcript"]["exists"] is True
+        assert row["transcript"]["bytes"] > 0
+
+    def test_plain_session_start_is_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ledger = tmp_path / "ledger"
+        payload = {"hook_event_name": "SessionStart", "source": "startup"}
+        rc = self._run(monkeypatch, payload, ledger)
+        assert rc == 0
+        assert not compact_probe.ledger_path().exists()
+
+    def test_broken_stdin_fails_open(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        ledger = tmp_path / "ledger"
+        rc = self._run(monkeypatch, {}, ledger, stdin_text="not-json-at-all")
+        assert rc == 0  # fail-open
+        # a broken payload has no compact source — nothing written
+        assert not compact_probe.ledger_path().exists()
+
+    def test_transcript_absent_is_recorded_honestly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        payload = {"source": "compact", "session_id": "s1"}
+        ledger = tmp_path / "ledger"
+        self._run(monkeypatch, payload, ledger)
+        row = json.loads(compact_probe.ledger_path().read_text(encoding="utf-8").splitlines()[0])
+        assert row["transcript"] == {"path_present": False}

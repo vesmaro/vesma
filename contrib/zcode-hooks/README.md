@@ -11,6 +11,7 @@ procedure.
 |---|---|---|
 | `vesma-turn-usage-sender.py` | `Stop` | `POST /signals/turn-usage` — turn-usage money rows + shadow coverage (B2) |
 | `vesma-posttooluse-ccr.py` | `PostToolUse` | `POST /hooks/post_tool_call` — CCR compression, returns `additionalContext` (B1); plus `POST /signals/tool-calls` — the n-side counter chunk of the channel reconciliation (B1.3) |
+| `vesma-sessionstart-compact.py` | `SessionStart` (source `compact`) | tmpfs-ledger PROBE only (card 657b3bd0 PoC, operator opt-in) — records what the harness hands a compact hook and whether the pre-compaction transcript is reachable; NO content is sent. The bridge body (`POST /context/rewrite` with the recovered window) activates by evidence. |
 
 **Channel reconciliation (B1.3, ADR-0053 §Контролы B п.3).** The wrapper
 counts its OWN channel attempts per session (n) and the transport failures
@@ -27,6 +28,22 @@ client n against the server-processed m rows and writes a
 `codemode_channel` verdict row; `drift > max(3, 5% of n)` → a `drift`
 verdict + a WARNING in the core log. The kill switch stays MANUAL — the
 job never stops the hooks.
+
+**Compaction probe (card 657b3bd0 PoC, wave N4 — operator opt-in).**
+`vesma-sessionstart-compact.py` answers one question with evidence: what
+does the zcode harness hand a SessionStart hook when `source="compact"`,
+and is the pre-compaction transcript still reachable on disk afterwards?
+Each firing appends ONE JSONL row (payload key NAMES, safe ids, the
+transcript file's existence/size/mtime — never payload VALUES, never
+content) to `$XDG_RUNTIME_DIR/vesma-compaction/probe.jsonl`
+(`VESMA_COMPACTION_PROBE_LEDGER_DIR` overrides). Nothing is sent
+anywhere; the engine's `POST /context/rewrite` twin is the bridge's
+future sink, activated only after one real compaction proves the data
+is recoverable (else the fix is a harness-side PreCompact hook —
+cross-project, the owner's call). Wiring: a manual `SessionStart`
+entry in the user-config `hooks.events` (matcher `compact`, `python3
+-I`, timeout 5) — same manual-fragment precedent as the other two
+scripts; card 320a5e69 tracks moving the whole family into the plugin.
 
 Wiring, contracts, auth channel, env knobs, troubleshooting:
 
