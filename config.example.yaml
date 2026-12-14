@@ -173,6 +173,17 @@ code_graph:
   # The repo-map hard sub-budget in tokens (200-400 contract range,
   # default 300): body lines drop whole, never mid-line.
   repo_map_budget_tokens: 300
+  # Graph-tool palette (card 9b7f2772): the repo-map's sibling section —
+  # the project's cached tool set (CLI commands, MCP tools, Make
+  # targets, scripts, REST-route count) injected into assemble_context
+  # in its own hard token sub-budget. Index-driven: the manifest and
+  # MCP slices enter the graph at index time; the section reads the
+  # index only. Default OFF — flag-off keeps the assembly byte-
+  # identical; flip on after the live acceptance run.
+  tool_palette: false
+  # The tool-palette hard sub-budget in tokens (200-400 contract range,
+  # default 300): body lines drop whole, never mid-line.
+  tool_palette_budget_tokens: 300
   # Watch poll (vesma_watch_start / POST /watch/start): armed by default,
   # inert until an explicit registration; the master gate applies on top.
   watch: true

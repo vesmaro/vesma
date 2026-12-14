@@ -296,6 +296,7 @@ exclude = ["benchmarks", "training"]
 # carries them too.
 "contrib/zcode-hooks/vesma-posttooluse-ccr.py" = "vesma/_zcode_hooks/vesma-posttooluse-ccr.py"
 "contrib/zcode-hooks/vesma-turn-usage-sender.py" = "vesma/_zcode_hooks/vesma-turn-usage-sender.py"
+"contrib/zcode-hooks/vesma-sessionstart-compact.py" = "vesma/_zcode_hooks/vesma-sessionstart-compact.py"
 
 # The generated gRPC stubs are gitignored, so gitignore-based sdist
 # selection would drop them — and release wheels are built FROM the

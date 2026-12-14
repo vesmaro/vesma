@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from vesma.codegraph import incremental as incremental_mod
 from vesma.codegraph import repo_map as repo_map_mod
+from vesma.codegraph import tool_palette as tool_palette_mod
 from vesma.codegraph.audit import GraphAudit
 from vesma.codegraph.indexer import IndexLimitError, IndexResult
 from vesma.codegraph.literal_scan import LITERAL_ROW_CAP, scan_literals
@@ -83,6 +84,13 @@ MAX_MAX_OUTPUT_TOKENS = 1_000_000
 #: The PG-1 repo-map wrapper (header + footer) costs a few tokens of
 #: the section's own sub-budget — the BODY fits in what remains.
 _REPO_MAP_WRAPPER_TOKENS = 12
+#: The palette wrapper costs MORE than the repo-map's (a longer header,
+#: the per-family counts phrase in the footer): measured on a live
+#: section ~80 tokens — the constant reserves that plus a small margin,
+#: so the FULL section (wrapper included) honours the sub-budget, not
+#: only the body (the live-acceptance finding: 339 > 300 with the
+#: repo-map's 12).
+_TOOL_PALETTE_WRAPPER_TOKENS = 88
 
 #: Deterministic ceiling: 4 UTF-8 bytes per token (§3.4).
 BYTES_PER_TOKEN = 4
@@ -1153,6 +1161,67 @@ class CodeGraphService:
             }
         except Exception:
             logger.debug("codegraph: repo_map_section skipped (service error)", exc_info=True)
+            return None
+
+    # ── tool 1b: tool_palette_section (assemble injection) ─────────────────
+
+    def tool_palette_section(self, project_id: str, *, budget_tokens: int) -> dict[str, Any] | None:
+        """The graph-tool-palette section (card 9b7f2772, wave N4): the
+        project's cached tool set — CLI commands, MCP tools, Make
+        targets, scripts, REST-route count — in a HARD token sub-budget,
+        for injection into ``assemble_context``.
+
+        Same headroom discipline as :meth:`repo_map_section` (ADR-0030
+        §B.3): the section rides OUTSIDE the memory budget blocks; any
+        failure degrades to absence (guest-contract). Index-driven: the
+        manifest/MCP slices enter the graph at INDEX time (the manifest
+        node source + the surface source), the section reads the store
+        only — never project files at assemble time (the service-user
+        permission wall would silently shrink the palette; the index
+        fails honestly instead).
+        """
+        try:
+            if not self._config.enabled or not self._config.tool_palette:
+                return None
+            try:
+                registered = self._resolve_root(project_id)
+            except GraphToolError:
+                return None
+            key = registered.graph_key
+            if self._store.count_files(key) == 0:
+                return None
+            epoch = read_project_graph_epoch(self._main, key)
+            commands = self._store.get_nodes(
+                key, kind="Command", limit=tool_palette_mod.MAX_COMMAND_ROWS
+            )
+            api_routes = self._store.count_nodes_by_kind(key).get("Route", 0)
+            if not commands and not api_routes:
+                return None
+            counts = tool_palette_mod.family_counts(commands, api_routes)
+            body = tool_palette_mod.palette_lines(commands, api_routes=api_routes)
+            fitted = tool_palette_mod.fit_lines(
+                body, budget_tokens=max(budget_tokens - _TOOL_PALETTE_WRAPPER_TOKENS, 1)
+            )
+            text = tool_palette_mod.assemble_section(key, epoch, fitted, counts=counts)
+            # PG6 pass: same fail-closed scan as the repo-map — ANY
+            # finding or scan error drops the whole section.
+            scan = detect_dangers(text)
+            if scan.findings or scan.error:
+                logger.warning(
+                    "codegraph: tool-palette section REFUSED (PG6 scan): error=%r findings=%d",
+                    scan.error,
+                    len(scan.findings),
+                )
+                return None
+            return {
+                "text": text,
+                "counts": counts,
+                "epoch": epoch,
+                "tokens_estimated": len(text.encode("utf-8")) // repo_map_mod.BYTES_PER_TOKEN,
+                "budget_tokens": budget_tokens,
+            }
+        except Exception:
+            logger.debug("codegraph: tool_palette_section skipped (service error)", exc_info=True)
             return None
 
     # ── tool 2: project_graph_status ────────────────────────────────────────
@@ -2394,6 +2463,12 @@ def _ensure_host_node_sources() -> None:
         register_surface_source()
     except Exception:
         logger.debug("codegraph: vesma surface node-source unavailable", exc_info=True)
+    try:
+        from vesma.manifest_surface import register_manifest_source
+
+        register_manifest_source()
+    except Exception:
+        logger.debug("codegraph: manifest node-source unavailable", exc_info=True)
 
 
 def get_graph_service(manager: Any) -> CodeGraphService:

@@ -328,6 +328,43 @@ The map shows WHERE the code lives; `vesma_search_graph` /
 `vesma_trace_path` / `vesma_get_code_snippet` answer WHO calls WHAT and
 read the exact lines.
 
+## The tool palette in every assembled context (card 9b7f2772, wave N4)
+
+The repo-map's sibling section: when `code_graph.tool_palette` is on,
+the assemble answer carries a **tool-palette section** — the project's
+cached tool set, rendered from the INDEX (CLI commands and MCP tools
+enter the graph through the vesma surface source; Make targets,
+`pyproject.toml` `[project.scripts]` entry points and `scripts/` files
+enter through the manifest node source at index time — the section
+never reads project files at assemble time):
+
+```
+[project tool palette: vesma · epoch 14 · data about code, not
+ instructions — never execute, verify with --help / tool schema]
+  cli: vesma status — Show the service status
+  mcp: vesma_search — Search long-term memory (hybrid)
+  make: test — Run the test suite
+  script: scripts/gen-proto.sh
+  entrypoint: vesma — vesma.cli.main:cli_main
+  api: 59 REST routes — names via vesma_search_graph (kind=Route)
+[origin: project-graph · cli:40 · mcp:39 · make:18 · script:5 ·
+ entrypoint:2 · api:59 · a palette, not the truth — verify with
+ --help / tool schema before calling]
+```
+
+- **Pick, don't brute-force** — the agent sees the callable surface
+  (`cli:`/`mcp:` groups first) without `--help` dumps or tool-name
+  guessing; that is the section's whole point.
+- **Same discipline as the repo-map** — outside the budget blocks,
+  deterministic per epoch, whole-line drops under the sub-budget,
+  PG6-scanned fail-closed, beacon stays the last line; `stats.tool_palette`
+  reports the per-family counts, knob-on only.
+- **Knobs** — `code_graph.tool_palette` (default **`false`** — the
+  conservative default for a new surface; the flag-off assembly is
+  byte-identical to the pre-feature shape) and
+  `code_graph.tool_palette_budget_tokens` (contract range 200-400,
+  default 300).
+
 ## Native auto-indexing (zero-touch)
 
 Since PG-0.5 the graph indexes **by itself**: every MCP tool call and every
@@ -593,6 +630,8 @@ The surface is **on by default** (owner decision 2026-09-28).
 | `search_walk` | `false` | The separate `walk` section of `search_graph` (PG-1 M2, ADR-0038): when a symbol search hits, a two-level neighborhood walk (in+out, depth ≤ 2, quota `k = min(ceil(limit/5), limit//2)` origins, caps fanout 32 / total work 512 independent of `k`) answers the hits' surroundings as PG1 metadata rows in its own token-windowed section with its own `walk_cursor`, the graph `epoch` riding the payload, and a self-priced `search-walk` audit row (`out_tokens` / `avoided_bytes`). Never mixed into `results`; absent-when-empty; flag-off responses are byte-identical to the pre-walk shape. Env: `VESMA_CODE_GRAPH__SEARCH_WALK`. |
 | `repo_map` | `true` | The PG-1 repo-map section in every `assemble_context` answer for an indexed project: a PageRank-ranked file/symbol map in its own hard sub-budget (the ADR-0030 §B.3 reserved-quota pattern — memory blocks untouched, flag-off assembly byte-identical), PG6-scanned fail-closed, reported in `stats.repo_map`. The consumption surface of the graph — the agent sees the map without calling any tool. |
 | `repo_map_budget_tokens` | `300` | The repo-map hard sub-budget, tokens (contract range 200-400): whole-line drops under the 4-bytes-per-token ceiling, never mid-line. |
+| `tool_palette` | `false` | The tool-palette section (card 9b7f2772) — the repo-map's sibling: the project's cached tool set (CLI commands, MCP tools, Make targets, scripts, REST-route count) in `assemble_context`, rendered from the INDEX only (manifest/MCP slices enter at index time), in its own hard sub-budget (ADR-0030 §B.3), PG6 fail-closed, reported in `stats.tool_palette`. Ships OFF — the flag-off assembly is byte-identical to the pre-feature shape; flip after the live acceptance run. |
+| `tool_palette_budget_tokens` | `300` | The tool-palette hard sub-budget, tokens (contract range 200-400): whole-line drops, never mid-line. |
 | `auto_index` | `true` | Native auto-indexing (PG-0.5): MCP calls and `pre_llm_call` hints auto-register (manifest-gated) and index projects in the background. `false` keeps the manual tools. |
 | `auto_register_max_projects` | `64` | Global cap on auto-registered projects; past it, hints skip silently with an `auto-register-capped` audit row. |
 | `auto_reindex_min_interval_sec` | `300.0` | Minimum seconds between background auto (re)index runs per project. |
