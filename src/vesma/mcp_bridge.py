@@ -62,7 +62,7 @@ DEFAULT_UPSTREAM = "http://127.0.0.1:8789/mcp/"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 #: House envFile default (the ``~/.secrets/*.env`` pattern; 0600).
-TOKEN_FILE_DEFAULT = "~/.secrets/vesma-zcode.env"
+TOKEN_FILE_DEFAULT = "~/.secrets/vesma-zcode.env"  # nosec B105 - a default PATH to a token file, not a credential value
 
 
 def resolve_upstream() -> str:
