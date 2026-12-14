@@ -26,7 +26,8 @@ Vesma uses **direct pins** for vulnerable transitives rather than bumping parent
 
 - **M15.5.2 pin family** (`pyproject.toml`): `pyjwt>=2.15.0`
   (PYSEC-2026-120/175-179 fixed in 2.13.0, 4140-4152 in 2.14.0, 4141 in 2.15.0;
-  PYSEC-2026-4146 has no upstream fix — ignored in `make security`, tracked in #476),
+  PYSEC-2026-4146 does not fire on the locked pyjwt 2.15.1 — probed 2026-12-14,
+  the stale ignore was dropped; the #476 no-fix policy applies if it re-fires),
   `urllib3>=2.8.0`, `python-dotenv>=1.2.2`, `idna>=3.15`, `pygments>=2.20.0`.
 
 - **`pip`** — a tool, not a project dep (not in `pyproject.toml`): upgrade via
@@ -59,9 +60,11 @@ Expected outcomes:
 > the "add an ignore" guidance above to the floor leg: an advisory with an
 > available fix moves the floor instead (owner directive; see the ADR-0055
 > amendment and the five-CVE rationale). Only a NO-fix advisory (the
-> PYSEC-2026-4146 pyjwt class, #476) may take a tracked ignore — and that
-> lives in `make security`, where the package actually rides. The `mcp`
-> floor lives in the pin families: `mcp>=2.2,<3.0` since 2026-12-14.
+> PYSEC-2026-4146 pyjwt class, #476) may ever take a tracked ignore — and
+> since the 2026-12-14 drop (cascade S2-4: the advisory does not fire on
+> the locked pyjwt 2.15.1) NO ignore exists in any audit surface; if one
+> re-fires, a tracked no-fix ignore would live in `make security`. The
+> `mcp` floor lives in the pin families: `mcp>=2.2,<3.0` since 2026-12-14.
 
 ## Full dependency refresh
 
@@ -77,23 +80,25 @@ Then run full project checks:
 make verify
 ```
 
-## Remove temporary CVE ignore when fixed
+## Advisory-ignore policy (post 2026-12-14 drop)
 
-The `security` target in [Makefile](../../../../Makefile) still carries two
-ignore flags: `--ignore-vuln CVE-2026-45829` (the former chromadb exception —
-inert since chromadb left the runtime) and `--ignore-vuln PYSEC-2026-4146`
-(pyjwt advisory with no upstream fix yet, tracked in #476 — DO NOT remove
-until the fix lands). When chromadb is gone from every deployed environment:
+All audit surfaces (`make security`, ci.yml verify, local-ci.sh, the
+`mcp-floor` leg) run **zero ignore flags** since the cascade S2-4 drop
+(2026-12-14): the advisory DB does not return PYSEC-2026-4146 for the
+locked pyjwt 2.15.1 (probed), and chromadb left the runtime in NM-1c.
+The standing rules:
 
-1. Edit [Makefile](../../../../Makefile)
-2. In target `security`, remove `--ignore-vuln CVE-2026-45829` (keep the
-   PYSEC-2026-4146 ignore while #476 is open)
-3. In target `security-reminder`, drop the stale-ignore note lines
-4. Run:
+- An advisory WITH an available fix → move the dependency/pin, never an
+  ignore (owner directive).
+- A NO-fix advisory re-firing on the lock profile → re-add ONE tracked
+  `--ignore-vuln` flag to `make security` AND ci.yml verify AND
+  local-ci.sh together (all three must stay uniform), with the #476-style
+  tracking comment and a drop condition.
+- The floor leg NEVER takes an ignore — it must audit CLEAN; a no-fix
+  advisory there is answered by the tracked-ignore pattern documented in
+  `scripts/ci-floor.sh`'s header only after it actually fires.
 
-```bash
-make verify
-```
+Run `make verify` after any change to the audit posture.
 
 ## Operational policy
 

@@ -21,7 +21,7 @@ help:
 	@echo "  make typecheck  - Run mypy"
 	@echo "  make security   - Run bandit + pip-audit"
 	@echo "  make ci-floor   - MCP SDK floor leg: targeted MCP suite + clean pip-audit on mcp==2.2.0 (ADR-0055)"
-	@echo "  make security-reminder - Show pinned CVE reminder for manual dependency review"
+	@echo "  make security-reminder - Show the weekly security-review reminder"
 	@echo "  make update-deps - Upgrade all deps and re-run audit"
 	@echo "  make coverage   - Run pytest with coverage"
 	@echo "  make bench-s1   - Run the S1 benchmark stand (gate mode, ADR-0020)"
@@ -232,7 +232,8 @@ pypi-publish:
 	@bash scripts/pypi-publish.sh
 
 
-# ── local CI / release (GitHub Actions billing-locked — memory ef56d3b5) ──
+# ── local CI / release (offline fallback + pre-push sanity; Actions fire ──
+# again since 2026-12-14 — history: memory b9f022f8 / ef56d3b5)
 # local-ci.sh replicates .github/workflows/ci.yml verify job locally.
 # local-release.sh replicates .github/workflows/release.yml (build + push image + GitHub Release).
 # See scripts/local-ci.sh and scripts/local-release.sh for details.

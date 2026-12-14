@@ -6,8 +6,8 @@
 > Источник истины: [`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml).
 > **Статус (текущая реальность):** GitHub Actions снова запускаются —
 > исторический billing-лок (#117) снят; релизный гейт поезда 6.22.0 прошёл
-> зелёным (run 49187373639: матрица verify 3.11/3.12/3.13 + контейнерный
-> job — нога `mcp-floor` вошла в workflow уже после того релиза).
+> зелёным (run 49187373639; три зелёные ноги включая `mcp-floor` — нога
+> ушла в составе 6.22.0).
 > Локальные скрипты (`make local-ci` /
 > `scripts/local-ci.sh`, `make ci-floor`, `scripts/pypi-publish.sh`)
 > остаются офлайн-фолбэком и байт-в-байт локальными репликами job'ов.
@@ -44,7 +44,7 @@ ruff check src/ tests/                                # lint
 ruff format --check src/ tests/                       # format
 mypy --strict src/vesma/                             # типы
 bandit -r src/ -f json -o bandit-report.json          # безопасность (статическая)
-pip-audit --ignore-vuln CVE-2026-45829 --ignore-vuln PYSEC-2026-4146   # зависимости (два игнора, см. dependency-updates.md)
+pip-audit   # зависимости (зависимости) — ноль ignore-флагов, единообразно с ci.yml/local-ci.sh (каскадное снятие S2-4, 2026-12-14)
 pytest tests/ -q --tb=short                           # тесты
 pytest --cov=src/vesma --cov-fail-under=80 --cov-report=term-missing tests/ -q   # gate по покрытию
 ```
@@ -110,10 +110,10 @@ buildah-сниппет покрывают каждый job.
 | Require review from Code Owners | ❌ (нет `CODEOWNERS` пока) |
 | Require status checks to pass before merging | ✅ |
 | Require branches to be up to date before merging | ✅ |
-| Required status checks | `Lint + Test + Type + Security (Python 3.12)` + `MCP SDK floor leg (py3.12, mcp==2.2.0)` |
+| Required status checks | `Lint + Test + Type + Security (Python 3.12)` + `MCP SDK floor leg` |
 | Require conversation resolution before merging | ✅ |
 | Require signed commits | ❌ (слишком много трения сейчас) |
-| Require linear history | ❌ (дисциплина мержа — `--no-ff`, merge-коммиты — дом form) |
+| Require linear history | ❌ (дисциплина мержа — `--no-ff`, merge-коммиты — принятая форма слияния) |
 | Include administrators | ✅ |
 
 Обязательные status checks — **средняя** запись матрицы (`Python 3.12`):
@@ -253,7 +253,8 @@ Docker, чтобы избежать привилегированного кон�
 
 1. Использовать `source .venv/bin/activate &&`, чтобы шаг выполнялся в проектном
    venv (зависимости, установленные uv, живут там; venv создаётся шагом
-   `uv venv` — только install-флоу, никаких ручных venv).
+   `uv sync` (deps-first → gen-proto → установка проекта — в локстепе со
+   scripts/ci-floor.sh) — только install-флоу, никаких ручных venv).
 2. Кэширование pip уже включено на шаге `setup-python` (`cache: pip`). Workflow
    пинит ruff (`ruff>=0.15,<0.16`) под версию локального `make verify`,
    поэтому новый инструмент = правка extras `[project.optional-dependencies].dev`
@@ -281,7 +282,7 @@ python -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml'))"
   тег `v*.*.*` должен собирать wheel/sdist, GitHub Release образ
   `ghcr.io/vesmaro/vesma:$VERSION` + `:latest` (реестр исправлен с
   доребрендингового имени `korrnals`), job `release-complete` считает релиз
-  незавершённым без любой из составляющей. Рабочий поезд релиза локальный:
+  незавершённым, если любая из составляющих не приземлилась. Рабочий поезд релиза локальный:
   `scripts/pypi-publish.sh --publish` с обязательной image-фазой
   (`scripts/image-publish.sh`; см. [`pypi-publish.md`](pypi-publish.md),
   «Container image») и, с директивы владельца 14.12.2026, с CI-воротами —

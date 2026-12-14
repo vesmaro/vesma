@@ -6,8 +6,8 @@
 > Source of truth: [`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml).
 > **Status (current reality):** GitHub Actions fires again — the historical
 > billing lock (#117) was lifted; the 6.22.0 release gate proved a green
-> run (run 49187373639: the verify matrix 3.11/3.12/3.13 + the container
-> job — the `mcp-floor` leg entered the workflow after that release). The
+> run (run 49187373639; three green legs incl. the `mcp-floor` leg — the
+> leg shipped inside 6.22.0). The
 > local scripts (`make local-ci` /
 > `scripts/local-ci.sh`, `make ci-floor`, `scripts/pypi-publish.sh`) remain
 > the offline fallback and the byte-for-byte local replicas of the jobs.
@@ -44,7 +44,7 @@ ruff check src/ tests/                                # lint
 ruff format --check src/ tests/                       # format
 mypy --strict src/vesma/                             # types
 bandit -r src/ -f json -o bandit-report.json          # security (static)
-pip-audit --ignore-vuln CVE-2026-45829 --ignore-vuln PYSEC-2026-4146   # security (deps; two ignores, see dependency-updates.md)
+pip-audit   # security (deps) — zero ignore flags, uniform with ci.yml/local-ci.sh (cascade S2-4 drop, 2026-12-14)
 pytest tests/ -q --tb=short                           # tests
 pytest --cov=src/vesma --cov-fail-under=80 --cov-report=term-missing tests/ -q   # coverage gate
 ```
@@ -111,7 +111,7 @@ Recommended settings for `main`:
 | Require review from Code Owners | ❌ (no `CODEOWNERS` yet) |
 | Require status checks to pass before merging | ✅ |
 | Require branches to be up to date before merging | ✅ |
-| Required status checks | `Lint + Test + Type + Security (Python 3.12)` + `MCP SDK floor leg (py3.12, mcp==2.2.0)` |
+| Required status checks | `Lint + Test + Type + Security (Python 3.12)` + `MCP SDK floor leg` |
 | Require conversation resolution before merging | ✅ |
 | Require signed commits | ❌ (too friction for now) |
 | Require linear history | ❌ (the merge discipline is `--no-ff` — merge commits are the house form) |
@@ -262,7 +262,9 @@ convention:
 
 1. Use `source .venv/bin/activate &&` so the step runs in the
    project venv (uv-installed deps live there; the venv is created by the
-   `uv venv` CI step — install flow only, no manual venvs).
+   `uv sync` install step (deps-first → gen-proto → project install,
+   kept in lockstep with scripts/ci-floor.sh) — install flow only, no
+   manual venvs).
 2. pip caching is already enabled on the `setup-python` step
    (`cache: pip`). The workflow pins ruff (`ruff>=0.15,<0.16`) to match
    the local `make verify`, so adding a tool means editing the

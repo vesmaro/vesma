@@ -306,7 +306,7 @@ def test_server_registers_handlers_via_constructor() -> None:
 
 
 def test_tool_manifest_uses_input_schema_attribute() -> None:
-    """Tool manifest entries expose the SDK 2.x input_schema attribute (27 tools)."""
+    """Tool manifest entries expose the SDK 2.x input_schema attribute."""
     from vesma.mcp_server import list_tools
 
     tools = asyncio.run(list_tools())
@@ -346,8 +346,8 @@ def test_dict_refusal_family_renders_success_shaped_by_contract(
     in-tool arg-guard/manager refusals returning error dicts, the graph
     band included) — this pin locks the CURRENT contract so an accidental
     half-flip toward isError=True ships red; when the archcom resolves
-    the open question (escalation 20280615), this test flips WITH the
-    decision, deliberately.
+    the open question (store escalation card 20280615, project:vesma, 2026-12-14),
+    this test flips WITH the decision, deliberately.
     """
     from vesma import mcp_server
     from vesma.mcp_server import _on_call_tool
@@ -600,3 +600,77 @@ def test_wire_escape_band_resolves_to_protocol_error(
     # equality: no traceback, no paths, no extra decoration from our layer.
     assert seen["message"] == _ESCAPE_SENTINEL, seen
     assert seen["data"] is None, seen
+
+
+def test_head_allowlist_refuses_before_store_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The D2-5 head refusal fires before any store/hint work (cascade A3-1).
+
+    Trips get_manager and the codegraph hint with raisers: an unknown
+    name must answer the ❌ refusal and reach NEITHER — deleting the head
+    check (or reverting to tail-only dispatch) turns this red.
+    """
+    from vesma import mcp_server
+
+    def _raise(*_a: Any, **_kw: Any) -> None:
+        raise AssertionError("unknown-name dispatch reached store/hint work")
+
+    monkeypatch.setattr(mcp_server, "get_manager", _raise)
+    monkeypatch.setattr(mcp_server, "_emit_codegraph_hint", _raise)
+    result = asyncio.run(mcp_server._dispatch(_UNKNOWN_TOOL, {}))
+    assert result == f"❌ Unknown tool: {_UNKNOWN_TOOL}", result
+
+
+def test_known_tools_cache_failure_is_not_memoized(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cascade S3-1/D3-5: a list_tools failure must NOT poison the cache.
+
+    The empty-frozenset memo would permanently disarm the head refusal
+    and blind the verb ledger; the contract is retry-on-next-call.
+    """
+
+    calls: list[int] = []
+
+    async def _boom() -> list:
+        calls.append(1)
+        raise RuntimeError("manifest unavailable")
+
+    with _real_mcp_modules():
+        import vesma.mcp_server as ms
+
+        monkeypatch.setattr(ms, "_KNOWN_TOOLS_CACHE", None)
+        monkeypatch.setattr(ms, "list_tools", _boom)
+        first = asyncio.run(ms._known_tool_names())
+        assert first == frozenset(), first
+        second = asyncio.run(ms._known_tool_names())
+        assert second == frozenset(), second
+        assert len(calls) == 2, calls  # retried — the failure was NOT memoized
+        monkeypatch.setattr(ms, "_KNOWN_TOOLS_CACHE", None)
+
+
+def test_sanitize_echo_strips_control_chars_and_caps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cascade A3-5: _sanitize_echo pins (CWE-150) at both render sites.
+
+    ESC sequences/newlines stripped, over-long input capped at 120,
+    all-control input falls back to <unnamed>; the invalid-status echo
+    (second render site) is sanitized too.
+    """
+    from vesma.mcp_server import _sanitize_echo
+
+    assert _sanitize_echo("vesma_ok") == "vesma_ok"
+    assert _sanitize_echo("\x1b[31mred\x1b[0m") == "[31mred[0m"
+    assert _sanitize_echo("two\nlines") == "twolines"
+    assert len(_sanitize_echo("x" * 500)) == 120
+    assert _sanitize_echo("\x00\x01\x02") == "<unnamed>"
+    # Second render site: the invalid-status refusal carries the sanitized
+    # caller string (status_str is not a MemoryStatus value).
+    from vesma.cli.doctor import CheckStatus  # noqa: F401 — import sanity
+
+    async def _probe() -> str:
+        from vesma.mcp_server import _dispatch
+
+        out = await _dispatch("vesma_search", {"query": "q", "status": "\x1b[31mBAD"})
+        assert isinstance(out, str)
+        return out
+
+    out = asyncio.run(_probe())
+    assert out.startswith("❌ Invalid status"), out
+    assert "\x1b" not in out, out

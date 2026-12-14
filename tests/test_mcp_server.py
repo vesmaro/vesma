@@ -159,8 +159,12 @@ async def test_routing_all_tools_recognized(tool_name: str) -> None:
         else:
             result = await _dispatch(tool_name, _TOOL_ARGS[tool_name])
 
-    assert not (isinstance(result, str) and result.startswith("Unknown tool:")), (
-        f"Tool {tool_name!r} was not recognized by _dispatch - routing is broken"
+    # Cascade Q3-1/K3-2: the guard must match the CURRENT refusal
+    # sentinel (❌-prefixed since the ADR-0055 W2 fix) — the old
+    # startswith("Unknown tool:") check can never fail on it, so the
+    # recognition pin was dead (a broken route shipped green).
+    assert not (isinstance(result, str) and result.startswith("❌")), (
+        f"Tool {tool_name!r} was not recognized by _dispatch - routing is broken: {result!r}"
     )
 
 
@@ -445,6 +449,10 @@ class TestServerUpdateHint:
             ),
         ):
             first = (await _call_tool_dispatch("vesma_list_tags", {}))[0].text
+            # Cascade S3-3: the generic-catch render sanitizes the
+            # exception text (paths redacted, control chars stripped) —
+            # "boom" has nothing to redact, so it rides; the notice
+            # stays pending off the failure body.
             assert "❌ Error: boom" in first
             assert "server updated" not in first
             # the meta write happens only on DELIVERY — not burned

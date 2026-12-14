@@ -42,11 +42,12 @@ jobs:
           cache: pip
 
       - name: Install uv
-        # Floor: uv.lock carries a PEP 735 [dependency-groups] section
-        # (#337) — PEP 735 read support landed in uv 0.4.27; floor set
-        # conservatively at 0.5.21 per #337 review (lock verified with
-        # uv 0.12.10 locally). Older uv silently re-resolves the lock.
-        run: pip install --upgrade "uv>=0.5.21"
+        # Pinned (cascade S3-4): the toolchain executing --locked sync and
+        # the floor proof must not float — uv.lock was verified with
+        # 0.12.10 locally; older uv silently re-resolves the lock (PEP 735
+        # read support landed in uv 0.4.27, #337). Bump deliberately via
+        # the dependency process.
+        run: pip install "uv==0.12.10"
 
       - name: Create venv and install project + dev extras
         # Pin ruff in CI to match what `make verify` runs locally. The
@@ -134,7 +135,7 @@ jobs:
     # now requiring mcp>=2.3 refuses), the AST-targeted MCP surface
     # (test_mcp_sdk2_port + test_mcp_core_isolation + test_mcp_http_endpoint)
     # plus a pip-audit of the floor profile that must be CLEAN.
-    name: MCP SDK floor leg (py3.12, mcp==2.2.0)
+    name: MCP SDK floor leg
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -146,10 +147,10 @@ jobs:
           python-version: "3.12"
 
       - name: Install uv
-        # Same uv floor as the verify job (PEP 735 lock read support, #337).
-        run: pip install --upgrade "uv>=0.5.21"
+        # Same pinned uv as the verify job (cascade S3-4).
+        run: pip install "uv==0.12.10"
 
-      - name: Floor leg (targeted MCP suite + clean pip-audit on mcp==2.2.0)
+      - name: Floor leg (targeted MCP suite + clean pip-audit on the declared floor)
         run: make ci-floor
 
   build-container:

@@ -180,15 +180,39 @@ class TestPyprojectMcpFloor:
         pin_line = ""
         for line in floor_script.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
+            pin_line = stripped
             if stripped.startswith("FLOOR_MCP_VERSION="):
                 floor_pin = stripped.split("=", 1)[1].strip().strip("\"'")
-                pin_line = stripped
                 break
         assert floor_pin is not None, (
             "FLOOR_MCP_VERSION not found in scripts/ci-floor.sh — the "
-            "floor leg no longer names its pin; scanned lines looked like: "
+            "floor leg no longer names its pin; last scanned line: "
             f"{pin_line!r} (the assignment must be a plain "
             'FLOOR_MCP_VERSION="X.Y.Z" line)'
+        )
+        # Cascade A3-7: the CONTRACTED mechanics of the leg are pinned
+        # structurally — the lie-signal, the lock discipline and the
+        # zero-ignore audit posture cannot silently regress.
+        script_text = floor_script.read_text(encoding="utf-8")
+        assert "uv pip check" in script_text, (
+            "the `uv pip check` consistency guard vanished from "
+            "scripts/ci-floor.sh — that guard IS the contracted "
+            "'the floor became a lie' signal (ADR-0055 amendment)"
+        )
+        assert "--locked" in script_text, (
+            "uv sync --locked vanished from scripts/ci-floor.sh — the leg "
+            "must fail loud on pyproject/uv.lock drift, never re-resolve"
+        )
+        assert "--ignore-vuln" not in script_text, (
+            "an --ignore-vuln flag re-appeared in scripts/ci-floor.sh — "
+            "the floor audit is contractually CLEAN (zero ignores; an "
+            "advisory with a fix moves the floor, owner directive)"
+        )
+        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        assert "--ignore-vuln" not in ci_yml, (
+            "an --ignore-vuln flag re-appeared in ci.yml — the zero-ignore "
+            "audit posture must stay uniform across make security, ci.yml "
+            "and local-ci.sh"
         )
         floor_version = Version(floor_pin)
         assert req.specifier.contains(floor_version, prereleases=True), (
@@ -210,7 +234,6 @@ class TestPyprojectMcpFloor:
         # And the leg's TARGETED SURFACE must stay named: the script is
         # the single source ci.yml and Makefile trust; silently dropping a
         # target weakens the floor proof with no red anywhere (A2-6).
-        script_text = floor_script.read_text(encoding="utf-8")
         for target in (
             "tests/test_mcp_sdk2_port.py",
             "tests/test_mcp_core_isolation.py",
