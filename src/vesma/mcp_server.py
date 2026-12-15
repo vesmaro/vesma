@@ -2626,6 +2626,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     # context is reused across sequential awaits — never inherit the
     # previous call's verdict).
     refused_token = _RETRIEVE_REFUSED.set(False)
+    code_failed_token = _VESMA_CODE_FAILED.set(False)
     try:
         result = await _call_tool_dispatch(name, arguments)
     except Exception:
@@ -2642,6 +2643,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     finally:
         retrieve_refused = _RETRIEVE_REFUSED.get()
         _RETRIEVE_REFUSED.reset(refused_token)
+        vesma_code_failed = _VESMA_CODE_FAILED.get()
+        _VESMA_CODE_FAILED.reset(code_failed_token)
     with contextlib.suppress(Exception):  # guest contract
         get_manager().record_verb_vitals(
             surface="mcp",
@@ -2653,7 +2656,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             # 'refused' status (live-sidecar CHECK widening is
             # forbidden), so the nuance rides the error status; the
             # response body's reason stays the human/audit surface.
-            status="error" if retrieve_refused else "ok",
+            status="error" if (retrieve_refused or vesma_code_failed) else "ok",
             latency_ms=(_time.monotonic() - t0) * 1000,
             project=verb_project,
             agent=verb_agent,
@@ -2779,7 +2782,9 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
             )
         ]
 
-    text = result if isinstance(result, str) else json.dumps(result, default=str, ensure_ascii=False)
+    text = (
+        result if isinstance(result, str) else json.dumps(result, default=str, ensure_ascii=False)
+    )
     # Cascade D3-6: refusal-family bodies (❌-prefixed) are suffix-EXEMPT —
     # the same carve-out the vesma_code machine contract has. A refusal
     # body is one line naming the failure and nothing else; appending the
@@ -3066,7 +3071,7 @@ def _handle_export(mgr: Any, args: dict[str, Any]) -> dict[str, Any]:
             row_filter=cross_read_row_filter,
         )
     except Exception as exc:  # surface a clean error to the caller
-        return {"error": f"Export failed: {exc}"}
+        return {"error": _sanitize_detail(f"Export failed: {exc}")}
 
     return {
         "path": str(result.path),
@@ -3235,7 +3240,7 @@ def _handle_import(mgr: Any, args: dict[str, Any]) -> dict[str, Any]:
             passphrase=passphrase,
         )
     except Exception as exc:  # surface a clean error to the caller
-        return {"error": f"Import failed: {exc}"}
+        return {"error": _sanitize_detail(f"Import failed: {exc}")}
 
     return {
         "mode": result.mode,
@@ -3434,7 +3439,9 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
                 # Cascade S2-2: the caller-supplied status string is echoed
                 # into a refusal body — sanitize it against control-char /
                 # ANSI injection (CWE-150) like the unknown-tool echo.
-                return f"❌ Invalid status '{_sanitize_echo(status_str)}'. Valid values: {valid}"
+                return (
+                    f"❌ Invalid status '{_sanitize_echo(str(status_str))}'. Valid values: {valid}"
+                )
         results = mgr.search(
             query=args["query"],
             tags=args.get("tags"),

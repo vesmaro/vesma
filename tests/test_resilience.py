@@ -1860,6 +1860,47 @@ class TestCoreAnswerAccepted:
         }
         assert core_answer_accepted(answer) is False
 
+    def test_error_dict_body_rejected(self) -> None:
+        """Cascade Q4-2/D5-2: the {'error': ...}-dict refusal family is
+        NOT accepted by the replay predicate (the silent-loss guard for
+        vesma_import's own failure path)."""
+        answer = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": '{"error": "Import failed"}'}]},
+        }
+        assert core_answer_accepted(answer) is False
+
+    def test_error_status_envelope_body_rejected(self) -> None:
+        """The four-key error envelope (vesma_code internal failure) is
+        NOT accepted either — same consumer-side clause."""
+        answer = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            '{"status": "error", "reason": "internal_error",'
+                            ' "run_id": "abc", "detail": "internal_failure"}'
+                        ),
+                    }
+                ]
+            },
+        }
+        assert core_answer_accepted(answer) is False
+
+    def test_success_dict_body_not_rejected(self) -> None:
+        """Negative control: a success-shaped dict body (no 'error' key
+        prefix) passes the predicate — the clause is not over-broad."""
+        answer = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": '{"error_count": 0, "rows": [1, 2]}'}]},
+        }
+        assert core_answer_accepted(answer) is True
+
     def test_unknown_tool_refusal_pocketed_rejected_permanent(self) -> None:
         """ADR-0055 W2 replay pin: the literal unknown-tool refusal body.
 

@@ -706,6 +706,15 @@ def test_vesma_code_internal_failure_envelope(monkeypatch: pytest.MonkeyPatch) -
     assert isinstance(body["run_id"], str) and len(body["run_id"]) == 32, body
     assert set(body) == {"status", "reason", "run_id", "detail"}, body
     assert "internal probe failure" not in result[0].text  # no exc text on the wire
+    # Cascade A5-1/S5-1/Q5-1/D5-1/K5-1: the verb ledger must record
+    # status='error' (not a green 'ok') for the enveloped failure.
+    import inspect
+
+    src = inspect.getsource(mcp_server.call_tool)
+    assert "_VESMA_CODE_FAILED" in src or "vesma_code_failed" in src, (
+        "call_tool does not consume _VESMA_CODE_FAILED — the Q4-5/A5-1 "
+        "verb-row telemetry fix was removed"
+    )
 
 
 def test_sanitize_detail_redacts_paths_keeps_remediation() -> None:
