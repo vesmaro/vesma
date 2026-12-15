@@ -361,9 +361,11 @@ def reset_mcp_dispatch_global_state() -> Iterator[None]:
     Two module globals survive tests and leak into dispatch rendering:
     ``_checkpoint_tracker`` (the ⚠️ checkpoint reminder arms after 12
     calls or 900s since the last wrapper save — a full-suite run arms it
-    via earlier wrapper-driving tests, and the reminder then appends to
-    EVERY normal-return body, including ❌ refusals, breaking
-    exact-equality asserts by suite ORDER, not by defect) and
+    via earlier wrapper-driving tests, and before the cascade D3-6
+    suffix exemption it appended to EVERY normal-return body,
+    breaking exact-equality asserts by suite ORDER, not by defect;
+    the fixture stays load-bearing for the NON-refusal exact-equality
+    pins and for tests that assert the reminder itself) and
     ``_server_update_state`` (the once-per-process upgrade-notice flag).
     Both are reset here so body rendering is a function of the test, not
     of suite ordering or wall clock. Cascade A2-2/K2-5: the reset goes

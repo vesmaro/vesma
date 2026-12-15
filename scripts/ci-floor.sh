@@ -21,12 +21,12 @@
 # Advisory policy of this audit: ZERO ignore flags, by contract — here AND
 # in every other audit surface (cascade S2-4 dropped the stale flags
 # 2026-12-14: the advisory DB does not return PYSEC-2026-4146 for the
-# locked pyjwt 2.15.1, and chromadb left the runtime). If a NO-FIX
-# advisory ever fires on a floor-visible package (the PYSEC-2026-4146
-# pyjwt class, #476), the sanctioned answer is the tracked no-fix ignore
-# applied UNIFORMLY (make security + ci.yml verify + local-ci.sh + here)
-# — never a silently red leg. Advisories WITH a fix move the floor
-# instead (owner directive 2026-12-14).
+# locked pyjwt 2.15.1, and chromadb left the runtime). This leg audits
+# CLEAN UNCONDITIONALLY (ADR-0055 W1): an advisory WITH a fix moves the
+# floor (owner directive); a re-firing NO-fix advisory on the lock
+# profile takes ONE tracked ignore on the three lock-profile surfaces
+# (make security + ci.yml verify + local-ci.sh, #476 pattern) — never
+# here, never a silently red leg.
 #
 # Bootstrap order below MUST match the ci.yml `verify` job's install step
 # (deps-first → gen-proto → project install); edit both together.

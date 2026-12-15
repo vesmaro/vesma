@@ -163,7 +163,7 @@ async def test_routing_all_tools_recognized(tool_name: str) -> None:
     # sentinel (❌-prefixed since the ADR-0055 W2 fix) — the old
     # startswith("Unknown tool:") check can never fail on it, so the
     # recognition pin was dead (a broken route shipped green).
-    assert not (isinstance(result, str) and result.startswith("❌")), (
+    assert not (isinstance(result, str) and result.startswith("❌ Unknown tool:")), (
         f"Tool {tool_name!r} was not recognized by _dispatch - routing is broken: {result!r}"
     )
 

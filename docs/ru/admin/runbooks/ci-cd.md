@@ -24,7 +24,7 @@ CI workflow (`.github/workflows/ci.yml`) запускается при кажд�
 |---|---|---|
 | `verify` | `ubuntu-latest`, матрица Python 3.11 / 3.12 / 3.13 | Lint + format + mypy + bandit + pip-audit + pytest + coverage |
 | `mcp-floor` | `ubuntu-latest`, Python 3.12, одна нога | Floor-нога MCP SDK (ADR-0055 W1): `make ci-floor` — mcp приколот к 2.2.0, guard консистентности окружения, целевой MCP-набор, чистый pip-audit |
-| `build-container` | `ubuntu-latest` (rootless buildah) | Smoke-тест сборки `Containerfile` и работы CLI внутри образа (сегодня — легаси-хук `vesma --help`) |
+| `build-container` | `ubuntu-latest` (rootless buildah) | Smoke-тест сборки `Containerfile` и работы канонического CLI внутри образа (`vesma --help`) |
 
 Job `verify` — задуманная **обязательная status check** для `main`
 (см. [Защита веток](#защита-веток)); `local-ci.sh` остаётся офлайн-фолбэком
@@ -44,7 +44,7 @@ ruff check src/ tests/                                # lint
 ruff format --check src/ tests/                       # format
 mypy --strict src/vesma/                             # типы
 bandit -r src/ -f json -o bandit-report.json          # безопасность (статическая)
-pip-audit   # зависимости (зависимости) — ноль ignore-флагов, единообразно с ci.yml/local-ci.sh (каскадное снятие S2-4, 2026-12-14)
+pip-audit   # безопасность (зависимости) — ноль ignore-флагов, единообразно с ci.yml/local-ci.sh (каскадное снятие S2-4, 2026-12-14)
 pytest tests/ -q --tb=short                           # тесты
 pytest --cov=src/vesma --cov-fail-under=80 --cov-report=term-missing tests/ -q   # gate по покрытию
 ```
@@ -65,8 +65,9 @@ make verify
 
 **Основной локальный путь — `scripts/local-ci.sh`** (цели `make local-ci` /
 `make local-ci-build`): байт-в-байт репликация `verify`-job'а ci.yml — lint,
-format, mypy, bandit, pip-audit (с теми же ignore-флагами), pytest, coverage
-gate и doctor; `--build` добавляет сборку wheel/sdist как в release.yml.
+format, mypy, bandit, pip-audit (ноль ignore-флагов, как в CI), pytest, coverage
+gate — плюс локальный шаг doctor, и без rebrand residue-гейта ci.yml (run
+scripts/residue-check.sh отдельно); `--build` добавляет сборку wheel/sdist как в release.yml.
 Остаётся офлайн-фолбэком и быстрым pre-push-санити теперь, когда Actions
 снова работают.
 

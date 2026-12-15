@@ -57,7 +57,7 @@ Expected outcomes:
 > **The MCP floor leg is a second, ignore-free audit surface** (ADR-0055 W1,
 > amended 2026-12-14): `make ci-floor` runs `pip-audit` on the mcp==2.2.0
 > floor profile with ZERO ignore flags — it must stay CLEAN. Never apply
-> the "add an ignore" guidance above to the floor leg: an advisory with an
+> the "add an ignore" guidance (see "Advisory-ignore policy" below) to the floor leg: an advisory with an
 > available fix moves the floor instead (owner directive; see the ADR-0055
 > amendment and the five-CVE rationale). Only a NO-fix advisory (the
 > PYSEC-2026-4146 pyjwt class, #476) may ever take a tracked ignore — and
