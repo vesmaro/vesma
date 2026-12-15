@@ -1253,6 +1253,19 @@ def core_answer_accepted(answer: Any) -> bool:
     content = result.get("content")
     if isinstance(content, list) and content:
         first = content[0]
+        if isinstance(first, dict) and isinstance(first.get("text"), str):
+            # Cascade Q4-2 (ADR-0055 W2 residual): the {'error': ...}-dict
+            # refusal family renders success-shaped ON THE WIRE (the
+            # documented second error convention, archcom open question
+            # 20280615) — but the replay consumer must never count such a
+            # body as applied for spoolable WRITE tools: vesma_import's
+            # own failure path renders exactly this shape, and counting
+            # it delivered deletes the spool row (the silent-loss class).
+            # Consumer-side clause only: the wire isError semantics stay
+            # untouched until the archcom resolves the flip.
+            _t = first["text"].lstrip()
+            if _t.startswith('{"error"') or _t.startswith('{"status": "error"'):
+                return False
         if (
             isinstance(first, dict)
             and isinstance(first.get("text"), str)

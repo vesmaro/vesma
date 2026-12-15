@@ -6,10 +6,12 @@
 #   for a period (memory entry b9f022f8), and this script carried the
 #   merge/release gates then. As of 2026-12-14 Actions fire again (the
 #   lock was lifted; the 6.22.0 release gate ran green), so this script
-#   is the offline fallback and the fast pre-push sanity check — still
-#   the byte-for-byte replica of the CI `verify` job (lint + format +
-#   mypy + bandit + pip-audit + pytest + coverage gate + doctor; with
-#   `--build`, the release.yml wheel/sdist build step).
+#   is the offline fallback and the fast pre-push sanity check — a step
+#   replica of the CI `verify` job (lint + format + mypy + bandit +
+#   pip-audit + pytest + coverage gate) PLUS a local doctor step (step 8,
+#   CI has none) and WITHOUT ci.yml's rebrand residue gate (run
+#   scripts/residue-check.sh separately); with `--build`, the
+#   release.yml wheel/sdist build step.
 #
 # Usage:
 #   scripts/local-ci.sh           # run all verify steps (1-8)
@@ -32,7 +34,7 @@ for arg in "$@"; do
   case "$arg" in
     --build) DO_BUILD=true ;;
     --help|-h)
-      sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)

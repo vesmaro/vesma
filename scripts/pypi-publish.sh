@@ -620,7 +620,7 @@ pipeline_for_dist() {
       # aborts the build loudly — a stubless wheel is exactly the defect
       # this step exists to prevent.
       echo "→ gen-proto (vendor the gRPC stubs into the artifacts)"
-      if ! PYTHON="$(command -v python)" bash "$SCRIPT_DIR/gen-proto.sh"; then
+      if ! PYTHON="$(command -v python)" RUNTIME_PY="$SCRIPT_DIR/../.venv/bin/python" bash "$SCRIPT_DIR/gen-proto.sh"; then
         echo "ERROR [$PKG_NAME]: gen-proto failed — refusing to build stubless artifacts" >&2
         record "Build wheel+sdist [$PKG_NAME]" "FAIL"; print_summary
       fi

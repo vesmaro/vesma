@@ -211,8 +211,27 @@ class TestPyprojectMcpFloor:
         ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         assert "--ignore-vuln" not in ci_yml, (
             "an --ignore-vuln flag re-appeared in ci.yml — the zero-ignore "
-            "audit posture must stay uniform across make security, ci.yml "
-            "and local-ci.sh"
+            "audit posture must stay uniform across make security, ci.yml, "
+            "local-ci.sh and the floor leg"
+        )
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        assert "--ignore-vuln" not in makefile, (
+            "an --ignore-vuln flag re-appeared in the Makefile — the "
+            "zero-ignore audit posture must stay uniform (cascade D4-4)"
+        )
+        local_ci = (ROOT / "scripts" / "local-ci.sh").read_text(encoding="utf-8")
+        assert "--ignore-vuln" not in local_ci, (
+            "an --ignore-vuln flag re-appeared in local-ci.sh — the "
+            "zero-ignore audit posture must stay uniform (cascade D4-4)"
+        )
+        # Lockstep pins (cascade D4-5): ci.yml mirrors the floor leg's
+        # lock discipline, toolchain pin and interpreter contract.
+        assert ci_yml.count("--locked") >= 2, (
+            "ci.yml lost a --locked sync — the verify bootstrap must stay "
+            "in lockstep with scripts/ci-floor.sh"
+        )
+        assert "uv==0.12.10" in ci_yml, (
+            "ci.yml no longer pins uv==0.12.10 — the toolchain pin moved or drifted (cascade S3-4)"
         )
         floor_version = Version(floor_pin)
         assert req.specifier.contains(floor_version, prereleases=True), (
@@ -222,9 +241,10 @@ class TestPyprojectMcpFloor:
         # And it must be the floor's MINIMUM: the leg proves the floor
         # itself, not some convenient newer point. The ">=X" clause of the
         # specifier IS that minimum.
-        lower_bounds = [
-            Version(str(s.version)) for s in req.specifier if s.operator in (">=", "==")
-        ]
+        lower_bounds = []
+        for s in req.specifier:
+            if s.operator in (">=", "==") and "*" not in str(s.version):
+                lower_bounds.append(Version(str(s.version)))
         assert lower_bounds, f"no >= clause in the mcp specifier: {req.specifier}"
         assert Version(str(min(lower_bounds))) == floor_version, (
             f"FLOOR_MCP_VERSION={floor_pin} is not the declared floor's "

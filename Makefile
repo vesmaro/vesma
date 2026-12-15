@@ -235,7 +235,8 @@ pypi-publish:
 # ── local CI / release (offline fallback + pre-push sanity; Actions fire ──
 # again since 2026-12-14 — history: memory b9f022f8 / ef56d3b5)
 # local-ci.sh replicates .github/workflows/ci.yml verify job locally.
-# local-release.sh replicates .github/workflows/release.yml (build + push image + GitHub Release).
+# local-release.sh (DEPRECATED on this machine — the operative pipeline is the repo-external
+# run-release-local.sh symlink; see scripts/pypi-publish.sh) mirrored release.yml (build + push image + GitHub Release).
 # See scripts/local-ci.sh and scripts/local-release.sh for details.
 
 local-ci:

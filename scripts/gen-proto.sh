@@ -33,7 +33,9 @@
 #   GEN python (protoc): $PYTHON → ./.venv/bin/python → PATH python
 #   RUNTIME python (guard): $RUNTIME_PY → $PYTHON → ./.venv/bin/python →
 #     PATH python — an explicit $RUNTIME_PY is the caller's declared
-#     import runtime and wins; without it the repo venv anchors the guard.
+#     import runtime and wins; without it an explicit $PYTHON anchors
+#     (declare both when they differ); the repo venv anchors only when
+#     neither is set.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
