@@ -1229,6 +1229,10 @@ def core_answer_accepted(answer: Any) -> bool:
       refusal rendering is recognizable even if ``isError`` ever
       regresses — a regression must degrade to loud re-delivery
       attempts, never to silent spool deletion);
+    * an error-dict body (``{'error': ...}`` / ``{'status': 'error',
+      ...}`` prefix) — the recorded second error convention (cascade
+      Q4-2/card 20280615; consumer-side only, the wire isError semantics
+      await the archcom resolution);
     * a malformed answer with no ``result`` object (a valid MCP success
       always carries one — this plane never refuses quietly; the
       production leg classifies malformed answers as TRANSIENT —
@@ -1253,6 +1257,19 @@ def core_answer_accepted(answer: Any) -> bool:
     content = result.get("content")
     if isinstance(content, list) and content:
         first = content[0]
+        if isinstance(first, dict) and isinstance(first.get("text"), str):
+            # Cascade Q4-2 (ADR-0055 W2 residual): the {'error': ...}-dict
+            # refusal family renders success-shaped ON THE WIRE (the
+            # documented second error convention, archcom open question
+            # 20280615) — but the replay consumer must never count such a
+            # body as applied for spoolable WRITE tools: vesma_import's
+            # own failure path renders exactly this shape, and counting
+            # it delivered deletes the spool row (the silent-loss class).
+            # Consumer-side clause only: the wire isError semantics stay
+            # untouched until the archcom resolves the flip.
+            _t = first["text"].lstrip()
+            if _t.startswith('{"error"') or _t.startswith('{"status": "error"'):
+                return False
         if (
             isinstance(first, dict)
             and isinstance(first.get("text"), str)

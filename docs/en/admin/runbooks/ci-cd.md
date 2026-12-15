@@ -24,7 +24,7 @@ every pull request targeting `main`, and on a weekly drift check (Monday
 |---|---|---|
 | `verify` | `ubuntu-latest`, Python 3.11 / 3.12 / 3.13 matrix | Lint + format + mypy + bandit + pip-audit + pytest + coverage |
 | `mcp-floor` | `ubuntu-latest`, Python 3.12, one leg | MCP SDK floor leg (ADR-0055 W1): `make ci-floor` — mcp pinned to 2.2.0, consistency guard, targeted MCP suite, clean pip-audit |
-| `build-container` | `ubuntu-latest` (rootless buildah) | Smoke-test the `Containerfile` builds and the CLI works in-image (today the legacy hook `vesma --help`) |
+| `build-container` | `ubuntu-latest` (rootless buildah) | Smoke-test the `Containerfile` builds and the canonical CLI works in-image (`vesma --help`) |
 
 The `verify` job is the intended **required status check** for `main` (see
 [Branch protection](#branch-protection)); `local-ci.sh` remains the offline
@@ -65,8 +65,7 @@ patch version, OS libs (e.g. sqlite), or pip resolver behavior.
 
 **The primary local path is `scripts/local-ci.sh`** (`make local-ci` /
 `make local-ci-build`): a byte-for-byte replica of the ci.yml `verify` job —
-lint, format, mypy, bandit, pip-audit (same ignore flags), pytest, the
-coverage gate and doctor; `--build` adds the release.yml wheel/sdist build.
+lint, format, mypy, bandit, pip-audit (zero ignore flags, uniform with CI), pytest, the coverage gate — plus a local doctor step, and it does not run ci.yml's rebrand residue gate (run scripts/residue-check.sh separately); `--build` adds the release.yml wheel/sdist build.
 It remains the offline fallback and a fast pre-push sanity check now that
 Actions fire again.
 
@@ -76,7 +75,7 @@ throwaway `.venv-floor` (py3.12), mcp pinned to the declared floor
 surface and a pip-audit that must come back CLEAN (ADR-0055 W1).
 
 A local image build with smoke (what the `build-container` job does — the
-legacy `vesma --help` hook inside the image):
+canonical `vesma --help` smoke inside the image):
 
 ```bash
 buildah bud -t vesma:test .
@@ -205,9 +204,8 @@ runners. Steps:
 4. `buildah run vesma-test -- vesma --help` — smoke test (plus Python version printout)
 
 > The smoke step runs the CLI (plus a Python version print) inside
-> the built image, so it validates the CLI entrypoint, not just the base image.
-> The pre-6.0 rebrand-era dual entry points (the `mnemos`/`vesmaro` names) are
-> gone; `vesma` is the one canonical CLI since 6.0.
+> the built image, so it validates the CLI entrypoint, not just the base image
+> (`vesma` — the one canonical CLI since 6.0; the rebrand-era dual entry points are gone).
 
 If the container job fails, inspect the log for:
 

@@ -312,7 +312,7 @@ if [[ "$MODE" == "build" ]]; then
     echo "→ regenerating gRPC stubs (scripts/gen-proto.sh)"
     GENPY="${PYTHON:-$ROOT_DIR/.venv/bin/python}"
     [[ -x "$GENPY" ]] || GENPY="$(command -v python3)"
-    if ! PYTHON="$GENPY" bash "$SCRIPT_DIR/gen-proto.sh"; then
+    if ! PYTHON="$GENPY" RUNTIME_PY="$ROOT_DIR/.venv/bin/python" bash "$SCRIPT_DIR/gen-proto.sh"; then
       die "gen-proto.sh failed — the Containerfile COPYs federation/gen/python; bootstrap the venv with 'uv sync --extra dev' and retry"
     fi
   fi

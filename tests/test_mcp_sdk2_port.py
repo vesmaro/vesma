@@ -526,12 +526,10 @@ def test_wire_unknown_tool_is_semantic_error_with_clean_body() -> None:
     The body names the caller's tool and nothing else (CWE-209) — exact
     equality, so any path/traceback/exception-text leak turns the test
     red. The exact-equality body assert is stable BY CONSTRUCTION: the
-    one-time upgrade notice is once-per-process (a fresh store baseline
-    is silent), AND the conftest ``reset_mcp_dispatch_global_state``
-    fixture zeroes the checkpoint reminder before every test — without
-    that reset the ⚠️ reminder would append to this normal-return body
-    after 12 wrapper calls anywhere earlier in the suite (cascade K2-6:
-    the fixture is load-bearing for this pin; do not remove it).
+    product suffix-exempts refusal bodies (cascade D3-6), the one-time
+    upgrade notice is once-per-process, AND the conftest
+    ``reset_mcp_dispatch_global_state`` fixture zeroes the tracker —
+    layered guarantees; remove any one and the pins catch it.
     """
     seen: dict = {}
 
@@ -620,6 +618,10 @@ def test_head_allowlist_refuses_before_store_work(monkeypatch: pytest.MonkeyPatc
     assert result == f"❌ Unknown tool: {_UNKNOWN_TOOL}", result
 
 
+@pytest.mark.skipif(
+    not _REAL_MCP_INSTALLED,
+    reason="real mcp SDK 2.x not installed (stub env — the probe needs the real list_tools)",
+)
 def test_known_tools_cache_failure_is_not_memoized(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cascade S3-1/D3-5: a list_tools failure must NOT poison the cache.
 
@@ -665,12 +667,111 @@ def test_sanitize_echo_strips_control_chars_and_caps(monkeypatch: pytest.MonkeyP
     from vesma.cli.doctor import CheckStatus  # noqa: F401 — import sanity
 
     async def _probe() -> str:
-        from vesma.mcp_server import _dispatch
+        from unittest.mock import MagicMock
 
-        out = await _dispatch("vesma_search", {"query": "q", "status": "\x1b[31mBAD"})
+        from vesma import mcp_server
+
+        monkeypatch.setattr(mcp_server, "get_manager", lambda: MagicMock())
+        monkeypatch.setattr(mcp_server, "_emit_codegraph_hint", lambda *a, **k: None)
+        out = await mcp_server._dispatch("vesma_search", {"query": "q", "status": "\x1b[31mBAD"})
         assert isinstance(out, str)
         return out
 
     out = asyncio.run(_probe())
     assert out.startswith("❌ Invalid status"), out
     assert "\x1b" not in out, out
+
+
+def test_vesma_code_internal_failure_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cascade A4-1/Q4-4: the vesma_code total-envelope pin (§4.1 seam).
+
+    An internal failure of the handler must render the FIXED four-key
+    machine envelope (status "error", reason "internal_error", a minted
+    run_id, detail "internal_failure") — never escape to the wire as a
+    protocol error carrying SDK/store text, and never drift in shape.
+    """
+    import json as _json
+
+    from vesma import mcp_server
+
+    async def _boom(arguments: dict) -> str:
+        raise RuntimeError("internal probe failure")
+
+    monkeypatch.setattr(mcp_server, "_handle_vesma_code_text", _boom)
+    result = asyncio.run(mcp_server._call_tool_dispatch("vesma_code", {}))
+    body = _json.loads(result[0].text)
+    assert body["status"] == "error", body
+    assert body["reason"] == "internal_error", body
+    assert body["detail"] == "internal_failure", body
+    assert isinstance(body["run_id"], str) and len(body["run_id"]) == 32, body
+    assert set(body) == {"status", "reason", "run_id", "detail"}, body
+    assert "internal probe failure" not in result[0].text  # no exc text on the wire
+    # Cascade A5-1/S5-1/Q5-1/D5-1/K5-1: the verb ledger must record
+    # status='error' (not a green 'ok') for the enveloped failure.
+    import inspect
+
+    src = inspect.getsource(mcp_server.call_tool)
+    assert "_VESMA_CODE_FAILED" in src or "vesma_code_failed" in src, (
+        "call_tool does not consume _VESMA_CODE_FAILED — the Q4-5/A5-1 "
+        "verb-row telemetry fix was removed"
+    )
+
+
+def test_sanitize_detail_redacts_paths_keeps_remediation() -> None:
+    """Cascade A4-2/D4-3/Q4-7/K4-2: _sanitize_detail pins (CWE-209).
+
+    Absolute POSIX and Windows-style paths redact; relative pointers,
+    fractions and dates survive; control chars strip; >600 capped; the
+    remediation text is not word-merged across newlines.
+    """
+    from vesma.mcp_server import _sanitize_detail
+
+    out = _sanitize_detail("cannot open /home/u/vault/x.db: locked")
+    assert "<path>" in out and "/home/u" not in out, out
+    out = _sanitize_detail("cannot open C:\\Users\\dev\\store.sqlite3")
+    assert "<path>" in out and "Users" not in out, out
+    out = _sanitize_detail("invalid tags: 'x'\nHint: use comma-separated tags")
+    assert "\n" not in out and "Hint: use" in out, out  # newline → space, hint intact
+    out = _sanitize_detail("invalid ratio 1/2 and run bash scripts/gen-proto.sh")
+    assert "1/2" in out, out  # fractions survive (no leading slash)
+    assert "scripts/gen-proto.sh" in out, out  # relative pointers survive
+    assert len(_sanitize_detail("y" * 800)) == 600
+
+
+def test_refusal_bodies_are_suffix_exempt_and_dicts_parse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cascade A4-3/D4-2: refusal bodies are suffix-exempt in the
+    product; dict bodies carry the armed suffixes by the recorded D4-2
+    contract (archcom open question 20280615) — only the JSON prefix
+    must stay parseable. A success TEXT body still carries the suffix.
+    """
+    from unittest.mock import MagicMock
+
+    from vesma import mcp_server
+
+    mgr = MagicMock()
+    monkeypatch.setattr(mcp_server, "get_manager", lambda: mgr)
+    monkeypatch.setattr(
+        mcp_server, "_server_update_state", {"checked": True, "pending": "⚠️ upgrade pending"}
+    )
+    monkeypatch.setattr(
+        mcp_server, "_checkpoint_tracker", {"calls_since_save": 99, "last_save_ts": 1.0}
+    )
+
+    refusal = asyncio.run(mcp_server._call_tool_dispatch(_UNKNOWN_TOOL, {}))
+    assert refusal[0].text == f"❌ Unknown tool: {_UNKNOWN_TOOL}", refusal
+
+    async def _dict_refusal(name: str, arguments: dict) -> list:
+        from vesma.mcp_server import TextContent
+
+        return [TextContent(type="text", text='{"error": "boom"}')]
+
+    monkeypatch.setattr(mcp_server, "_dispatch", _dict_refusal)
+    dict_body = asyncio.run(mcp_server._call_tool_dispatch("vesma_awareness", {}))
+    # Cascade D4-2 (recorded open question 20280615): dict bodies DO carry
+    # the suffixes when armed — the JSON PREFIX must stay parseable; the
+    # separate-TextContent fix flips this deliberately with the decision.
+    import json as _json
+
+    _json.loads(dict_body[0].text.split("⚠️")[0].rstrip())

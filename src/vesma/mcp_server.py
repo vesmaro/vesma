@@ -2523,6 +2523,11 @@ _KNOWN_TOOLS_CACHE: frozenset[str] | None = None
 #: 'refused' nuance lives HERE: error-status + the response body's
 #: ``reason``. Task-context scoped: concurrent tool calls never bleed.
 _RETRIEVE_REFUSED: ContextVar[bool] = ContextVar("vesma_retrieve_refused", default=False)
+#: Cascade Q4-5: set by the vesma_code total-envelope when the handler
+#: failed internally — call_tool's verb row records status="error" instead
+#: of a green 'ok' for a failed call (telemetry must see sandbox-adjacent
+#: breakage).
+_VESMA_CODE_FAILED: ContextVar[bool] = ContextVar("vesma_code_failed", default=False)
 
 
 async def _known_tool_names() -> frozenset[str]:
@@ -2530,7 +2535,9 @@ async def _known_tool_names() -> frozenset[str]:
 
     A client-supplied unknown name collapses to the fixed verb
     ``unknown``: Prometheus label cardinality must stay bounded
-    (RL-S2), the raw name is never stored. Cached after the first call.
+    (RL-S2), the raw name is never stored. Cached after the first
+    successful call; a list_tools failure is never memoized — the next
+    call retries (cascade S3-1).
     """
     global _KNOWN_TOOLS_CACHE
     if _KNOWN_TOOLS_CACHE is None:
@@ -2578,8 +2585,12 @@ def _sanitize_detail(text: str) -> str:
     """
     import re as _re
 
-    cleaned = "".join(ch for ch in text if ch.isprintable())
-    cleaned = _re.sub(r"(?:/?[\w.\-]+(?:/[\w.\-]+)+)", "<path>", cleaned)
+    cleaned = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = "".join(ch for ch in cleaned if ch.isprintable())
+    # Absolute-looking path spans only (leading / or drive-letter backslash
+    # form): relative pointers ("scripts/gen-proto.sh"), fractions and
+    # dates survive; POSIX, dotfile and Windows-style paths redact.
+    cleaned = _re.sub(r"(?:/|\\)[\w.\-]+(?:(?:/|\\)[\w.\-]+)+", "<path>", cleaned)
     return cleaned[:600]
 
 
@@ -2615,6 +2626,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     # context is reused across sequential awaits — never inherit the
     # previous call's verdict).
     refused_token = _RETRIEVE_REFUSED.set(False)
+    code_failed_token = _VESMA_CODE_FAILED.set(False)
     try:
         result = await _call_tool_dispatch(name, arguments)
     except Exception:
@@ -2631,6 +2643,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     finally:
         retrieve_refused = _RETRIEVE_REFUSED.get()
         _RETRIEVE_REFUSED.reset(refused_token)
+        vesma_code_failed = _VESMA_CODE_FAILED.get()
+        _VESMA_CODE_FAILED.reset(code_failed_token)
     with contextlib.suppress(Exception):  # guest contract
         get_manager().record_verb_vitals(
             surface="mcp",
@@ -2642,7 +2656,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             # 'refused' status (live-sidecar CHECK widening is
             # forbidden), so the nuance rides the error status; the
             # response body's reason stays the human/audit surface.
-            status="error" if retrieve_refused else "ok",
+            status="error" if (retrieve_refused or vesma_code_failed) else "ok",
             latency_ms=(_time.monotonic() - t0) * 1000,
             project=verb_project,
             agent=verb_agent,
@@ -2693,7 +2707,9 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
             # log only (the wire must not carry store paths/SDK text).
             import uuid
 
-            logger.exception("Tool vesma_code failed: %s", exc)
+            run_id = uuid.uuid4().hex
+            _VESMA_CODE_FAILED.set(True)  # cascade Q4-5: the verb row records 'error'
+            logger.exception("Tool vesma_code failed (run_id=%s): %s", run_id, exc)
             return [
                 TextContent(
                     type="text",
@@ -2701,7 +2717,7 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
                         {
                             "status": "error",
                             "reason": "internal_error",
-                            "run_id": uuid.uuid4().hex,
+                            "run_id": run_id,
                             "detail": "internal_failure",
                         },
                         default=str,
@@ -2733,12 +2749,10 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
         # row-ownership refusals (assert_rows_owned /
         # enforce_bulk_rename_prefixes — base class) stay hintless: a
         # foreign-ROW mutation has no specialist-shaped fix.
-        # _sanitize_detail, not _sanitize_echo: the exception message is
-        # SERVER-authored remediation text (the loud-refusal contract,
-        # ADR-0050 §4 — the refusal must name the sanctioned namespace
-        # past the message's own «write under …» clause), and the echo
-        # cap (120) truncates that tail away; the detail sanitizer is
-        # the exception-message channel per its own S3-3 docstring.
+        # Cascade wave-4: typed violations carry the reject-LOUD remediation
+        # (the sanctioned namespace, the specialist hint) — _sanitize_detail
+        # (600 cap, path redaction) keeps it whole; _sanitize_echo's 120
+        # cap truncates the message before the sanctioned namespace.
         text = f"❌ Namespace violation (ADR-0050):\n{_sanitize_detail(str(exc))}"
         if isinstance(exc, AgentNamespaceViolationError):
             text = (
@@ -2750,7 +2764,7 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
             )
         return [TextContent(type="text", text=text)]
     except TagContractError as exc:
-        tag_text = f"❌ Tag contract violation:\n{_sanitize_echo(str(exc))}"
+        tag_text = f"❌ Tag contract violation:\n{_sanitize_detail(str(exc))}"
         return [TextContent(type="text", text=tag_text)]
     except Exception as exc:
         logger.exception("Tool %s failed: %s", name, exc)
@@ -2778,6 +2792,13 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
     # CWE-209 pins against suite ORDER (the fixture, not the product,
     # kept them stable) and (b) forge multi-line "server" output after a
     # failure line. The suffixes keep riding SUCCESS bodies only.
+    # Cascade D4-2 (recorded, NOT silently fixed): dict bodies DO carry
+    # the suffixes when the reminder is armed, which breaks json.loads
+    # for strict machine consumers — the clean fix is separate-TextContent
+    # delivery (the heartbeat pattern), a wire-contract change owned by
+    # the archcom open question (store escalation card 20280615,
+    # project:vesma). The #464 upgrade-notice pins require notice delivery
+    # on dict bodies today, so the exemption cannot extend silently.
     if not text.startswith("❌"):
         if update_hint:
             text += update_hint
@@ -3050,7 +3071,7 @@ def _handle_export(mgr: Any, args: dict[str, Any]) -> dict[str, Any]:
             row_filter=cross_read_row_filter,
         )
     except Exception as exc:  # surface a clean error to the caller
-        return {"error": f"Export failed: {exc}"}
+        return {"error": _sanitize_detail(f"Export failed: {exc}")}
 
     return {
         "path": str(result.path),
@@ -3219,7 +3240,7 @@ def _handle_import(mgr: Any, args: dict[str, Any]) -> dict[str, Any]:
             passphrase=passphrase,
         )
     except Exception as exc:  # surface a clean error to the caller
-        return {"error": f"Import failed: {exc}"}
+        return {"error": _sanitize_detail(f"Import failed: {exc}")}
 
     return {
         "mode": result.mode,
@@ -3345,9 +3366,12 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
     # embedded store). Every namespace behavior below keys on it; None
     # keeps each surface byte-identical to its pre-W3 contract.
     identity: McpIdentity | None = current_identity()
-    # PG-0.5: the native auto-index hint rides EVERY dispatch — one
-    # cut-in point, cheap (flag + queue put), failure-isolated below.
-    _emit_codegraph_hint(mgr, args)
+    # PG-0.5: the native auto-index hint rides every dispatch of a
+    # MANIFEST-KNOWN tool (cascade S4-1: on the fail-open empty-allowlist
+    # window the hint is skipped too — a hostile unknown-name flood must
+    # not enqueue index jobs keyed on the caller's "project").
+    if known:
+        _emit_codegraph_hint(mgr, args)
 
     # ── vesma_add ──────────────────────────────────────────────────────────
     if name == "vesma_add":
@@ -3415,7 +3439,9 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
                 # Cascade S2-2: the caller-supplied status string is echoed
                 # into a refusal body — sanitize it against control-char /
                 # ANSI injection (CWE-150) like the unknown-tool echo.
-                return f"❌ Invalid status '{_sanitize_echo(status_str)}'. Valid values: {valid}"
+                return (
+                    f"❌ Invalid status '{_sanitize_echo(str(status_str))}'. Valid values: {valid}"
+                )
         results = mgr.search(
             query=args["query"],
             tags=args.get("tags"),
@@ -4393,9 +4419,9 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
     # ADR-0055 W2 defense-in-depth: this line is normally UNREACHABLE —
     # _dispatch's head refuses unknown names against the manifest
     # allowlist before any store work. It stays as the backstop if the
-    # manifest and the dispatch map ever drift apart (the routing pin in
-    # tests/test_mcp_server.py guards each manifest name through
-    # _dispatch). ADR-0055 W2 semantics: an unknown tool is
+    # manifest and the dispatch map ever drift apart (the routing pin
+    # guards a 17-name sample through _dispatch; EXPECTED_TOOL_COUNT
+    # guards the manifest size). ADR-0055 W2 semantics: an unknown tool is
     # a SEMANTIC tool error, not a success with text — the ❌ prefix is
     # what _on_call_tool reads to set isError=True on the wire; without
     # it a nonexistent tool looked delivered and the resilience replay

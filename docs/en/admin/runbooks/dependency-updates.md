@@ -57,13 +57,17 @@ Expected outcomes:
 > **The MCP floor leg is a second, ignore-free audit surface** (ADR-0055 W1,
 > amended 2026-12-14): `make ci-floor` runs `pip-audit` on the mcp==2.2.0
 > floor profile with ZERO ignore flags — it must stay CLEAN. Never apply
-> the "add an ignore" guidance above to the floor leg: an advisory with an
+> the "add an ignore" guidance (see "Advisory-ignore policy" below) to the floor leg: an advisory with an
 > available fix moves the floor instead (owner directive; see the ADR-0055
 > amendment and the five-CVE rationale). Only a NO-fix advisory (the
 > PYSEC-2026-4146 pyjwt class, #476) may ever take a tracked ignore — and
 > since the 2026-12-14 drop (cascade S2-4: the advisory does not fire on
 > the locked pyjwt 2.15.1) NO ignore exists in any audit surface; if one
-> re-fires, a tracked no-fix ignore would live in `make security`. The
+> re-fires on the lock profile, a tracked no-fix ignore (#476 pattern)
+> may live in `make security`. A NO-fix advisory on the FLOOR profile
+> itself (the mcp-floor leg) has no ignore remedy: the leg goes
+> loud-red BY DESIGN and the answer is the ADR-0055 revisit trigger
+> (committee decides a floor move). The
 > `mcp` floor lives in the pin families: `mcp>=2.2,<3.0` since 2026-12-14.
 
 ## Full dependency refresh
@@ -94,9 +98,11 @@ The standing rules:
   `--ignore-vuln` flag to `make security` AND ci.yml verify AND
   local-ci.sh together (all three must stay uniform), with the #476-style
   tracking comment and a drop condition.
-- The floor leg NEVER takes an ignore — it must audit CLEAN; a no-fix
-  advisory there is answered by the tracked-ignore pattern documented in
-  `scripts/ci-floor.sh`'s header only after it actually fires.
+- The floor leg NEVER takes an ignore — it must audit CLEAN. A no-fix
+  advisory on the floor profile itself is answered ONLY by the ADR-0055
+  revisit trigger (committee decides a floor move); the tracked-ignore
+  pattern in `scripts/ci-floor.sh`'s header applies to the lock-profile
+  surfaces alone.
 
 Run `make verify` after any change to the audit posture.
 
