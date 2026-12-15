@@ -2733,7 +2733,13 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
         # row-ownership refusals (assert_rows_owned /
         # enforce_bulk_rename_prefixes — base class) stay hintless: a
         # foreign-ROW mutation has no specialist-shaped fix.
-        text = f"❌ Namespace violation (ADR-0050):\n{_sanitize_echo(str(exc))}"
+        # _sanitize_detail, not _sanitize_echo: the exception message is
+        # SERVER-authored remediation text (the loud-refusal contract,
+        # ADR-0050 §4 — the refusal must name the sanctioned namespace
+        # past the message's own «write under …» clause), and the echo
+        # cap (120) truncates that tail away; the detail sanitizer is
+        # the exception-message channel per its own S3-3 docstring.
+        text = f"❌ Namespace violation (ADR-0050):\n{_sanitize_detail(str(exc))}"
         if isinstance(exc, AgentNamespaceViolationError):
             text = (
                 f"{text}\n"
