@@ -31,11 +31,9 @@
 # (cascade Q3-7/Q3-8: the caller OWNS its import runtime — pass both when
 # they differ, as the ci-floor leg does):
 #   GEN python (protoc): $PYTHON → ./.venv/bin/python → PATH python
-#   RUNTIME python (guard): $RUNTIME_PY → $PYTHON → ./.venv/bin/python →
-#     PATH python — an explicit $RUNTIME_PY is the caller's declared
-#     import runtime and wins; without it an explicit $PYTHON anchors
-#     (declare both when they differ); the repo venv anchors only when
-#     neither is set.
+#   RUNTIME python (guard): $RUNTIME_PY → $PYTHON → ./.venv/bin/python
+#     (fail-loud if a declared runtime is not executable; no silent
+#     PATH fallback)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -59,7 +57,8 @@ if [ -n "${RUNTIME_PY:-}" ] || [ -n "${PYTHON:-}" ]; then
   # to PATH python re-opens the wave-A foreign-venv class.
   [ -x "${RUNTIME_PY}" ] || { echo "gen-proto: declared runtime not executable: ${RUNTIME_PY}" >&2; exit 2; }
 fi
-[ -x "${RUNTIME_PY}" ] || RUNTIME_PY="python"
+# (No PATH-python fallback: a declared-but-missing runtime exits above;
+# without any declaration the repo venv anchors, per the header.)
 GEN_DIR="federation/gen/python"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT

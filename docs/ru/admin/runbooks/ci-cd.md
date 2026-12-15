@@ -77,7 +77,7 @@ scripts/residue-check.sh отдельно); `--build` добавляет сбо�
 MCP-поверхность и pip-audit, который обязан быть ЧИСТЫМ (ADR-0055 W1).
 
 Локальная сборка образа с smoke-ом (то, что делает job `build-container`, —
-легаси-CI хук `vesma --help` внутри образа):
+канонический CLI smoke `vesma --help` внутри образа):
 
 ```bash
 buildah bud -t vesma:test .

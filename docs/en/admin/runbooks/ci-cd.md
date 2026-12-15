@@ -75,7 +75,7 @@ throwaway `.venv-floor` (py3.12), mcp pinned to the declared floor
 surface and a pip-audit that must come back CLEAN (ADR-0055 W1).
 
 A local image build with smoke (what the `build-container` job does — the
-legacy `vesma --help` hook inside the image):
+canonical `vesma --help` smoke inside the image):
 
 ```bash
 buildah bud -t vesma:test .

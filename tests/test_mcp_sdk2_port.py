@@ -741,13 +741,10 @@ def test_sanitize_detail_redacts_paths_keeps_remediation() -> None:
 def test_refusal_bodies_are_suffix_exempt_and_dicts_parse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cascade A4-3/D4-2: refusal AND dict bodies carry no suffixes.
-
-    With the tracker armed and the upgrade notice pending, an unknown-tool
-    refusal and a dict body must render bare (the refusal exact-equality
-    and the dict json.loads both hold) — the exemption lives in the
-    PRODUCT, not in the test fixture; a success TEXT body still carries
-    the suffix.
+    """Cascade A4-3/D4-2: refusal bodies are suffix-exempt in the
+    product; dict bodies carry the armed suffixes by the recorded D4-2
+    contract (archcom open question 20280615) — only the JSON prefix
+    must stay parseable. A success TEXT body still carries the suffix.
     """
     from unittest.mock import MagicMock
 
