@@ -119,5 +119,5 @@ Unknown prefixes not listed here are **rejected** in strict mode.
 ## See also
 
 - Instruction `vesma-memory-ops.instructions.md`
-- [Tag Contract (user docs)](../../docs/en/user/tag-contract.md)
+- Tag Contract (user docs) — the full schema reference lives in the pack's user docs, `docs/en/user/tag-contract.md` (named here structurally: this skill ships without a `docs/` sibling, so the path is a locator, not a link)
 
