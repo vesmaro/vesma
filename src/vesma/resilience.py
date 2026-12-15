@@ -1229,6 +1229,10 @@ def core_answer_accepted(answer: Any) -> bool:
       refusal rendering is recognizable even if ``isError`` ever
       regresses — a regression must degrade to loud re-delivery
       attempts, never to silent spool deletion);
+    * an error-dict body (``{'error': ...}`` / ``{'status': 'error',
+      ...}`` prefix) — the recorded second error convention (cascade
+      Q4-2/card 20280615; consumer-side only, the wire isError semantics
+      await the archcom resolution);
     * a malformed answer with no ``result`` object (a valid MCP success
       always carries one — this plane never refuses quietly; the
       production leg classifies malformed answers as TRANSIENT —

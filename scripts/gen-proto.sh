@@ -54,6 +54,11 @@ fi
 # explicit $RUNTIME_PY (the caller's declared import runtime), else the
 # explicit $PYTHON, else the repo venv.
 RUNTIME_PY="${RUNTIME_PY:-${PYTHON:-.venv/bin/python}}"
+if [ -n "${RUNTIME_PY:-}" ] || [ -n "${PYTHON:-}" ]; then
+  # Cascade D5-3/Q5-5: a DECLARED runtime must exist — silent degradation
+  # to PATH python re-opens the wave-A foreign-venv class.
+  [ -x "${RUNTIME_PY}" ] || { echo "gen-proto: declared runtime not executable: ${RUNTIME_PY}" >&2; exit 2; }
+fi
 [ -x "${RUNTIME_PY}" ] || RUNTIME_PY="python"
 GEN_DIR="federation/gen/python"
 TMP_DIR="$(mktemp -d)"
@@ -116,7 +121,7 @@ runtime is older (protobuf ≥ 5.27 cross-version guarantee). The runtime
 side is the protobuf installed in the GUARD ANCHOR interpreter above —
 the worktree venv that imports the stubs. A foreign generation
 interpreter producing a different gencode major is exactly this failure:
-re-run with PYTHON=/path/to/the/target/venv/bin/python. Fix the
+re-run with RUNTIME_PY=/path/to/the/target/venv/bin/python (and/or PYTHON= for the generation side). Fix the
 environment first, e.g.:
 
   uv sync --extra dev    # align grpc_tools with the pinned protobuf
