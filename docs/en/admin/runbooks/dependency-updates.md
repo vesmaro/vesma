@@ -98,9 +98,11 @@ The standing rules:
   `--ignore-vuln` flag to `make security` AND ci.yml verify AND
   local-ci.sh together (all three must stay uniform), with the #476-style
   tracking comment and a drop condition.
-- The floor leg NEVER takes an ignore — it must audit CLEAN; a no-fix
-  advisory there is answered by the tracked-ignore pattern documented in
-  `scripts/ci-floor.sh`'s header only after it actually fires.
+- The floor leg NEVER takes an ignore — it must audit CLEAN. A no-fix
+  advisory on the floor profile itself is answered ONLY by the ADR-0055
+  revisit trigger (committee decides a floor move); the tracked-ignore
+  pattern in `scripts/ci-floor.sh`'s header applies to the lock-profile
+  surfaces alone.
 
 Run `make verify` after any change to the audit posture.
 
