@@ -54,6 +54,7 @@ import os
 import re
 import shutil
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -293,6 +294,33 @@ ZCODE_CARRIER_SKILLS_NOTE = (
     "flat skills handled by the zcode plugin carrier (agent-plugins/vesma) "
     "— flat copies removed (stamped-only)"
 )
+
+#: Per-channel MCP tool naming for the pack agents (2026-12-15): an MCP
+#: server raised by a harness PLUGIN is session-visible under the
+#: ``mcp__plugin_<plugin>_<server>__<tool>`` namespace (verified against
+#: the zcode harness bundle) — for the vesma plugin (server ``vesma``)
+#: that is ``mcp__plugin_vesma_vesma__<tool>``. The bare
+#: ``mcp__vesma__vesma_<tool>`` spelling is only valid when the server is
+#: registered manually in the harness config. A bare-named ``tools:``
+#: list under a plugin deployment makes the harness REFUSE the agent
+#: spawn entirely ("Required MCP tool is not available in the parent MCP
+#: snapshot") — so the deploy leg rewrites the agents' ``tools:`` lists
+#: to the prefixed form when a zcode plugin carrier serves MCP, and keeps
+#: the bare form for manual-config deployments.
+BARE_TOOL_PREFIX = "mcp__vesma__"
+PLUGIN_TOOL_PREFIX = "mcp__plugin_vesma_vesma__"
+
+
+def rewrite_plugin_tool_names(content: str) -> str:
+    """Bare ``mcp__vesma__<tool>`` tool names -> the plugin-carrier form.
+
+    The rewrite boundary is the server namespace ``mcp__vesma__`` (the
+    tool name itself keeps its ``vesma_`` lead:
+    ``mcp__vesma__vesma_search`` -> ``mcp__plugin_vesma_vesma__vesma_search``).
+    Idempotent — the plugin form does not contain the bare prefix and
+    passes through unchanged.
+    """
+    return content.replace(BARE_TOOL_PREFIX, PLUGIN_TOOL_PREFIX)
 
 
 @dataclass(frozen=True)
@@ -1351,7 +1379,12 @@ class IntegrationManager:
             for src in files:
                 rel = src.relative_to(self.pack_root / kind.value)
                 dest = target.dest_for(kind.value, rel)
-                file_result = self._deploy_file(src, dest, dry_run=dry_run)
+                transform = (
+                    rewrite_plugin_tool_names
+                    if kind is ArtefactKind.AGENTS and self._carrier_serves_mcp(target)
+                    else None
+                )
+                file_result = self._deploy_file(src, dest, dry_run=dry_run, transform=transform)
                 result.files.append(file_result)
 
         agents_md_dest = target.deploy_map.get(ArtefactKind.AGENTS_MD.value)
@@ -1359,6 +1392,22 @@ class IntegrationManager:
             result.files.append(self._deploy_agents_md(agents_md_dest, dry_run=dry_run))
 
         return result
+
+    def _carrier_serves_mcp(self, target: Target) -> bool:
+        """True when a live zcode plugin carrier serves this target's MCP.
+
+        The per-channel naming gate (2026-12-15): the same presence signal
+        as the MCP-registration skip (:data:`ZCODE_CARRIER_TARGETS` + a
+        detected carrier) — plugin-served MCP exposes the tools under the
+        ``mcp__plugin_vesma_vesma__`` namespace, so the agents' ``tools:``
+        lists deploy in the prefixed form. Carrier-less targets keep the
+        bare ``mcp__vesma__vesma_`` spelling (manual harness-config
+        registration).
+        """
+        return (
+            target.name in ZCODE_CARRIER_TARGETS
+            and find_zcode_plugin_carrier(self.home) is not None
+        )
 
     def _carrier_owns_skills(self, target: Target) -> bool:
         """True when the zcode plugin carrier owns this target's skills surface.
@@ -1371,10 +1420,7 @@ class IntegrationManager:
         ``agents`` compat layer shares its format with carrier-less
         harnesses, which keep their own story when no carrier is installed).
         """
-        return (
-            target.name in ZCODE_CARRIER_TARGETS
-            and find_zcode_plugin_carrier(self.home) is not None
-        )
+        return self._carrier_serves_mcp(target)
 
     def _skip_carrier_skills(
         self, target: Target, files: list[Path], dest_dir: Path, *, dry_run: bool
@@ -1520,8 +1566,20 @@ class IntegrationManager:
             ),
         )
 
-    def _deploy_file(self, src: Path, dest: Path, *, dry_run: bool) -> FileResult:
+    def _deploy_file(
+        self,
+        src: Path,
+        dest: Path,
+        *,
+        dry_run: bool,
+        transform: Callable[[str], str] | None = None,
+    ) -> FileResult:
         """Deploy a single file, returning the outcome.
+
+        ``transform`` applies a deploy-channel rewrite to the pack content
+        BEFORE stamping (the agents' per-channel MCP tool naming, 2026-12-
+        15) — the comparison against an existing destination runs over the
+        TRANSFORMED bytes, so a channel switch redeploys honestly.
 
         Issue #448 (multi-target one-pass contract): a destination file we
         cannot parse (non-UTF-8) is reported SKIPPED and left untouched —
@@ -1531,6 +1589,8 @@ class IntegrationManager:
         never deployed.
         """
         content = src.read_text(encoding="utf-8")
+        if transform is not None:
+            content = transform(content)
         stamped = stamp_content(
             content, self.version, line_comment=src.suffix in LINE_COMMENT_SUFFIXES
         )

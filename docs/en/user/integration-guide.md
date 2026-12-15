@@ -101,6 +101,17 @@ native user-level agent surface — today the `zcode` target
 `targets.yaml` deploy line (`agents: <dir>/`) — the deploy engine, verify,
 and uninstall are kind-generic already.
 
+**Tool naming per channel:** the `tools:` lists in the deployed agent
+files name the vesma MCP tools the way the running harness exposes them.
+Under the zcode plugin carrier (`agent-plugins/vesma`) the MCP server is
+plugin-raised, so tools are session-visible as
+`mcp__plugin_vesma_vesma_<tool>` — deploy rewrites the lists to that
+prefixed form automatically when the carrier is present. The bare
+`mcp__vesma__vesma_<tool>` spelling applies only to a manual
+harness-config registration (setup without the carrier). A bare-named
+agent file under a plugin deployment makes the harness refuse the agent
+spawn entirely.
+
 **Independence pin:** the agents are vesma-branded and harness-independent —
 their methodology is the pack's own (`vesma-housekeeping`,
 `vesma-tag-contract` skills), their tool profile speaks only the vesma MCP

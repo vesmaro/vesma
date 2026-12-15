@@ -24,7 +24,9 @@ import yaml
 from typer.testing import CliRunner
 
 from vesma.cli.integration import (
+    BARE_TOOL_PREFIX,
     PLUGIN_CARRIER_MCP_NOTE,
+    PLUGIN_TOOL_PREFIX,
     SCHEMAS_MANIFEST_NAME,
     SCHEMAS_SOURCE_PIN,
     ZCODE_CARRIER_MCP_NOTE,
@@ -41,6 +43,7 @@ from vesma.cli.integration import (
     make_stamp,
     read_agents_md_version,
     read_stamp,
+    rewrite_plugin_tool_names,
     schemas_manifest,
     stamp_content,
 )
@@ -6050,3 +6053,137 @@ class TestAgentsKind:
         targets = yaml.safe_load((pack_root / "targets.yaml").read_text(encoding="utf-8"))
         zcode = targets["targets"]["zcode"]
         assert zcode["deploy"]["agents"] == "~/.zcode/agents/"
+
+
+class TestAgentToolNamingPerChannel:
+    """Per-channel MCP tool naming for the pack agents (2026-12-15).
+
+    An MCP server raised by a harness PLUGIN is session-visible as
+    ``mcp__plugin_vesma_vesma__<tool>``; the bare ``mcp__vesma__vesma_*``
+    spelling only works for a manual harness-config registration. A
+    bare-named ``tools:`` list under a plugin deployment makes the harness
+    REFUSE the agent spawn entirely ("Required MCP tool is not available
+    in the parent MCP snapshot") — so the deploy leg rewrites the agents'
+    ``tools:`` lists when a zcode plugin carrier serves MCP, and keeps the
+    bare form otherwise.
+    """
+
+    BARE = "mcp__vesma__vesma_search"
+    PREFIXED = "mcp__plugin_vesma_vesma__vesma_search"
+
+    @pytest.fixture
+    def naming_pack(self, tmp_path: Path) -> Path:
+        """A pack whose agents carry bare-named tools: lists (the manual-
+        registration spelling), plus a zcode target with an agents line."""
+        fake_home = tmp_path / "fake-home"
+        (fake_home / ".zcode" / "cli").mkdir(parents=True)
+        pack = tmp_path / "integrations"
+        (pack / "agents").mkdir(parents=True)
+        (pack / "agents" / "vesma-curator.md").write_text(
+            "---\n"
+            "name: vesma-curator\n"
+            "description: curator\n"
+            "tools:\n"
+            f"  - {BARE_TOOL_PREFIX}vesma_search\n"
+            f"  - {BARE_TOOL_PREFIX}vesma_add\n"
+            "user-invocable: false\n"
+            "---\n\n# Curator\n",
+            encoding="utf-8",
+        )
+        (pack / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "zcode": {
+                            "detect": [{"path": "~/.zcode"}],
+                            "deploy": {"agents": "~/.zcode/agents/"},
+                            "layout": "nested",
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return pack
+
+    @pytest.fixture
+    def naming_manager(self, naming_pack: Path, monkeypatch: pytest.MonkeyPatch):
+        home = naming_pack.parent / "fake-home"
+        monkeypatch.setenv("HOME", str(home))
+        cfg = load_targets(naming_pack / "targets.yaml", home=home)
+        return (
+            IntegrationManager(
+                version="9.9.9", pack_root=naming_pack, targets_config=cfg, home=home
+            ),
+            home,
+        )
+
+    @staticmethod
+    def _install_carrier(home: Path) -> None:
+        vesma = home / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+        pkg = vesma / "6.19.0" / ".zcode-plugin"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "plugin.json").write_text(
+            json.dumps({"name": "vesma", "version": "6.19.0"}), encoding="utf-8"
+        )
+
+    def test_rewrite_is_exact_and_idempotent(self) -> None:
+        assert rewrite_plugin_tool_names(f"  - {self.BARE}\n") == f"  - {self.PREFIXED}\n"
+        already = f"  - {self.PREFIXED}\n"
+        assert rewrite_plugin_tool_names(already) == already
+        plain = "no tool names here\n"
+        assert rewrite_plugin_tool_names(plain) == plain
+
+    def test_deploy_prefixes_tool_names_under_carrier(
+        self, naming_manager: IntegrationManager
+    ) -> None:
+        mgr, home = naming_manager
+        self._install_carrier(home)
+        result = mgr.deploy("zcode")
+        assert result.deployed_count == 1
+        curator = (home / ".zcode" / "agents" / "vesma-curator.md").read_text(encoding="utf-8")
+        assert self.PREFIXED in curator
+        assert BARE_TOOL_PREFIX not in curator
+        assert read_stamp(curator) == "9.9.9"
+        assert curator.startswith("---\n"), "frontmatter stays a valid agent file"
+
+    def test_deploy_keeps_bare_names_without_carrier(
+        self, naming_manager: IntegrationManager
+    ) -> None:
+        mgr, home = naming_manager
+        mgr.deploy("zcode")
+        curator = (home / ".zcode" / "agents" / "vesma-curator.md").read_text(encoding="utf-8")
+        assert self.BARE in curator
+        assert PLUGIN_TOOL_PREFIX not in curator
+
+    def test_channel_switch_redeploys_prefixed(self, naming_manager: IntegrationManager) -> None:
+        """Deploy bare first, install the carrier, deploy again: the
+        transformed-bytes comparison must report UPDATED (never a false
+        CURRENT over a channel switch) and the file ends up prefixed."""
+        mgr, home = naming_manager
+        mgr.deploy("zcode")
+        self._install_carrier(home)
+        result = mgr.deploy("zcode")
+        row = next(r for r in result.files if r.destination.name == "vesma-curator.md")
+        assert row.status == DeployStatus.UPDATED
+        curator = (home / ".zcode" / "agents" / "vesma-curator.md").read_text(encoding="utf-8")
+        assert self.PREFIXED in curator and BARE_TOOL_PREFIX not in curator
+
+    def test_idempotent_second_run_current_under_carrier(
+        self, naming_manager: IntegrationManager
+    ) -> None:
+        mgr, home = naming_manager
+        self._install_carrier(home)
+        mgr.deploy("zcode")
+        result = mgr.deploy("zcode")
+        row = next(r for r in result.files if r.destination.name == "vesma-curator.md")
+        assert row.status == DeployStatus.CURRENT
+
+    def test_shipped_pack_agents_carry_bare_pack_spelling(self) -> None:
+        """The PACK source keeps the bare spelling (the manual-registration
+        form is the neutral source form); the channel rewrite is a deploy
+        concern, never baked into the pack."""
+        pack_root = Path(__file__).resolve().parent.parent / "integrations"
+        curator = (pack_root / "agents" / "vesma-curator.md").read_text(encoding="utf-8")
+        assert BARE_TOOL_PREFIX in curator
+        assert PLUGIN_TOOL_PREFIX not in curator
