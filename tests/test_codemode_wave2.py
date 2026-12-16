@@ -343,9 +343,10 @@ class TestCachePolicy:
         assert mutation_cacheable("vesma_compress", {"text": "x" * 600})
         assert mutation_cacheable("vesma_usage_report", {"metrics_id": 1, "block_ids_touched": []})
         assert mutation_cacheable("vesma_filter", {"memory_id": "m"})
-        # workflow: pure reads only
-        assert mutation_cacheable("vesma_workflow", {"memory_id": "m", "action": "get"})
-        assert mutation_cacheable("vesma_workflow", {"memory_id": "m", "action": "history"})
+        # workflow: NEVER cached (any action) — a cached get/history would
+        # serve the pre-transition projection after a later set (card 86ad907a)
+        assert not mutation_cacheable("vesma_workflow", {"memory_id": "m", "action": "get"})
+        assert not mutation_cacheable("vesma_workflow", {"memory_id": "m", "action": "history"})
         assert not mutation_cacheable("vesma_workflow", {"memory_id": "m", "action": "set"})
         # tags: explicit dry_run preview only
         assert mutation_cacheable("vesma_tags", {"action": "rename", "dry_run": True})
