@@ -201,3 +201,128 @@ def test_bridge_roundtrip_real_subprocess(tmp_path: Path) -> None:
     assert payload["tools"] == ["echo"]
     assert payload["answer"] == "echo:hi"
     assert payload["isError"] is False
+
+
+_HANG_DRIVER = r"""
+import asyncio, json, os, sys, tempfile
+
+def _purge_stubs():
+    import sys
+    for name in [n for n in list(sys.modules) if n == "mcp" or n.startswith("mcp.")]:
+        del sys.modules[name]
+
+_purge_stubs()
+
+import uvicorn
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.server import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+import mcp.types as types
+from starlette.applications import Starlette
+from starlette.routing import Mount
+
+
+async def _amain() -> None:
+    async def _on_list_tools(ctx, params):
+        return types.ListToolsResult(
+            tools=[
+                types.Tool(
+                    name="hang",
+                    description="never answers — the dead-transport stand-in",
+                    inputSchema={"type": "object", "properties": {}},
+                )
+            ]
+        )
+
+    async def _on_call_tool(ctx, params):
+        await asyncio.Event().wait()  # never set: the silent-hang stand-in
+
+    server = Server("fake-upstream", on_list_tools=_on_list_tools, on_call_tool=_on_call_tool)
+    manager = StreamableHTTPSessionManager(server, json_response=True, stateless=True)
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _lifespan(app):
+        async with manager.run():
+            yield
+
+    app = Starlette(lifespan=_lifespan, routes=[Mount("/", app=manager.handle_request)])
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+    uv = uvicorn.Server(config)
+    serve_task = asyncio.create_task(uv.serve())
+    while not uv.started:
+        await asyncio.sleep(0.05)
+    port = uv.servers[0].sockets[0].getsockname()[1]
+    env = dict(os.environ)
+    env["VESMA_URL"] = "http://127.0.0.1:%d/mcp/" % port
+    env.pop("VESMA_TOKEN", None)
+    env["VESMA_TOKEN_FILE"] = "/nonexistent/env/file"
+    env["VESMA_BRIDGE_TOOL_TIMEOUT_S"] = "1"
+    errlog_path = os.path.join(tempfile.gettempdir(), "vesma-bridge-hang-child-stderr.log")
+    try:
+        params = StdioServerParameters(
+            command=sys.executable, args=["-m", "vesma.mcp_bridge"], env=env
+        )
+        with open(errlog_path, "w") as errlog:
+            async with stdio_client(params, errlog=errlog) as (read, write):
+                async with ClientSession(read, write) as client:
+                    await client.initialize()
+                    loop = asyncio.get_event_loop()
+                    t0 = loop.time()
+                    try:
+                        await asyncio.wait_for(client.call_tool("hang", {}), timeout=30)
+                        print(json.dumps({"verdict": "UNEXPECTED-ANSWER"}), flush=True)
+                        os._exit(0)
+                    except asyncio.TimeoutError:
+                        print(json.dumps({"verdict": "HARNESS-STALL"}), flush=True)
+                        os._exit(0)
+                    except BaseException as exc:
+                        elapsed = loop.time() - t0
+                        print(
+                            json.dumps(
+                                {
+                                    "verdict": "CONTROL-REGAINED",
+                                    "elapsed_s": round(elapsed, 1),
+                                    "exc": type(exc).__name__,
+                                }
+                            ),
+                            flush=True,
+                        )
+                        # The SDK's stdio teardown wedges after a violent child
+                        # death (and shrugs SIGTERM off) — the verdict is in,
+                        # leave before the unwind.
+                        os._exit(0)
+    finally:
+        uv.should_exit = True
+        await serve_task
+
+
+asyncio.run(_amain())
+"""
+
+
+def test_bridge_exits_on_dead_upstream_call(tmp_path: Path) -> None:
+    """The 2026-12-16 incident pin: a forwarded call whose upstream never
+    answers must NOT hold the harness forever. The bridge watchdog kills
+    the child and the client regains control (the respawn class) — an
+    eternal silent hang (HARNESS-STALL) fails this test."""
+    driver = tmp_path / "bridge_hang_driver.py"
+    driver.write_text(_HANG_DRIVER, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(driver)],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        cwd=str(Path(__file__).resolve().parents[1]),
+    )
+    assert proc.returncode == 0, (
+        f"driver failed rc={proc.returncode}\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr[-4000:]}"
+    )
+    verdict = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert verdict["verdict"] == "CONTROL-REGAINED", verdict
+    # 1 s watchdog + SDK teardown overhead; generous for slow CI, still
+    # two orders of magnitude under the eternal hang it pins against.
+    assert verdict["elapsed_s"] < 15, verdict
