@@ -281,6 +281,37 @@ def test_dr27_writes_nothing(tmp_path: Path) -> None:
     assert not (home / "vesma.db").exists()
 
 
+def test_dr27_on_host_without_service_user(tmp_path: Path, monkeypatch) -> None:
+    """A host WITHOUT the system profile (no ``vesma`` user in passwd —
+    the CI-runner class that failed the 2026-12-16 landing CI): the zones
+    read degrades to ``[]`` — no grants can exist without the uid, so an
+    empty answer is the honest one — and the check stays OK over a healthy
+    stand. The check never renders an infra limitation as a visibility
+    verdict, and the store-unavailable WARN carries a ready fix command
+    (the every-finding-has-fix-command contract)."""
+    from types import SimpleNamespace
+
+    from vesma.codegraph import acl_grant
+
+    def _no_user(*args: Any, **kwargs: Any) -> int:
+        raise acl_grant.GrantError(
+            "service user 'vesma' not found in passwd "
+            "— is the system profile installed on the host?"
+        )
+
+    monkeypatch.setattr(acl_grant, "resolve_service_uid", _no_user)
+    assert acl_grant.granted_zone_roots() == []
+    home = tmp_path / "home"
+    home.mkdir()
+    settings = SimpleNamespace(
+        db_path=home / "vesma.db",
+        vesma=SimpleNamespace(data_dir=home / "data"),
+        code_graph=SimpleNamespace(enabled=True),
+    )
+    finding = doctor_checks._dr27(lambda: settings)
+    assert finding.severity is Severity.OK
+
+
 def test_registry_scrape_agrees_with_the_real_store(tmp_path: Path) -> None:
     """The ``mode=ro`` scrape mirrors ``SQLiteStore.list_projects()``'s
     name/paths/created_at — the pin that keeps the doctor's raw read

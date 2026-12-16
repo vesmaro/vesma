@@ -433,7 +433,16 @@ def granted_zone_roots(service_user: str = "vesma") -> list[str]:
     re-verify and the doctor's graph visibility check: both need to
     know WHICH zones were granted without re-deriving the journal
     layout (canonical + legacy distrobox copies, merged on read)."""
-    uid = resolve_service_uid(service_user=service_user)
+    try:
+        uid = resolve_service_uid(service_user=service_user)
+    except GrantError:
+        # A host without the service user cannot carry grants for it: the
+        # grant plan is built FOR that uid, so no journal entry can exist.
+        # The read path answers [] honestly — the doctor (DR-27) and the
+        # startup re-verify harden: they degrade to "no zones known"
+        # instead of breaking on hosts where the system profile is not
+        # installed (grant time stays loud through plan_grant's own resolve).
+        return []
     return list(_load_zones().get(uid, ()))
 
 

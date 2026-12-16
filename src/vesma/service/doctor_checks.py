@@ -3063,6 +3063,7 @@ def _dr27(
             Severity.WARN,
             f"graph store unavailable ({type(exc).__name__}: {exc}) — "
             "visibility not verified this run",
+            "vesma service status; vesma doctor",
         )
 
     from vesma.codegraph.service import project_marker
