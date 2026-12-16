@@ -25,6 +25,7 @@ from vesma.storage.code_graph_store import (
     last_indexed_key,
     project_graph_epoch_key,
     read_project_graph_epoch,
+    zone_drift_key,
 )
 
 
@@ -498,8 +499,12 @@ class TestPoisonedSet:
         store.publish_project_graph("p", [node], [], [])
         store.add_poisoned_paths("p", ["pkg/a.py"])
         store.set_meta(last_indexed_key("p"), "2026-09-28T00:00:00+00:00")
+        store.set_meta(zone_drift_key("p"), "0")
         deleted = store.purge_project("p")
         assert deleted == 1
         assert store.count_nodes("p") == 0
         assert store.get_poisoned_paths("p") == set()
         assert store.get_meta(last_indexed_key("p")) is None
+        # W1: the zone re-verify verdict is this project's sidecar state
+        # too — a fresh start clears it with the rest.
+        assert store.get_meta(zone_drift_key("p")) is None
