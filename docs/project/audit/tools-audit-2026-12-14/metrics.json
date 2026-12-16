@@ -1,0 +1,281 @@
+{
+ "schema": "vesma-audit-metrics/1",
+ "generated_at_utc": "2026-12-14T00:08:52Z",
+ "window": {
+  "days": 21,
+  "start_utc": "2026-11-23T00:08:52Z",
+  "end_utc": "2026-12-14T00:08:52Z"
+ },
+ "tools": {
+  "vesma_save_context": {
+   "calls": 877,
+   "tech_success_pct": 87.8,
+   "useful_pct": 87.8,
+   "verdict": "основной, с браком"
+  },
+  "vesma_add": {
+   "calls": 515,
+   "tech_success_pct": 82.9,
+   "useful_pct": 82.9,
+   "verdict": "основной, с браком"
+  },
+  "vesma_recall_context": {
+   "calls": 294,
+   "tech_success_pct": 100.0,
+   "useful_pct": 93.2,
+   "verdict": "основной"
+  },
+  "vesma_search": {
+   "calls": 274,
+   "tech_success_pct": 99.6,
+   "useful_pct": 96.7,
+   "verdict": "основной"
+  },
+  "vesma_assemble_context": {
+   "calls": 193,
+   "tech_success_pct": 56.5,
+   "useful_pct": 56.5,
+   "verdict": "сломан для 43% вызовов"
+  },
+  "vesma_workflow": {
+   "calls": 169,
+   "tech_success_pct": 82.2,
+   "useful_pct": 82.2,
+   "verdict": "с браком"
+  },
+  "vesma_awareness": {
+   "calls": 125,
+   "tech_success_pct": 100.0,
+   "useful_pct": 41.0,
+   "verdict": "основной"
+  },
+  "vesma_usage_report": {
+   "calls": 104,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "основной"
+  },
+  "vesma_list_recent": {
+   "calls": 86,
+   "tech_success_pct": 100.0,
+   "useful_pct": 93.0,
+   "verdict": "основной"
+  },
+  "vesma_list_graph_projects": {
+   "calls": 81,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "вызов без продолжения"
+  },
+  "vesma_code": {
+   "calls": 26,
+   "tech_success_pct": 65.4,
+   "useful_pct": 65.4,
+   "verdict": "нестабилен"
+  },
+  "vesma_stats": {
+   "calls": 17,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "диагностика"
+  },
+  "vesma_project_graph_status": {
+   "calls": 14,
+   "tech_success_pct": 35.7,
+   "useful_pct": 35.7,
+   "verdict": "сломан"
+  },
+  "vesma_register_project": {
+   "calls": 9,
+   "tech_success_pct": 22.2,
+   "useful_pct": 22.2,
+   "verdict": "сломан"
+  },
+  "vesma_agent_recall": {
+   "calls": 7,
+   "tech_success_pct": 100.0,
+   "useful_pct": 71.4,
+   "verdict": "почти не нужен"
+  },
+  "vesma_search_graph": {
+   "calls": 6,
+   "tech_success_pct": 50.0,
+   "useful_pct": 50.0,
+   "verdict": "не используется"
+  },
+  "vesma_import": {
+   "calls": 5,
+   "tech_success_pct": 0.0,
+   "useful_pct": 0.0,
+   "verdict": "сломан"
+  },
+  "vesma_ambient_brief": {
+   "calls": 3,
+   "tech_success_pct": 100.0,
+   "useful_pct": 66.7,
+   "verdict": "не используется"
+  },
+  "vesma_tags": {
+   "calls": 3,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "единично"
+  },
+  "vesma_retrieve": {
+   "calls": 3,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "единично"
+  },
+  "vesma_list_tags": {
+   "calls": 2,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "единично"
+  },
+  "vesma_compress": {
+   "calls": 2,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "единично"
+  },
+  "vesma_index_project": {
+   "calls": 2,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "единично"
+  },
+  "vesma_delete_graph_project": {
+   "calls": 2,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "единично"
+  },
+  "vesma_auto_collect_status": {
+   "calls": 2,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "единично"
+  },
+  "vesma_context_rewrite": {
+   "calls": 1,
+   "tech_success_pct": 100.0,
+   "useful_pct": 100.0,
+   "verdict": "мост не работает"
+  },
+  "vesma_align_prefix": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_check_graph_coverage": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_export": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_filter": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_get_code_snippet": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_get_file_outline": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_get_graph_schema": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_hooks": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_ingest_document": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_ingest_url": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_reprocess": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_tags_rename": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_trace_path": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_watch_start": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_watch_status": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  },
+  "vesma_watch_stop": {
+   "calls": 0,
+   "tech_success_pct": null,
+   "useful_pct": null,
+   "verdict": "не вызывается"
+  }
+ },
+ "window_metrics": {
+  "tools_total": 42,
+  "tools_called": 26,
+  "tools_never_called": 16,
+  "calls_total": 2822,
+  "calls_errors": 355,
+  "gate_adoption_min_pct": 82.0,
+  "ccr_ratio_pct": 0.04,
+  "filter_median_reduction_pct": 0.0
+ },
+ "notes": [
+  "First audit baseline; per-tool rows transcribed from ADR-0056 Appendix A (verdict words are the report's analyst grammar, kept verbatim).",
+  "Window-level metrics from ADR-0056 Context: 355 errors across 2822 calls (the Appendix A per-tool call counts sum to the same 2822); CCR 2829 compressions vs 1 retrieval; filter median reduction 0%.",
+  "gate_adoption_min_pct 82.0 is the lower bound of the reported 82-94% memory-gate compliance range for main sessions.",
+  "Per-call harness record covers 14 of 21 days (zcode tool_usage starts 2026-11-30); week 1 is server-side-only - a blind zone, not a zero.",
+  "tech_success_pct/useful_pct are null for the 16 never-called tools (honest zero: no outcome data exists for a tool nobody called).",
+  "ccr_ratio_pct 0.04 = 100 * 1 retrieval / 2829 compressions (ccr_cache inventory)."
+ ]
+}
