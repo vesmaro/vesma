@@ -1775,3 +1775,69 @@ class TestRootReachabilityDiagnostics:
         finally:
             (tmp_path / "wall").chmod(0o755)
             service.close()
+
+
+# ── W1: the zero-file index is loud (log-only, ArchCom 149def1f) ─────────────
+
+
+def test_zero_file_index_logs_visibility_warning(tmp_path: Path, caplog) -> None:
+    """A marked repo with NOTHING the walker can index: the real publish
+    with ``files_indexed == 0`` logs the confinement-wall warning with
+    the grant hint — while the payload and the audit row stay
+    byte-identical (W1: log-only observability, no new fields)."""
+    repo = tmp_path / "emptyrepo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='e'\n", encoding="utf-8")
+    service, _ = make_service(tmp_path, repo)
+    try:
+        with caplog.at_level("WARNING", logger="vesma.codegraph.service"):
+            result = service.index_project(PROJECT, agent=AGENT, session="sess-warn")
+        assert result["status"] == "ok"
+        assert result["files_indexed"] == 0
+        assert "warnings" not in result  # the payload contract is unchanged
+        assert "0 files" in caplog.text
+        assert "run `vesma graph grant" in caplog.text
+        rows = [r for r in service._audit.recent(PROJECT) if r["action"] == "index"]
+        assert len(rows) == 1
+        assert "files_zero" not in rows[0]["details"]  # the audit row is unchanged
+    finally:
+        service.close()
+
+
+def test_zero_file_index_parse_error_wording(
+    tmp_path: Path, mini_repo: Path, caplog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``files == 0`` WITH parse errors gets its own wording (the tree
+    WAS reached but nothing parsed — not a traversal wall). The real
+    store cannot produce this shape today (graph_files records co-move
+    with parse errors), so the run result is crafted: the branch pins
+    the wording contract, not a live path."""
+    import vesma.codegraph.incremental as incremental_mod
+    from vesma.codegraph.indexer import IndexResult
+
+    service, _ = make_service(tmp_path, mini_repo)
+
+    def _fake_index(*args: object, **kwargs: object) -> IndexResult:
+        return IndexResult(status="ok", files_indexed=0, parse_errors={"broken.py": "syntax"})
+
+    monkeypatch.setattr(incremental_mod, "index_project", _fake_index)
+    try:
+        with caplog.at_level("WARNING", logger="vesma.codegraph.service"):
+            result = service.index_project(PROJECT, agent=AGENT, session="sess-warn2")
+        assert result["files_indexed"] == 0
+        assert "0 files and 1 parse error" in caplog.text
+        assert "vesma graph status" in caplog.text
+        assert "run `vesma graph grant" not in caplog.text  # not the wall class
+    finally:
+        service.close()
+
+
+def test_normal_index_has_no_zero_file_warning(tmp_path: Path, mini_repo: Path, caplog) -> None:
+    service, _ = make_service(tmp_path, mini_repo)
+    try:
+        with caplog.at_level("WARNING", logger="vesma.codegraph.service"):
+            result = service.index_project(PROJECT, agent=AGENT, session="sess-ok")
+        assert result["files_indexed"] > 0
+        assert "0 files" not in caplog.text
+    finally:
+        service.close()

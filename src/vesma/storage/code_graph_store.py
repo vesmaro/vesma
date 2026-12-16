@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -113,6 +114,25 @@ def last_indexed_key(project: str) -> str:
     """Sidecar ``graph_meta`` key for the last (re)index ISO stamp
     (length-prefixed, the same colon-safety as the epoch key)."""
     return f"{_LAST_INDEXED_PREFIX}{len(project)}:{project}"
+
+
+#: Sidecar ``graph_meta`` key prefix: the LAST startup zone re-verify
+#: verdict (W1, ArchCom 2026-12-14). Value: an ISO timestamp when the
+#: project's granted ACL zone drifted, ``"0"`` when it re-verified
+#: clean — written by the API service ONCE per lifespan cycle, read by
+#: ``vesma doctor`` (DR-27). The prefix literal is duplicated BY
+#: CONTRACT with ``vesma.codegraph.acl_grant.ZONE_DRIFT_META_KEY`` (the
+#: documented owner of the ``zone_drift`` name) — the storage layer
+#: never imports the codegraph package (the same discipline as
+#: ``_LAST_INDEXED_PREFIX`` vs ``incremental``); a test pins the two
+#: spellings together, so a one-sided rename fails loudly.
+_ZONE_DRIFT_PREFIX = "zone_drift:"
+
+
+def zone_drift_key(project: str) -> str:
+    """Sidecar ``graph_meta`` key for the project's zone re-verify
+    verdict (length-prefixed, the same colon-safety as the epoch key)."""
+    return f"{_ZONE_DRIFT_PREFIX}{len(project)}:{project}"
 
 
 #: Single source of truth for the two CHECK-bearing table bodies —
@@ -299,11 +319,24 @@ class CodeGraphStore:
     rebuilds from sources and is not tied to main-DB backup policy.
     """
 
-    def __init__(self, data_dir: Path) -> None:
-        data_dir.mkdir(parents=True, exist_ok=True)
+    def __init__(self, data_dir: Path, *, create: bool = True) -> None:
+        """Open the sidecar for ``data_dir``. ``create=True`` (every
+         indexing/CLI surface) creates the directory + schema. ``create
+        =False`` is the READ-ONLY inspection mode (the doctor): the db
+         file must already exist (``FileNotFoundError`` otherwise — the
+         caller degrades to a «no graph sidecar yet» status), no schema
+         script, no migration, no stamp — and the connection itself is
+         opened ``mode=ro``, so a write attempt fails at SQLite's door.
+         Absence is a status, not an error (DR-08 semantics)."""
         self._db_path = str(data_dir / "code_graph.db")
         self._local = threading.local()
         self._bootstrap_lock = threading.Lock()
+        self._read_only = not create
+        if not create:
+            if not os.path.isfile(self._db_path):
+                raise FileNotFoundError(f"no graph sidecar at {self._db_path}")
+            return
+        data_dir.mkdir(parents=True, exist_ok=True)
         self.create_schema()
 
     @property
@@ -319,10 +352,18 @@ class CodeGraphStore:
             with self._bootstrap_lock:
                 conn = getattr(self._local, "conn", None)
                 if conn is None:
-                    conn = sqlite3.connect(self._db_path, check_same_thread=False)
+                    if self._read_only:
+                        conn = sqlite3.connect(
+                            f"file:{self._db_path}?mode=ro", uri=True, check_same_thread=False
+                        )
+                    else:
+                        conn = sqlite3.connect(self._db_path, check_same_thread=False)
                     conn.row_factory = sqlite3.Row
-                    conn.execute("PRAGMA journal_mode=WAL")
-                    conn.execute("PRAGMA foreign_keys=ON")
+                    # WAL/FK setup writes in rw mode only; a read-only
+                    # connection keeps the file byte-stable.
+                    if not self._read_only:
+                        conn.execute("PRAGMA journal_mode=WAL")
+                        conn.execute("PRAGMA foreign_keys=ON")
                     conn.execute("PRAGMA busy_timeout=5000")
                     self._local.conn = conn
         return cast(sqlite3.Connection, conn)
@@ -891,8 +932,9 @@ class CodeGraphStore:
 
         Deletes the subtree AND clears exactly this project's sidecar
         meta keys — the poisoned set (besides the audited #449
-        allowlist removal, the ONLY operation that may ever clear it)
-        and the ``last_indexed`` stamp — in ONE transaction.
+        allowlist removal, the ONLY operation that may ever clear it),
+        the ``last_indexed`` stamp and the ``zone_drift`` re-verify
+        verdict — in ONE transaction.
         Returns the number of deleted NODE rows.
         """
         conn = self._conn()
@@ -901,8 +943,8 @@ class CodeGraphStore:
             deleted = cur.rowcount if cur.rowcount >= 0 else 0
             conn.execute("DELETE FROM graph_files WHERE project=?", (project,))
             conn.execute(
-                "DELETE FROM graph_meta WHERE key IN (?,?)",
-                (poisoned_key(project), last_indexed_key(project)),
+                "DELETE FROM graph_meta WHERE key IN (?,?,?)",
+                (poisoned_key(project), last_indexed_key(project), zone_drift_key(project)),
             )
             conn.commit()
         except sqlite3.Error:

@@ -24,11 +24,13 @@ import pwd
 import re
 import shlex
 import socket
+import sqlite3
 import stat
 import subprocess  # nosec B404 - fixed-argv read-only probes (pip freeze, python -c)
 import sys
 import urllib.parse
 from collections.abc import Callable
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -2865,6 +2867,285 @@ def _dr26(
     return Finding("DR-26", title, severity, "; ".join(segments), fix_command)
 
 
+# ── DR-27: graph visibility of registered roots (W1, ArchCom 149def1f) ───
+
+
+#: A registration older than this many hours whose LAST index still
+#: holds 0 files is the RED symptom (W1, ArchCom 2026-12-14 tools-audit
+#: contract): the tree exists and is a real project, the service user
+#: just cannot traverse it. A younger registration is exempt — the
+#: grant/re-index loop may simply not have run yet.
+_GRAPH_RED_AGE_HOURS = 24
+
+
+def _dr27_default_settings() -> Any:
+    """The real settings load for DR-27 (a seam keeps the check
+    testable without touching the host's config — DR-25's idiom)."""
+    from vesma.config import load_settings
+
+    return load_settings()
+
+
+def _dr27_registry_rows(db_path: Path) -> list[dict[str, Any]]:
+    """Read-only scrape of the projects registry (``mode=ro`` URI — the
+    doctor never bootstraps the main store: SQLiteStore's first connect
+    runs the full schema script, and the doctor must not write). Row
+    shape mirrors ``SQLiteStore.list_projects()``'s name/paths/
+    created_at — a test pins the two readings together. Raises on a
+    missing/corrupt table — the check degrades honestly."""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT name, paths, created_at FROM projects ORDER BY name").fetchall()
+    finally:
+        conn.close()
+    projects: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            paths = json.loads(row["paths"])
+        except (TypeError, ValueError):
+            paths = []
+        projects.append(
+            {
+                "name": str(row["name"]),
+                "paths": paths if isinstance(paths, list) else [],
+                "created_at": row["created_at"],
+            }
+        )
+    return projects
+
+
+def _dr27_graph_snapshot(settings: Any) -> dict[str, Any]:
+    """The registry + sidecar snapshot DR-27 diagnoses, one read per
+    surface, WRITE-NEVER (the doctor mutates nothing): the registry is
+    scraped ``mode=ro`` (a missing file simply means no registrations),
+    the sidecar opens through ``CodeGraphStore(create=False)`` (no
+    schema script, no migration — absence means nothing was ever
+    indexed and every project reads files=0). The same surfaces
+    ``project_graph_status`` reads — never through
+    :meth:`CodeGraphService.status`, which REFUSES exactly the
+    unreadable-root state this check exists to diagnose. Raises on
+    infrastructure failure — the check renders that as an honest
+    degradation, never as a verdict about visibility."""
+    from vesma.codegraph.acl_grant import granted_zone_roots
+    from vesma.storage.code_graph_store import CodeGraphStore, zone_drift_key
+
+    registry_path = Path(settings.db_path)
+    # No registry file yet → no registrations (nothing can be registered).
+    registered = _dr27_registry_rows(registry_path) if registry_path.is_file() else []
+    try:
+        sidecar = CodeGraphStore(Path(settings.vesma.data_dir), create=False)
+    except FileNotFoundError:
+        # No sidecar yet: nothing was ever indexed. Every project reads
+        # files=0 — the RED gate stays honest (a registration that old
+        # with a visible marked root and no graph IS the ghost class).
+        sidecar = None
+    entries: dict[str, dict[str, Any]] = {}
+    stamps: dict[str, str | None] = {}
+    parse_failures: dict[str, int] = {}
+    if sidecar is not None:
+        try:
+            entries = {entry["project"]: entry for entry in sidecar.list_graph_projects()}
+            stamps = {
+                name: sidecar.get_meta(zone_drift_key(name))
+                for name in (row["name"] for row in registered)
+            }
+            parse_failures = {
+                name: len(sidecar.get_parse_failures(name))
+                for name in (row["name"] for row in registered)
+            }
+        finally:
+            sidecar.close()
+    projects: list[dict[str, Any]] = []
+    for row in registered:
+        paths = [p for p in row["paths"] if isinstance(p, str) and p.strip()]
+        projects.append(
+            {
+                "name": row["name"],
+                "root": paths[0] if paths else None,
+                "created_at": row["created_at"],
+            }
+        )
+    return {
+        "projects": projects,
+        "entries": entries,
+        "stamps": stamps,
+        "parse_failures": parse_failures,
+        "zones": [os.path.realpath(zone) for zone in granted_zone_roots()],
+    }
+
+
+def _dr27_registration_age_hours(created_at: Any) -> float | None:
+    """Hours since a registry row was registered, or ``None`` when the
+    record carries no parseable timestamp (an unknown age is never
+    claimed as RED evidence)."""
+    parsed: datetime | None = None
+    if isinstance(created_at, str):
+        try:
+            parsed = datetime.fromisoformat(created_at)
+        except ValueError:
+            return None
+    elif isinstance(created_at, datetime):
+        parsed = created_at
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - parsed).total_seconds() / 3600.0
+
+
+def _dr27(
+    settings_loader: Callable[[], Any] | None = None,
+    *,
+    snapshot_loader: Callable[[Any], dict[str, Any]] | None = None,
+) -> Finding:
+    """Graph visibility of registered roots (W1, ArchCom 149def1f).
+
+    Registered graph roots the service CANNOT see, made loud — worst
+    severity wins:
+
+    * RED (``FAIL``) — a root registered ≥24h ago that the CALLING
+      context can see (``isdir`` here — the doctor is the owner's CLI
+      process — plus a repo/``.git`` marker on it) while the sidecar's
+      LAST index holds 0 files with 0 parse errors and nothing
+      poisoned: the class «registered, alive, but invisible to the
+      service». The unreadable-root refusals already point at
+      ``vesma graph grant``; the doctor says the same.
+    * YELLOW (``WARN``) — 0 files but parse errors > 0: the tree WAS
+      reached, nothing parsed — a parse/allowlist problem, not a
+      traversal wall.
+    * the sidecar ``zone_drift`` stamp (written once per lifespan by
+      the service's startup re-verify) ≠ ``"0"`` → WARN pointing at
+      the re-grant; a stamp ABSENT while the root's zone IS granted →
+      WARN too (the re-verify has not run since the grant — restart
+      the service).
+    * a root MISSING at the caller is a different ghosthood class —
+      the list/status surfaces carry ``root_missing``; DR-27 leaves it
+      an OK row.
+
+    SKIP-to-OK when ``code_graph`` is disabled (default): the graph
+    runs nothing, there is nothing to verify. Report-only AND
+    write-never by contract: the registry is scraped ``mode=ro``, the
+    sidecar opens ``create=False`` — the doctor creates no store home,
+    no database, no stamp (the byte-identical no-mutation guarantee,
+    ``test_service_doctor``). Secrets are not at stake here (no
+    token/credential surfaces are read); roots are printed — doctor is
+    a local, owner-facing surface — but poisoned PATHS never are
+    (counts only).
+    """
+    title = "graph visibility of registered roots"
+    loader = settings_loader if settings_loader is not None else _dr27_default_settings
+    try:
+        settings = loader()
+    except Exception as exc:
+        return Finding(
+            "DR-27",
+            title,
+            Severity.WARN,
+            f"settings unavailable ({type(exc).__name__}: {exc}) — "
+            "graph visibility not verified this run",
+        )
+    enabled = getattr(getattr(settings, "code_graph", None), "enabled", False)
+    if not enabled:
+        return Finding(
+            "DR-27",
+            title,
+            Severity.OK,
+            "n/a — code_graph disabled (settings.code_graph.enabled=false)",
+        )
+    snapshot_reader = snapshot_loader if snapshot_loader is not None else _dr27_graph_snapshot
+    try:
+        snapshot = snapshot_reader(settings)
+    except Exception as exc:
+        return Finding(
+            "DR-27",
+            title,
+            Severity.WARN,
+            f"graph store unavailable ({type(exc).__name__}: {exc}) — "
+            "visibility not verified this run",
+        )
+
+    from vesma.codegraph.service import project_marker
+
+    red: list[str] = []
+    yellow: list[str] = []
+    drift_warns: list[str] = []
+    ok_count = 0
+    for project in snapshot["projects"]:
+        name = project["name"]
+        root = project["root"]
+        entry = snapshot["entries"].get(name)
+        files = int(entry["files"]) if entry else 0
+        poisoned = int(entry["poisoned"]) if entry else 0
+        parse_errors = int(snapshot["parse_failures"].get(name, 0))
+        stamp = snapshot["stamps"].get(name)
+        if not root or not os.path.isabs(root):
+            ok_count += 1  # no registered root — nothing to see, nothing to diagnose
+            continue
+        age_hours = _dr27_registration_age_hours(project["created_at"])
+        caller_sees = os.path.isdir(root)
+        marker = project_marker(root) is not None or os.path.isdir(os.path.join(root, ".git"))
+        if files == 0 and parse_errors > 0:
+            yellow.append(root)
+            continue
+        if (
+            age_hours is not None
+            and age_hours >= _GRAPH_RED_AGE_HOURS
+            and caller_sees
+            and marker
+            and files == 0
+            and parse_errors == 0
+            and poisoned == 0
+        ):
+            red.append(root)
+            continue
+        if stamp is not None and stamp != "0":
+            drift_warns.append(
+                f"{root} — zone_drift={stamp}: the granted zone's ACL entries changed "
+                f"since the last startup re-verify; re-run `vesma graph grant {root}`"
+            )
+        elif stamp is None and os.path.realpath(root) in snapshot["zones"]:
+            drift_warns.append(
+                f"{root} — no re-verify verdict since the grant (restart the service "
+                f"to stamp it, or re-run `vesma graph grant {root}`)"
+            )
+        else:
+            ok_count += 1
+
+    segments: list[str] = []
+    severity = Severity.OK
+    fix_command: str | None = None
+    if red:
+        severity = Severity.FAIL
+        segments.append(
+            f"{len(red)} registered root(s) the service's last index never read "
+            "(files=0, no parse errors, not poisoned, registered ≥24h): "
+            + "; ".join(f"{root} — run `vesma graph grant {root}`" for root in red)
+        )
+        if len(red) == 1:
+            fix_command = f"vesma graph grant {red[0]}"
+        else:
+            fix_command = "grant each listed root: vesma graph grant <root>"
+    if yellow:
+        severity = Severity.WARN if severity == Severity.OK else severity
+        segments.append(
+            f"{len(yellow)} registered root(s) indexed 0 files with parse errors "
+            "(the tree WAS reached but nothing parsed): "
+            + "; ".join(yellow)
+            + " — inspect `vesma graph status <project>`"
+        )
+    if drift_warns:
+        severity = Severity.WARN if severity == Severity.OK else severity
+        segments.append("; ".join(drift_warns))
+    if not segments:
+        return Finding(
+            "DR-27", title, Severity.OK, f"{ok_count} registered root(s) visible to the service"
+        )
+    if ok_count:
+        segments.append(f"{ok_count} other registered root(s) visible")
+    return Finding("DR-27", title, severity, "; ".join(segments), fix_command)
+
+
 # ── Runner ────────────────────────────────────────────────────────────
 
 
@@ -2927,6 +3208,7 @@ def run_service_checks() -> list[Finding]:
         ("DR-24", "degraded-mode spool and machine state", _dr24),
         ("DR-25", "MCP plane namespace health", _dr25),
         ("DR-26", "MCP token injector (seamless harness access)", _dr26),
+        ("DR-27", "graph visibility of registered roots", _dr27),
     ]
     findings: list[Finding] = []
     for check_id, title, check in checks:
