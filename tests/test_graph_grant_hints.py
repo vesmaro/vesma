@@ -243,6 +243,50 @@ def test_refusal_reason_unit_collapses_hint_paths() -> None:
     assert "run `vesma graph grant repo`" in reason
 
 
+# ── repoint/delete raised messages carry the hint too (TL fix-wave) ──────────
+
+
+def test_repoint_old_root_unreadable_message_carries_grant_hint(
+    tmp_path: Path, walled_repo: tuple[Path, Path]
+) -> None:
+    """The REGISTERED root turned unreadable and the operator repoints:
+    the repoint refusal (raised message, not just the audit reason)
+    ends with the grant hint for the OLD root."""
+    _wall, repo = walled_repo
+    good = tmp_path / "good"
+    good.mkdir()
+    (good / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    service = make_service(tmp_path, repo)
+    with pytest.raises(GraphConfinementError) as excinfo:
+        service.repoint_project(PROJECT, str(good), agent=AGENT, session="s1")
+    message = str(excinfo.value)
+    assert "old root" in message
+    assert message.rstrip().endswith(grant_hint(str(repo)))
+
+
+def test_delete_unreadable_refusal_carries_grant_hint(
+    tmp_path: Path, walled_repo: tuple[Path, Path]
+) -> None:
+    """Deregistering a LIVE-but-unreadable root is refused (ghosthood
+    cannot be verified behind a destructive gate): the raised message
+    ends with the grant hint and the audit row records delete-refused
+    with the unreadability gate."""
+    _wall, repo = walled_repo
+    service = make_service(tmp_path, repo)
+    with pytest.raises(GraphConfinementError) as excinfo:
+        service.delete_graph_project(PROJECT, agent=AGENT, session="s1")
+    message = str(excinfo.value)
+    assert "deregistration refused" in message
+    assert message.rstrip().endswith(grant_hint(str(repo)))
+    rows = service._audit.rows  # type: ignore[union-attr]
+    refused = [r for r in rows if r["action"] == "delete-refused"]
+    assert len(refused) == 1
+    assert refused[0]["details"] == {
+        "ghost": False,
+        "gate": "root unreadable from the server context",
+    }
+
+
 # ── the list row carries the hint on the unreadable state only ──────────────
 
 
