@@ -3,11 +3,11 @@
  *
  * Pi (npm @earendil-works/pi-coding-agent)
  * has no built-in MCP client by design: tools arrive via TypeScript
- * extensions. This extension spawns `vesma mcp-server` over stdio (the
- * legacy `vesma` binary is accepted in the dual period), performs
+ * extensions. This extension spawns `vesma mcp-server` over stdio, performs
  * the MCP handshake and registers every `vesma_*` tool as a native Pi tool
- * (legacy `vesma_*` names from server builds before 6.0 get the same
- * treatment — the registration is generic over the server's tools/list).
+ * (the registration is generic over the server's tools/list — server 6.0+
+ * exposes the `vesma_*` names only; the pre-6.0 legacy spellings were
+ * `mnemos_*` and are gone).
  * It also injects the always-on vesma behavioral pack into Pi's system
  * prompt (before_agent_start hook) — Pi has no AGENTS.md surface, so the
  * extension is the standing-instructions channel.
@@ -44,7 +44,7 @@ const VESMA_STANDING_HINT = [
 	"- Session start: call vesma_recall_context(project=<current-project>) BEFORE reading project files; surface a <=4-line memory header. Never block on failure.",
 	"- Before context compaction, session end or handoff: vesma_save_context(project, goals, completed, next_steps) — unsaved context is lost.",
 	"- PRIORITY ops: vesma_search before architectural decisions and before web searches; vesma_add when you learn something non-obvious or make a decision; vesma_agent_recall when resuming a named agent role.",
-	"- Tag contract on every vesma_add/vesma_ingest_url: exactly one project:<slug>, at least one vesma:<subtype>. Do NOT author an agent:<slug> tag — the server mints it from the token; pass your executor role via the specialist parameter (e.g. specialist=\"tech-lead\").",
+	"- Tag contract on every vesma_add/vesma_ingest_url: exactly one project:<slug>, exactly one agent:<your-own-slug> (author YOUR OWN slug — the one your token authenticates as; a foreign slug is rejected), at least one vesma:<subtype>. Pass your executor role via the specialist parameter (e.g. specialist=\"tech-lead\").",
 ].join("\n");
 
 interface McpTool {

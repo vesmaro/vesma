@@ -64,7 +64,17 @@ class TestVendoredCanonSchemas:
     @pytest.mark.parametrize("name", list(RECORD_SCHEMAS))
     def test_agent_tag_is_server_minted(self, name: str) -> None:
         """The two-layer convention (ADR-0050 addendum): the agent: tag is
-        minted by the server from the token — the caller never authors it."""
+        minted by the server from the token — the caller never authors it.
+
+        NOTE (W2, archcom 149def1f): the pack canon texts (block, skills,
+        prompts) were re-dicted to "author YOUR OWN agent:<slug>" — the
+        server actually VALIDATES a client-authored tag and never mints
+        one (tools audit D-1). These VENDORED canon schemas keep the old
+        wording because they are byte-pinned to
+        ``SCHEMAS_SOURCE_PIN`` (vesma-canon@canon-v1.0.1, SHA-256) — a
+        local edit breaks the deploy fail-closed. The doctrine flip here
+        needs a canon re-vendor under a new canon tag (a release-wave
+        act), tracked in the W2 report as out-of-scope."""
         desc = _tags_description(_load(name))
         assert "minted by the server from the token" in desc
         assert "do NOT author it yourself" in desc

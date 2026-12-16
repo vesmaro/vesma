@@ -19,16 +19,17 @@ Pipeline
 
 Marker format
 -------------
-``[compressed: <hash> | <N>→<M> chars | retrieve via mnemos_retrieve]``
-(the tool name inside the marker is a byte-stable stored-format constant —
-see the marker comment below)
+``[compressed: <hash> | <N>→<M> chars | retrieve via vesma_retrieve]``
+(the tool name inside the marker is a stored-format constant — see the
+marker comment below; 5.x rows persist the legacy ``mnemos_retrieve``
+spelling and are still parsed)
 
 The marker is the *only* overhead added on top of the filtered content.
 It is short, parseable, and LLM-friendly. Its full span
 (``CCR_MARKER_RE``) is ATOMIC downstream: the CacheAligner protects it
 from dynamic-span extraction in every profile (vesma #282) — a marker
 whose 64-hex hash is relocated to a trailing block is unreadable and
-breaks the ``mnemos_retrieve`` round-trip.
+breaks the ``vesma_retrieve`` round-trip.
 """
 
 from __future__ import annotations
@@ -46,21 +47,28 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Marker: [compressed: <hash> | 5000→500 chars | retrieve via mnemos_retrieve]
+# Marker: [compressed: <hash> | 5000→500 chars | retrieve via vesma_retrieve]
 # Exported (vesma #282): the CacheAligner consumes this SAME pattern to
 # treat CCR marker spans as atomic protected regions — never duplicate the
 # shape in another module (single source of truth for what a marker is).
 # The marker is written INTO stored content — a byte-stable data format
-# (same class as MNEMOS1 / the ``[mnemos:<id>`` provenance header): the
-# legacy tool spelling inside it is a format constant, not a naming tail;
-# a spelling rewrite would strand markers already persisted by 5.x rows.
+# (same class as MNEMOS1 / the ``[mnemos:<id>`` provenance header). W2
+# (archcom 149def1f): NEW markers embed the CURRENT tool spelling
+# (``vesma_retrieve`` — ``mnemos_retrieve`` was removed in 6.0 and told
+# the model to call a tool that does not exist), while the pattern still
+# ACCEPTS the legacy 5.x spelling so markers already persisted by 5.x
+# rows keep redeeming — a parse-side rewrite that dropped the old
+# spelling would strand them.
 CCR_MARKER_RE: re.Pattern[str] = re.compile(
     r"\[compressed:\s*(?P<hash>[0-9a-f]{64})\s*\|"
     r"\s*(?P<orig>\d+)→(?P<comp>\d+)\s*chars\s*\|"
-    r"\s*retrieve via mnemos_retrieve\]"
+    r"\s*retrieve via (?P<tool>vesma_retrieve|mnemos_retrieve)\]"
 )
 # Internal historical name (kept: existing references inside this module).
 _MARKER_RE = CCR_MARKER_RE
+#: The tool spelling NEW markers embed (W2, archcom 149def1f) — the
+#: current vesma surface name, pinned by tests/test_w2_lax_attribution.py.
+CCR_MARKER_TOOL: str = "vesma_retrieve"
 
 
 def content_hash(text: str) -> str:
@@ -72,7 +80,7 @@ def build_marker(h: str, original_chars: int, compressed_chars: int) -> str:
     """Build the CCR marker string."""
     return (
         f"[compressed: {h} | {original_chars}→{compressed_chars} chars | "
-        f"retrieve via mnemos_retrieve]"
+        f"retrieve via {CCR_MARKER_TOOL}]"
     )
 
 

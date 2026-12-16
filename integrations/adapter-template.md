@@ -63,9 +63,9 @@ harness's instruction channel — system prompt, rules file, AGENTS.md):
 
 ```text
 At session start call vesma_agent_recall before reading files.
-Before writing any memory, compose tags: exactly one project:<slug>
-plus at least one vesma:<subtype>. Do NOT author an agent:<slug> tag —
-the server mints the harness identity from the token; pass your
+Before writing any memory, compose tags: exactly one project:<slug>,
+YOUR OWN agent:<slug> (the slug your token authenticates as — a foreign
+one is rejected) plus at least one vesma:<subtype>. Pass your
 executor role via the specialist parameter instead
 (e.g. specialist="tech-lead").
 Before compaction or session end, call vesma_save_context.
@@ -76,12 +76,12 @@ Before compaction or session end, call vesma_save_context.
 Pick the project slug once and reuse it everywhere (keeps recall scoped):
 
 - `project:<slug>` — the repo/product this harness works on (e.g. `project:vesma`)
-- `agent:<slug>` — the harness identity; the SERVER mints it from the
-  token (on the /mcp plane a client-authored foreign `agent:` tag is
-  rejected). The old pattern of self-authoring "the authoring agent
-  tag" is DEPRECATED — the executor ROLE goes into the optional
-  `specialist` parameter (`specialist="tech-lead"`), pure attribution
-  (server 6.11+).
+- `agent:<slug>` — the harness identity, YOUR OWN slug (the one your
+  token authenticates as — the server validates the authored value, a
+  foreign slug is rejected). The old pattern of encoding a ROLE into
+  this tag (e.g. `agent:tech-lead`) is DEPRECATED — the executor ROLE
+  goes into the optional `specialist` parameter
+  (`specialist="tech-lead"`), pure attribution (server 6.11+).
 
 Every write must carry exactly one `project:<slug>` plus at least one
 `vesma:<subtype>` (`decision`, `rule`, `session`, `checkpoint`, `learning`, …).

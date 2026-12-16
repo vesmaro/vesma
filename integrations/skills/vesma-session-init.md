@@ -52,7 +52,7 @@ already learned.
    ```text
    vesma_awareness(action="pre_flight", session=<session-id>, project=<project>, agent=<your-slug>)
    vesma_search(query="host infra deploy incident wall", limit=5)             # cross-silo, NO project scope
-   vesma_search(query="pending claimed work", tags=["task:queue"], limit=5)   # board read
+   vesma_search(query="pending claimed work", tags=["board:queue"], limit=5)   # board read
    ```
 
    - Awareness pre-flight is read-only: presence + delta + conflict-hints for
@@ -61,7 +61,7 @@ already learned.
    - The cross-silo sweep answers «что происходит на машине/в пайплайне» —
      infra facts live in OTHER project silos (machine walls, deploys,
      incidents).
-   - Board read: pending/claimed `task:queue` items — do not claim work a
+   - Board read: pending/claimed `board:queue` shelf items — do not claim work a
      neighbor session already owns.
 
 6. Optionally, recall your own agent-scoped context if you are resuming as a

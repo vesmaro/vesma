@@ -490,9 +490,18 @@ def test_d5_strip_helper_shared_rule() -> None:
 
 
 def test_d5_stamps_strip_untouched() -> None:
-    """Д5 adds nothing to the top-level strip sets: the checkpoint stamp
-    class itself is unchanged (membership pinned)."""
-    expected_stamps = {"checkpoint_agent", "checkpoint_session", "checkpoint_dedup_key", "canon"}
+    """The checkpoint stamp class membership, pinned. W2 (archcom
+    149def1f) added exactly ONE key — ``checkpoint_agent_declared``, the
+    declared-agent audit rider of the lax substitution path (server-minted
+    like its siblings, so the mint-protection strip class covers it in the
+    same wave it was introduced)."""
+    expected_stamps = {
+        "checkpoint_agent",
+        "checkpoint_session",
+        "checkpoint_dedup_key",
+        "checkpoint_agent_declared",
+        "canon",
+    }
     assert set(CHECKPOINT_STAMP_KEYS) == expected_stamps
 
 

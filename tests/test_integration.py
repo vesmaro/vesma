@@ -2288,7 +2288,9 @@ class TestInstructionPack:
         assert 'vesma_awareness(action="pre_flight"' in text, (
             "session-start pre-flight must teach the awareness call"
         )
-        assert "task:queue" in text, "the board read must be part of the pre-flight"
+        assert "board:queue" in text, (
+            "the board read must be part of the pre-flight (W3: the shelf tag is board:queue)"
+        )
         # (c) report block, (d) forensics gate.
         assert "Обстановка вокруг" in text, "the report block must be canon"
         assert "unknown actor" in text, "forensics sweep must gate the unknown-actor claim"
@@ -6050,3 +6052,91 @@ class TestAgentsKind:
         targets = yaml.safe_load((pack_root / "targets.yaml").read_text(encoding="utf-8"))
         zcode = targets["targets"]["zcode"]
         assert zcode["deploy"]["agents"] == "~/.zcode/agents/"
+
+
+class TestZcodeInstructionsKind:
+    """W2 (archcom 149def1f, the audit's D-6): the zcode target deploys
+    the pack's deep-canon ``instructions/`` — the WHEN/WHERE procedures
+    the always-on block and 5+ skills reference. Without the deploy line
+    the instructions shipped but never installed on zcode machines.
+
+    Kind-generic mechanism (already exercised by the instructions tests
+    above); what is pinned here is the SHIP: the zcode line exists in the
+    real targets.yaml and a fake-pack deploy lands stamped instruction
+    files in ~/.zcode/instructions/.
+    """
+
+    @pytest.fixture
+    def instructions_pack(self, tmp_path: Path) -> Path:
+        fake_home = tmp_path / "fake-home"
+        (fake_home / ".zcode" / "cli").mkdir(parents=True)
+
+        pack = tmp_path / "integrations"
+        (pack / "skills").mkdir(parents=True)
+        (pack / "instructions").mkdir(parents=True)
+        (pack / "skills" / "vesma-recall.md").write_text(
+            "---\nname: vesma-recall\n---\n# Recall\n", encoding="utf-8"
+        )
+        (pack / "instructions" / "vesma-memory-ops.instructions.md").write_text(
+            "# Memory ops canon\n", encoding="utf-8"
+        )
+        (pack / "targets.yaml").write_text(
+            yaml.dump(
+                {
+                    "targets": {
+                        "zcode": {
+                            "detect": [{"path": "~/.zcode"}],
+                            "deploy": {
+                                "skills": "~/.zcode/skills/",
+                                "instructions": "~/.zcode/instructions/",
+                            },
+                            "layout": "nested",
+                            "mcp": {
+                                "config": "~/.zcode/cli/config.json",
+                                "format": "zcode",
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return pack
+
+    @pytest.fixture
+    def instructions_home(self, instructions_pack: Path) -> Path:
+        return instructions_pack.parent / "fake-home"
+
+    @pytest.fixture
+    def instructions_manager(
+        self,
+        instructions_pack: Path,
+        instructions_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> IntegrationManager:
+        monkeypatch.setenv("HOME", str(instructions_home))
+        cfg = load_targets(instructions_pack / "targets.yaml", home=instructions_home)
+        return IntegrationManager(
+            version="9.9.9", pack_root=instructions_pack, targets_config=cfg, home=instructions_home
+        )
+
+    def test_deploy_instructions_stamped(
+        self, instructions_manager: IntegrationManager, instructions_home: Path
+    ) -> None:
+        result = instructions_manager.deploy("zcode")
+        # 1 skill (nested SKILL.md) + 1 instruction = 2 files.
+        assert result.deployed_count == 2
+        deployed = (
+            instructions_home / ".zcode" / "instructions" / "vesma-memory-ops.instructions.md"
+        )
+        assert deployed.is_file()
+        assert read_stamp(deployed.read_text(encoding="utf-8")) == "9.9.9"
+
+    def test_shipped_targets_yaml_has_zcode_instructions(self) -> None:
+        """The REAL shipped targets.yaml carries the zcode instructions
+        deploy line pointing at ~/.zcode/instructions/ (the audit's fix,
+        pinned against the ship)."""
+        pack_root = Path(__file__).resolve().parent.parent / "integrations"
+        targets = yaml.safe_load((pack_root / "targets.yaml").read_text(encoding="utf-8"))
+        zcode = targets["targets"]["zcode"]
+        assert zcode["deploy"]["instructions"] == "~/.zcode/instructions/"

@@ -173,9 +173,10 @@ VESMA_ADD_SCHEMA: dict[str, Any] = {
     "name": "vesma_add",
     "description": (
         "Add a memory entry to Vesma. Tag contract is mandatory: "
-        "exactly one project:<slug> and at least one vesma:<subtype> — "
-        "do NOT author an agent:<slug> tag (the server mints it from the "
-        "token); pass your executor role via the optional specialist "
+        "exactly one project:<slug>, exactly one agent:<your-own-slug> "
+        "(author YOUR OWN slug — the one your token authenticates as; a "
+        "foreign slug is rejected) and at least one vesma:<subtype>; pass "
+        "your executor role via the optional specialist "
         "parameter instead. Write what you would want to read back in 30 "
         "days. One idea per entry.\n\n"
         "vesma subtypes: session, checkpoint, bug-pattern, learning, "

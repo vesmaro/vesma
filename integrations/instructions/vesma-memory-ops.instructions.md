@@ -141,7 +141,7 @@ memory»:
 - **Neighboring sessions observed** — the awareness pre-flight result
   (who is active, what they claim; peer claims carry an `[unverified]`
   marker and are never quoted with values or tokens);
-- **Board state** — pending/claimed `task:queue` items relevant to the work;
+- **Board state** — pending/claimed `board:queue` shelf items relevant to the work;
 - **Coordination files touched** — handoffs, board cards, coordination notes
   read or written;
 - **Adjustments made BECAUSE of the environment** — a component yielded to a
@@ -274,7 +274,7 @@ ADR-0035 contour: awareness supplies DATA, decisions stay with the agent):
 ```text
 vesma_awareness(action="pre_flight", session={session-id}, project={current-project}, agent={your-slug})
 vesma_search(query="host infra deploy incident wall", limit=5)              # cross-silo, NO project scope
-vesma_search(query="pending claimed work", tags=["task:queue"], limit=5)    # board read
+vesma_search(query="pending claimed work", tags=["board:queue"], limit=5)    # board read
 ```
 
 - **Awareness pre-flight** (read-only, does not advance the cursor):
@@ -284,7 +284,7 @@ vesma_search(query="pending claimed work", tags=["task:queue"], limit=5)    # bo
   operator coordination.
 - **Cross-silo sweep** answers «что происходит на этой машине / в пайплайне»
   — infra facts live in OTHER project silos (the cross-silo subsection above).
-- **Board read**: pending/claimed `task:queue` items, so this session does
+- **Board read**: pending/claimed `board:queue` shelf items, so this session does
   not claim work a neighbor session already owns.
 - Surface the picture in **≤1 line** (e.g. `Around: 1 peer claiming <task>
   [unverified], no conflicts`) — this feeds the mandatory «Обстановка вокруг»
@@ -517,8 +517,8 @@ aliases exist only for reading old data.
 | `kind:instruction` | fixed string | Marks a `vesma:rule` indexed from an instructions file — behavioral rule |
 | `kind:skill-manifest` | fixed string | Marks a `vesma:rule` indexed from a `SKILL.md` file — skill manifest |
 | `kind:agent-body` | fixed string | Marks a `vesma:rule` indexed from an agent body file — agent body |
-| `task:queue` | fixed string | Workflow-state tag marking a pending task. Combine with `vesma:open-question` and `owner:<slug>` |
-| `owner:{slug}` | `[a-z0-9]` + `[a-z0-9\-_]*` | Task owner — **required** for `task:queue` entries. The agent or user responsible for resolving the task |
+| `board:queue` | fixed string | Work-board shelf tag marking an entry queued for pickup (W3: renamed from `task:queue`; a task scope is `task:<slug>`). Combine with `vesma:open-question` and `owner:<slug>` |
+| `owner:{slug}` | `[a-z0-9]` + `[a-z0-9\-_]*` | Task owner — **required** for `board:queue` shelf entries. The agent or user responsible for resolving the task |
 
 **`kind:*` subtype separation:** `kind:*` tags separate indexed
 systematica types — `vesma_search(tags=["vesma:rule",
@@ -569,7 +569,7 @@ chain is identified by (server 6.11+, the two-layer identity):
 
 | Tag / parameter | Role | Who |
 |-----|------|-----|
-| `agent:<slug>` | **Executor (harness)** | The subagent that performed the work — minted by the server from the token; do NOT author it yourself |
+| `agent:<slug>` | **Executor (harness)** | The subagent that performed the work — author YOUR OWN slug (the one your token authenticates as); a foreign slug is rejected |
 | `specialist` (parameter) | **Executor (role)** | The named specialist role behind the work, e.g. `specialist="senior-system-engineer"` — attribution only; the server mints `specialist:<slug>` |
 | `source:<slug>` | **Initiator** | The senior agent that delegated the task |
 
