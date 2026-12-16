@@ -44,6 +44,7 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol
 
+from vesma.codegraph import file_palette as file_palette_mod
 from vesma.codegraph import incremental as incremental_mod
 from vesma.codegraph import repo_map as repo_map_mod
 from vesma.codegraph import tool_palette as tool_palette_mod
@@ -1166,19 +1167,25 @@ class CodeGraphService:
     # ── tool 1b: tool_palette_section (assemble injection) ─────────────────
 
     def tool_palette_section(self, project_id: str, *, budget_tokens: int) -> dict[str, Any] | None:
-        """The graph-tool-palette section (card 9b7f2772, wave N4): the
-        project's cached tool set — CLI commands, MCP tools, Make
-        targets, scripts, REST-route count — in a HARD token sub-budget,
-        for injection into ``assemble_context``.
+        """The project tool-palette section (card 9b7f2772, wave N4;
+        file source card 4a80aa51, wave W7): the project's tool set in
+        a HARD token sub-budget, for injection into
+        ``assemble_context``.
+
+        Source precedence (W7): a ``docs/project/palette.md`` in the
+        registered root REPLACES the graph-derived body — same flag,
+        same sub-budget, same PG6 gate. Any file absence, unreadability,
+        oversize or zero-row parse degrades to the graph-derived body
+        below (never to an empty section); a PG6 finding on the file
+        body drops the whole section (fail-closed, same as the graph
+        body — no fallback around the scan).
 
         Same headroom discipline as :meth:`repo_map_section` (ADR-0030
         §B.3): the section rides OUTSIDE the memory budget blocks; any
-        failure degrades to absence (guest-contract). Index-driven: the
-        manifest/MCP slices enter the graph at INDEX time (the manifest
-        node source + the surface source), the section reads the store
-        only — never project files at assemble time (the service-user
-        permission wall would silently shrink the palette; the index
-        fails honestly instead).
+        failure degrades to absence (guest-contract). The graph-derived
+        fallback stays index-driven: the manifest/MCP slices enter the
+        graph at INDEX time (the manifest node source + the surface
+        source), the fallback reads the store only.
         """
         try:
             if not self._config.enabled or not self._config.tool_palette:
@@ -1188,6 +1195,23 @@ class CodeGraphService:
             except GraphToolError:
                 return None
             key = registered.graph_key
+            # W7 file precedence: the file section does not ride the
+            # index (its freshness axis is its own content hash — the
+            # file sits outside the indexed surface), so it needs no
+            # index to render.
+            file_section = self._file_palette_section(
+                registered.root, key, budget_tokens=budget_tokens
+            )
+            if file_section is not None:
+                scan = detect_dangers(file_section["text"])
+                if scan.findings or scan.error:
+                    logger.warning(
+                        "codegraph: file-palette section REFUSED (PG6 scan): error=%r findings=%d",
+                        scan.error,
+                        len(scan.findings),
+                    )
+                    return None
+                return file_section
             if self._store.count_files(key) == 0:
                 return None
             epoch = read_project_graph_epoch(self._main, key)
@@ -1217,11 +1241,65 @@ class CodeGraphService:
                 "text": text,
                 "counts": counts,
                 "epoch": epoch,
+                "source": "graph",
                 "tokens_estimated": len(text.encode("utf-8")) // repo_map_mod.BYTES_PER_TOKEN,
                 "budget_tokens": budget_tokens,
             }
         except Exception:
             logger.debug("codegraph: tool_palette_section skipped (service error)", exc_info=True)
+            return None
+
+    # ── tool 1b (W7 file source): _file_palette_section ─────────────────────
+
+    def _file_palette_section(
+        self, root: str, key: str, *, budget_tokens: int
+    ) -> dict[str, Any] | None:
+        """Render the palette section from ``docs/project/palette.md``
+        in the registered root (card 4a80aa51, wave W7) — the pure
+        parse/fit/render slice; the CALLER owns the PG6 scan.
+
+        Returns ``None`` (→ the graph-derived fallback) on: file
+        absent, unreadable (the service-user permission wall), over the
+        read cap, non-UTF-8 beyond replacement, or a zero-row parse.
+        Never raises — a broken palette file must not break the
+        assembly.
+        """
+        try:
+            path = Path(root).joinpath(*file_palette_mod.PALETTE_REL_PATH.split("/"))
+            raw = path.read_bytes()
+            if len(raw) > file_palette_mod.MAX_PALETTE_BYTES:
+                logger.debug(
+                    "codegraph: file-palette over the read cap (%d bytes) — "
+                    "falling back to the graph-derived body",
+                    len(raw),
+                )
+                return None
+            entries = file_palette_mod.parse_palette_file(raw.decode("utf-8", errors="replace"))
+            if not entries:
+                return None  # empty/malformed registry — graph fallback
+            lines = file_palette_mod.file_palette_lines(entries)
+            fitted = file_palette_mod.fit_lines(
+                lines, budget_tokens=max(budget_tokens - _TOOL_PALETTE_WRAPPER_TOKENS, 1)
+            )
+            text = file_palette_mod.assemble_file_section(
+                key, fitted, rows=len(entries), digest=file_palette_mod.file_digest(raw)
+            )
+            return {
+                "text": text,
+                "counts": {"palette": len(entries)},
+                "epoch": None,  # the file does not ride the graph epoch
+                "source": "file",
+                "tokens_estimated": len(text.encode("utf-8")) // file_palette_mod.BYTES_PER_TOKEN,
+                "budget_tokens": budget_tokens,
+            }
+        except OSError:
+            logger.debug(
+                "codegraph: file-palette unreadable — falling back to the graph-derived body",
+                exc_info=True,
+            )
+            return None
+        except Exception:
+            logger.debug("codegraph: file-palette skipped (render error)", exc_info=True)
             return None
 
     # ── tool 2: project_graph_status ────────────────────────────────────────

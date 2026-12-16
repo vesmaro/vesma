@@ -1091,10 +1091,13 @@ def assemble_context(
             repo_map_stats = {"produced": False, "skip_reason": "absent"}
         result["stats"]["repo_map"] = repo_map_stats
 
-    # Graph-tool palette (card 9b7f2772, wave N4) — the repo-map's
-    # sibling section: the project's cached tool set (CLI commands, MCP
-    # tools, Make targets, scripts, REST-route count) in its OWN hard
-    # sub-budget. Same headroom discipline (ADR-0030 §B.3): rides
+    # Graph-tool palette (card 9b7f2772, wave N4; file source card
+    # 4a80aa51, wave W7) — the repo-map's sibling section: the
+    # project's tool set in its OWN hard sub-budget. W7 source
+    # precedence: a docs/project/palette.md in the registered root
+    # replaces the graph-derived body (stats.source names which one
+    # answered; epoch is None on the file source). Same headroom
+    # discipline (ADR-0030 §B.3): rides
     # OUTSIDE the budget blocks (blocks/tokens.estimated stay byte-
     # identical), appended AFTER the repo-map and BEFORE the beacon so
     # the beacon stays the last line. Guest contract: any failure
@@ -1119,6 +1122,7 @@ def assemble_context(
                 "produced": True,
                 "counts": palette_section["counts"],
                 "epoch": palette_section["epoch"],
+                "source": palette_section["source"],
                 "tokens_estimated": palette_section["tokens_estimated"],
                 "budget_tokens": palette_section["budget_tokens"],
                 "skip_reason": None,
