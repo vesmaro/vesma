@@ -743,12 +743,16 @@ class TestSpecialistTeachingHint:
         for marker in self.HINT_MARKERS:
             assert marker in text, f"hint marker {marker!r} missing in: {text}"
 
-    async def test_foreign_agent_arg_renders_specialist_hint(
+    async def test_foreign_agent_arg_resolves_through_specialist_channel(
         self, store_factory: Any, tmp_path: Path
     ) -> None:
-        """vesma_save_context with a foreign explicit agent argument → the
-        same teaching hint (the argument-shaped identity mint)."""
-        store_factory(_base_settings(tmp_path))
+        """W2 (archcom 149def1f): vesma_save_context with a foreign
+        explicit agent argument NO LONGER refuses — the checkpoint is
+        attributed to the token identity and the DECLARED name travels the
+        specialist channel (the role the harness meant), with both names
+        in the audit trail. The full lax matrix lives in
+        tests/test_w2_lax_attribution.py."""
+        mgr = store_factory(_base_settings(tmp_path))
         async with mcp_identity("harness-a"):
             text = await _call_tool_text(
                 "vesma_save_context",
@@ -758,9 +762,11 @@ class TestSpecialistTeachingHint:
                     "agent": "tech-lead",
                 },
             )
-        assert "Namespace violation" in text
-        for marker in self.HINT_MARKERS:
-            assert marker in text, f"hint marker {marker!r} missing in: {text}"
+        assert "✅" in text
+        mem = mgr.recall_context(project="ns-wave", limit=5)[0]
+        assert next(t for t in mem.tags if t.startswith("agent:")) == "agent:harness-a"
+        assert "specialist:tech-lead" in mem.tags
+        assert mem.metadata["checkpoint_agent_declared"] == "tech-lead"
 
     async def test_ownership_refusal_has_no_hint(self, store_factory: Any, tmp_path: Path) -> None:
         """A row-ownership refusal (vesma_workflow:set on a foreign row)
@@ -890,28 +896,37 @@ class TestPackCanonTwoLayerConvention:
             f"canon must carry the two-layer identity (ADR-0050 addendum)"
         )
 
-    def test_agents_md_template_marks_authoring_agent_deprecated(self) -> None:
+    def test_agents_md_template_teaches_own_slug_authoring(self) -> None:
         """The AGENTS.md template (the text every harness memorizes) must
-        carry the full two-layer contract: server-minted agent tag, the
-        specialist parameter, and the explicit deprecation + migration
-        phrase for the old 'authoring agent tag' pattern."""
+        carry the full two-layer contract under the W2-corrected doctrine
+        (archcom 149def1f; the tools audit D-1: strict mode REQUIRES the
+        client-authored own-slug agent tag — the server only VALIDATES it,
+        it never mints one on the /mcp write path): author YOUR OWN
+        agent:<slug>, the specialist parameter for the role, and the
+        explicit deprecation + migration phrase for the old role-in-tag
+        pattern. The inverted 'do NOT author' phrasing must never return."""
         content = (_REPO_ROOT / "integrations/agents_md/vesma-always-on.md").read_text(
             encoding="utf-8"
         )
-        assert "do NOT author an `agent:` tag yourself" in content
+        assert "AUTHOR it yourself" in content
+        assert "do NOT author an `agent:` tag yourself" not in content
         assert "specialist" in content
         assert "DEPRECATED pattern" in content
         assert "Migrate:" in content
 
-    def test_pack_tag_contract_tables_drop_self_authored_agent(self) -> None:
-        """The write-skill examples no longer show a self-authored
-        ``agent:<slug>`` in the tags list (the server mints it)."""
+    def test_pack_tag_contract_tables_teach_own_slug(self) -> None:
+        """The write-skill surfaces teach the W2-corrected doctrine: the
+        tags list shows YOUR OWN agent slug (never the inverted
+        'server mints it' claim, never a bare role slug)."""
         for relpath in (
             "integrations/skills/vesma-write.md",
             "integrations/skills/vesma-tag-contract.md",
             "integrations/prompts/vesma-memory.prompt.md",
         ):
             content = (_REPO_ROOT / relpath).read_text(encoding="utf-8")
-            assert '"agent:<slug>",' not in content, (
-                f"{relpath} still teaches self-authoring the agent: tag in the tags list"
+            assert "Do NOT author" not in content, (
+                f"{relpath} still teaches the inverted 'do NOT author' doctrine"
+            )
+            assert "minted by the server from your token" not in content, (
+                f"{relpath} still claims the server mints the agent: tag"
             )

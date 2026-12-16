@@ -1095,6 +1095,18 @@ def tags_rename(
             help="Rename invalid subtypes to <to_prefix>legacy instead of skipping.",
         ),
     ] = False,
+    free_subtypes: Annotated[
+        bool,
+        typer.Option(
+            "--free-subtypes",
+            help=(
+                "Treat matched tags as free-namespace slugs (task:/board: shape)"
+                " instead of vesma:<subtype> categories — e.g. the W3 board"
+                " rename: --from task: --to board: --subtypes queue"
+                " --free-subtypes."
+            ),
+        ),
+    ] = False,
     config: str = ConfigOption,
 ) -> None:
     """Bulk rename tags matching ``--from <prefix>`` → ``--to <prefix>``.
@@ -1115,6 +1127,7 @@ def tags_rename(
         project=project,
         agent=agent,
         invalid_subtypes_to_legacy=invalid_to_legacy,
+        free_subtypes=free_subtypes,
     )
 
     table = Table(title="Tags rename report", show_header=True, header_style="bold")

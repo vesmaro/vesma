@@ -94,10 +94,10 @@ await vesma.add({
 return { recent, titles };
 ```
 
-Tags follow the `vesma-tag-contract` — exactly one `project:`, at
-least one `vesma:`. Do NOT author an `agent:` tag — the server mints
-it from the session identity; executor-role attribution goes via the
-`specialist` parameter.
+Tags follow the `vesma-tag-contract` — exactly one `project:`, YOUR
+OWN `agent:` slug (the one your token authenticates as; a foreign one
+is rejected), at least one `vesma:`; executor-role attribution goes
+via the `specialist` parameter.
 
 ## Envelope
 

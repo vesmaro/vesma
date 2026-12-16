@@ -70,13 +70,13 @@ Every write carries (two-layer identity, server 6.11+):
 | Tag / parameter | Cardinality | Example |
 |-----|-------------|---------|
 | `project:<slug>` (tag) | **exactly 1** | `project:vesma` |
-| `agent:<slug>` (tag) | **exactly 1** | **minted by the server from your token — do NOT author it** (a foreign `agent:` tag is rejected loudly) |
+| `agent:<slug>` (tag) | **exactly 1** | **author YOUR OWN slug** — the one your token authenticates as (strict mode rejects a write without it; a foreign `agent:` tag is rejected loudly) |
 | `specialist="<role>"` (parameter) | optional | `specialist="tech-lead"` — your executor ROLE as attribution; the server mints `specialist:<slug>` |
 | `vesma:<subtype>` (tag) | **at least 1** | `vesma:decision` |
 
-DEPRECATED pattern (pre-two-layer): self-authoring the "authoring agent
-tag" (e.g. hardcoding `agent:tech-lead`). Migrate: drop the `agent:`
-tag from writes and pass the `specialist` parameter for the role.
+DEPRECATED pattern (pre-two-layer): encoding a role into the identity
+tag (e.g. hardcoding `agent:tech-lead`). Migrate: author YOUR OWN
+`agent:<slug>` and pass the `specialist` parameter for the role.
 
 ### Valid vesma subtypes
 
@@ -95,6 +95,7 @@ vesma_add(
   content="FTS5 query planner mishandles leading wildcards on large tables.",
   tags=[
     "project:vesma",
+    "agent:<your-own-slug>",
     "vesma:bug-pattern",
     "severity:medium",
     "stack:sqlite"
@@ -105,8 +106,8 @@ vesma_add(
 ```
 
 Missing or malformed tags cause the write to be **rejected** in strict mode
-(default). Do not guess tags — determine the project before writing; the
-agent identity is the server's job, your role rides `specialist=`.
+(default). Do not guess tags — determine the project before writing; author
+your OWN `agent:` slug, and let your role ride `specialist=`.
 
 ## MANDATORY: Checkpoint on compaction signals
 

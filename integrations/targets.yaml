@@ -105,6 +105,13 @@ targets:
       - path: "~/.zcode"
     deploy:
       skills: "~/.zcode/skills/"
+      # Deep canon (kind: instructions) — the WHEN/WHERE procedures the
+      # always-on block and 5+ skills reference (vesma-memory-ops,
+      # vesma-codegraph, vesma-canon-records). Without this key the
+      # instructions shipped but never installed on zcode machines (the
+      # audit's D-6 dangling-reference class); zcode reads them as
+      # standing instruction files from ~/.zcode/instructions/.
+      instructions: "~/.zcode/instructions/"
       agents: "~/.zcode/agents/"
       # Canon JSON Schemas (kind: schemas) — byte-identical copies plus a
       # stamped sidecar manifest (vesma-schemas.manifest.json).

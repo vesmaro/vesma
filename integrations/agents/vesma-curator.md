@@ -58,9 +58,13 @@ Attempt one vesma read (`vesma_stats` is the cheapest). Three outcomes:
 Every entry in the store carries the two-layer identity contract:
 
 - **exactly one `project:<slug>`** — authored by the writer;
-- **`agent:<slug>` is minted by the SERVER from the caller's token** —
-  never author an `agent:` tag yourself. A client-authored `agent:` tag
-  is rejected by the server (namespace violation);
+- **`agent:<slug>` on write surfaces (e.g. `vesma_add`) is AUTHORED BY
+  THE CALLER — always YOUR OWN slug from the token.** The server
+  validates the tag contract and loudly rejects a foreign `agent:`
+  spelling; it does NOT mint the tag on `vesma_add`. Checkpoints are
+  the single exception: `vesma_save_context` mints `agent:` at the
+  save boundary. The executor role never goes into the `agent:` tag —
+  pass it as the `specialist` PARAMETER;
 - **at least one `vesma:<subtype>`** from the whitelist: `session`,
   `checkpoint`, `bug-pattern`, `learning`, `decision`, `rule`,
   `open-question`, `legacy`;
@@ -89,15 +93,16 @@ violations, demote stale entries.
    duplicates: keep the most recent / richest, flag the rest.
 3. **Merge** — for near-duplicates with overlapping content, compose a
    merged body preserving the strongest wording and all supporting
-   context, then `vesma_add` it with the ORIGINAL tags minus any
-   authored identity tags (the server re-mints `agent:` from your
-   token) plus `specialist="vesma-curator"`. There is no delete tool
+   context, then `vesma_add` it with the ORIGINAL tags, swapping the
+   `agent:` tag for YOUR OWN token-slug spelling (the server validates
+   authorship on `vesma_add` — it does not mint the tag) plus
+   `specialist="vesma-curator"`. There is no delete tool
    on the MCP surface: demote the originals by adding a
    `vesma:legacy` entry titled `superseded-<key>` that names the
    merged entry, so search ranking demotes them.
 4. **Tag-contract check** — for every entry examined, verify exactly
-   one `project:`, at least one whitelisted `vesma:<subtype>`, and a
-   server-minted `agent:` (present = fine; report only its absence as
+   one `project:`, at least one whitelisted `vesma:<subtype>`, and an
+   owned `agent:` tag (present = fine; report only its absence as
    a violation shape). **Flag violations in the report — never
    auto-rewrite** tags you cannot attribute correctly. Bulk tag
    repairs, when they ARE safe (attribute known), go through

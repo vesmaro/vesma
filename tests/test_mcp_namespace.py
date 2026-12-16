@@ -364,9 +364,14 @@ class TestEnforcedAgentTags:
         assert "❌" not in text
         assert any(record_owner_tag(m.tags) == "harness-a" for m in mgr.list_recent(limit=10))
 
-    async def test_save_context_explicit_foreign_agent_is_loud(self, store_factory: Any) -> None:
-        """vesma_save_context: an explicit foreign checkpoint agent is refused."""
-        store_factory(_base_settings(Path(tempfile.mkdtemp())))
+    async def test_save_context_explicit_foreign_agent_is_lax(self, store_factory: Any) -> None:
+        """vesma_save_context (W2, archcom 149def1f): an explicit foreign
+        checkpoint agent NO LONGER refuses — the checkpoint is attributed
+        to the token identity, the declared name rides as role attribution
+        + audit. Ownership never widens (the full matrix lives in
+        tests/test_w2_lax_attribution.py; this is the namespace-suite
+        replacement pin for the former loud refusal)."""
+        mgr = store_factory(_base_settings(Path(tempfile.mkdtemp())))
         async with mcp_identity("harness-a"):
             text = await _call_tool_text(
                 "vesma_save_context",
@@ -376,8 +381,10 @@ class TestEnforcedAgentTags:
                     "agent": "other-agent",
                 },
             )
-        assert "Namespace violation" in text
-        assert "other-agent" in text
+        assert "✅" in text
+        recalled = mgr.recall_context(project="ns-wave", limit=5)
+        assert recalled
+        assert all(record_owner_tag(m.tags) == "harness-a" for m in recalled)
 
     async def test_save_context_defaults_to_identity_agent(self, store_factory: Any) -> None:
         """An omitted agent argument mints the checkpoint under the IDENTITY,
@@ -1162,10 +1169,11 @@ class TestRetrieveRedeemGate:
 
 
 class TestIdentityArgSurfaces:
-    """F-3: the hooks/assemble agent arguments carry the same identity gate
-    as every other agent-argument surface (compress had it; these two were
-    the inconsistency). post_tool_call with auto_compress=false is the
-    LLM-free happy path; assemble pins the foreign rejection only."""
+    """F-3: the hooks agent argument carries the identity gate; W2
+    (archcom 149def1f) moved ASSEMBLE to the lax path (issuer context,
+    not an ownership mint — a foreign declared name resolves to the token
+    identity with evidence, see tests/test_w2_lax_attribution.py).
+    post_tool_call with auto_compress=false is the LLM-free happy path."""
 
     async def test_hooks_foreign_agent_is_loud(self, store_factory: Any) -> None:
         store_factory(_base_settings(Path(tempfile.mkdtemp())))
@@ -1218,14 +1226,19 @@ class TestIdentityArgSurfaces:
         )
         assert "❌" not in local
 
-    async def test_assemble_foreign_agent_is_loud(self, store_factory: Any) -> None:
+    async def test_assemble_foreign_agent_is_lax(self, store_factory: Any) -> None:
+        """W2 (archcom 149def1f): the assemble agent argument is issuer
+        context, not an ownership mint — a foreign declared name resolves
+        to the token identity (lax) instead of refusing. The full
+        substitution-evidence matrix lives in tests/test_w2_lax_attribution.py."""
         store_factory(_base_settings(Path(tempfile.mkdtemp())))
         async with mcp_identity("harness-a"):
             text = await _call_tool_text(
                 "vesma_assemble_context",
                 {"session": "s-1", "project": "ns-wave", "agent": "other-agent"},
             )
-        assert "Namespace violation" in text
+        assert "Namespace violation" not in text
+        assert "❌" not in text
 
 
 class TestFilterOwnership:

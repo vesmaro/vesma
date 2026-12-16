@@ -93,6 +93,7 @@ from vesma.models import (
     CONTEXT_ADMISSIBLE_STATUSES,
     NO_FEDERATE_TAG,
     PIPELINE_RETRY_METADATA_KEYS,
+    TASK_SLUG_RE,
     AgentRecallQuery,
     Memory,
     MemoryCreate,
@@ -4283,6 +4284,7 @@ class MemoryManager:
         session: str | None = None,
         task: str | None = None,
         specialist: str | None = None,
+        declared_agent: str | None = None,
         memory_type: MemoryType = MemoryType.NOTE,
         language: str | None = None,
     ) -> tuple[Memory, bool]:
@@ -4362,6 +4364,18 @@ class MemoryManager:
         ``agent:<slug>`` ownership tag and participates in no
         ownership/rights decision; an invalid or reserved-namespace
         value fails loud on the same ValueError channel as ``task``.
+
+        ``declared_agent`` (W2 lax attribution, archcom 149def1f) is the
+        OPTIONAL audit rider of the MCP lax-substitution path: when the
+        harness declared a foreign ``agent`` name and the /mcp boundary
+        resolved it to the token identity, BOTH names survive — ``agent``
+        stays the owner (column + tag + the ``checkpoint_agent`` stamp)
+        and the declared value lands in its own server-minted
+        ``checkpoint_agent_declared`` stamp (a CHECKPOINT_STAMP_KEYS
+        member: stripped from every client create/update path, same
+        mint-protection class). Never set by clients — the value is
+        control-char-stripped and length-capped here; ownership and dedup
+        never read it.
 
         The body render ALWAYS emits the five EN sections in
         :data:`CHECKPOINT_FIELDS` order (canon §3, ArchCom option A —
@@ -4506,6 +4520,15 @@ class MemoryManager:
         }
         if session is not None:
             metadata["checkpoint_session"] = session
+        # W2 lax attribution (archcom 149def1f): the declared foreign name
+        # rides its own server-minted audit stamp so both sides of the
+        # substitution stay reconstructable (declared + used). Sanitized
+        # (control chars/newlines collapsed) and capped — the value is
+        # audit data, never an identity; membership in
+        # CHECKPOINT_STAMP_KEYS keeps it out of every client
+        # create/update path (the #432 mint-protection class).
+        if declared_agent is not None:
+            metadata["checkpoint_agent_declared"] = " ".join(declared_agent.split())[:128]
         # F2 (epic #308): the minted task tag rides the tags list at the
         # ONE save boundary (never per-tool). The checkpoint channel
         # mints its own tags, so the zero-or-one task invariant holds by
@@ -4769,6 +4792,7 @@ class MemoryManager:
         project: str | None = None,
         agent: str | None = None,
         invalid_subtypes_to_legacy: bool = False,
+        free_subtypes: bool = False,
     ) -> dict[str, Any]:
         """Bulk rename tags matching ``from_prefix:<subtype>`` → ``to_prefix:<subtype>``.
 
@@ -4794,6 +4818,20 @@ class MemoryManager:
                 subtype is not in ``VESMA_TAG_SUBTYPES`` is skipped and
                 counted in ``skipped_invalid``. When ``True`` it is renamed
                 to ``<to_prefix>legacy`` instead.
+            free_subtypes: When ``True`` the matched tags are treated as
+                FREE-NAMESPACE slugs (``task:<slug>`` / ``board:<slug>``
+                shape — slug-scoped, NOT ``vesma:<subtype>`` cognitive
+                categories): a whitelisted slug renames verbatim without
+                the ``VESMA_TAG_SUBTYPES`` membership check (the slug must
+                still match ``TASK_SLUG_RE``). Default ``False`` — the
+                legacy subtype semantics byte-identical. The motivating
+                case is the W3 board rename (archcom 149def1f):
+                ``task:queue`` → ``board:queue`` — ``queue`` is not a
+                vesma subtype, so the default path counts it invalid;
+                with ``free_subtypes=True`` + ``subtypes=["queue"]`` the
+                rename is exact. Operator command (canon store, DRY RUN
+                first):: vesma tags rename --from task: --to board:
+                --subtypes queue --free-subtypes
 
         Returns:
             ``{"scanned": N, "renamed": N, "changed": N, "skipped_invalid": N,
@@ -4879,6 +4917,19 @@ class MemoryManager:
                                 # never minted as ``vesma:no-federate``.
                                 new_tags.append(tag)
                                 continue
+                        elif free_subtypes and (
+                            subtype != "no-federate" and TASK_SLUG_RE.fullmatch(subtype)
+                        ):
+                            # W3 board:queue (archcom 149def1f): a
+                            # free-namespace slug renames verbatim — the
+                            # caller opted in with ``free_subtypes=True``
+                            # and (normally) an explicit whitelist, so the
+                            # vesma-subtype whitelist above must not
+                            # classify the slug as invalid. The same
+                            # byte-stability rule as above still applies
+                            # (never touch ``no-federate``), and the slug
+                            # must carry the shared task-slug shape.
+                            target = to_prefix + subtype
                         elif invalid_subtypes_to_legacy:
                             target = to_prefix + "legacy"
                         else:
