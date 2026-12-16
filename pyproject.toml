@@ -370,6 +370,15 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "RUF"]
 # bread and butter) — RUF001 lookalike warnings are noise, same
 # rationale as the training-corpus ignores above.
 "tests/test_merge_arbiter_core.py" = ["RUF001"]
+# scripts/audit/tools_effectiveness_audit.py: the call-outcome classifier
+# (ADR-0056 methodology) matches the server's RU empty-result reply
+# «не найдено» verbatim — Cyrillic IS the matched content, same rationale
+# class as the synthetic-corpus ignores above.
+"scripts/audit/tools_effectiveness_audit.py" = ["RUF001"]
+# tests/test_w5_audit_tool.py: pins the RU verdict-word pass-through of
+# mask_text() (ADR-0056 baseline verdicts are RU words) — Cyrillic IS the
+# tested content, same rationale class as above.
+"tests/test_w5_audit_tool.py" = ["RUF001"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
