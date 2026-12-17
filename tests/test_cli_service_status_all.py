@@ -347,3 +347,37 @@ class TestStatusAllProbeBudget:
         out = _flat(result.output)
         assert "unprobed (budget exhausted" in out
         assert "silent (stale claim)" not in out
+
+
+class TestDeepSweepStaleBlindSpot:
+    """Fix-10: a STALE claim covers nothing (the judge's own verdict) —
+    its ports stay in the --deep sweep, so a holder that took over a
+    stale claim's port is surfaced, never invisible."""
+
+    def test_stale_claim_ports_are_swept(
+        self, no_claim_judge_probes: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        claim(_claim(instance_id="aaa111", ports=(8787,)))
+
+        # the judge marks the claim stale (nothing listens in its world —
+        # the silence MUST be faked: the host's own 8787 would otherwise
+        # keep the row "occupied, never stale"); the REAL judge is
+        # re-armed from the suite-wide stub for the sanitize side effect
+        _listen(monkeypatch, set())
+        no_claim_judge_probes([8787], scope="user")
+        self._pin_deep_env(monkeypatch)
+        # NOW something answers on the stale claim's port...
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "squatter")
+        _units(monkeypatch, [])
+        result = _run("--all", "--deep")
+        assert result.exit_code == 0
+        out = _flat(result.output)
+        assert "live endpoint outside the registry" in out
+        assert "8787" in out and "squatter" in out
+
+    def _pin_deep_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("VESMA_API__PORT", raising=False)
+        monkeypatch.setenv("VESMA_API__PORT", "8787")
+        monkeypatch.setenv("VESMA_MESH__TCP__PORT", "9102")
+        monkeypatch.setenv("VESMA_MCP__FRONT__PORT", "9103")

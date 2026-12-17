@@ -429,9 +429,16 @@ def _scan_units() -> tuple[list[tuple[str, str]], str | None]:
 
 def _deep_sweep_lines(claims: tuple[InstanceClaim, ...]) -> list[str]:
     """``--deep`` layer: probe the config-declared external ports (api,
-    mesh.tcp, mcp.front) that NO claim covers; anything answering there
-    is an uncoordinated holder — the exact incident class of
-    2026-12-17. An unreadable config degrades to an ``n/a`` line."""
+    mesh.tcp, mcp.front) that NO LIVE claim covers; anything answering
+    there is an uncoordinated holder — the exact incident class of
+    2026-12-17. An unreadable config degrades to an ``n/a`` line.
+
+    Fix wave (ADR-0058 §6): pass the LIVE claims only — a STALE claim
+    (the judge's own verdict: nothing answers on its ports) covers
+    nothing, so its ports MUST be swept; excluding them left the exact
+    blind spot the sweep exists to close (a holder that took over a
+    stale claim's port was invisible). Callers holding the merged view
+    filter with ``state.claims`` before calling."""
     from pydantic import ValidationError
 
     from vesma.config import Settings
@@ -567,7 +574,9 @@ def _status_all(*, deep: bool) -> None:
             + ", ".join(str(p) for p in sorted(unprobed_total))
         )
     if deep:
-        lines.extend(_deep_sweep_lines(claims))
+        # Fix wave: LIVE claims only — a stale claim covers nothing (the
+        # judge's own verdict), its ports stay in the sweep.
+        lines.extend(_deep_sweep_lines(state.claims))
 
     console.print()
     if lines:
