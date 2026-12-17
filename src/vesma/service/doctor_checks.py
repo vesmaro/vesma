@@ -3375,6 +3375,12 @@ def _dr30_merged_reader() -> RegistryState:
     blind on it). Tolerant and advisory: a missing system file is normal,
     an unreadable one degrades to the problem line, never a crash.
 
+    Drop-is-never-silent (fix round 2, Security F-3): whole-row parse
+    failures in the system file are COUNTED into the problem note
+    («N unparsable row(s) skipped») — a row skipped by the merged view
+    must not vanish from the operator's picture (the user file's
+    counterpart already reports through :func:`load_registry`).
+
     The system path resolves through the SOURCE MODULE at call time (not
     a by-value import): monkeypatching ``instance_registry.system_registry_path``
     must reach this reader (the doctor suite's hermetic seam)."""
@@ -3392,10 +3398,16 @@ def _dr30_merged_reader() -> RegistryState:
         note = f"system instance registry unreadable ({type(exc).__name__})"
         problem = f"{problem}; {note}" if problem else note
     if isinstance(raw, dict) and isinstance(raw.get("instances"), list):
+        skipped = 0
         for row in raw["instances"]:
             entry = from_json_mapping(row)
             if entry is not None:
                 entries.append(entry)
+            else:
+                skipped += 1
+        if skipped:
+            note = f"system instance registry: {skipped} unparsable row(s) skipped"
+            problem = f"{problem}; {note}" if problem else note
     return RegistryState(entries=tuple(entries), problem=problem)
 
 

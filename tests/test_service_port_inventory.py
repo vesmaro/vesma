@@ -568,6 +568,111 @@ class TestPreflightSelfReinstall:
             pi.preflight_inventory((_surface("api", 8787),))
 
 
+# ── the SYSTEM self-skip confirmation (fix round 2, Security F-2) ─────
+
+
+class TestPreflightSystemConfirmation:
+    """``confirm_scope="system"``: the SYSTEM leg's self-skip fires only
+    when the root-written system registry corroborates the id — a
+    same-uid squatter can mint a matching id file, never a registry row.
+    The USER scope passes no ``confirm_scope`` (same-uid registry, the
+    plain id match stays the rule — the documented difference)."""
+
+    @pytest.fixture
+    def real_gate(self, no_host_port_probe: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(pi, "preflight_inventory", no_host_port_probe)
+
+    @pytest.fixture
+    def busy_preflight(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from vesma.service.instance import EndpointBusyError
+
+        monkeypatch.setattr(
+            pi,
+            "preflight_api_port",
+            lambda host, port, **_: (_ for _ in ()).throw(
+                EndpointBusyError("API port conflict: a live vesma instance answered")
+            ),
+        )
+
+    @pytest.fixture
+    def hermetic_system_registry(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        system_file = tmp_path / "system-state" / "instances.json"
+        monkeypatch.setattr(
+            "vesma.service.instance_registry.system_registry_path",
+            lambda prefix=None: system_file,
+            raising=False,
+        )
+        return system_file
+
+    def _owning_system_claim(self, system_file: Path) -> None:
+        from vesma.service.instance_registry import InstanceClaim, claim
+
+        claim(
+            InstanceClaim(
+                instance_id="mine123",
+                profile="system",
+                home="/var/lib/vesma",
+                ports=(8787,),
+                unit="vesma.service",
+                scope="system",
+                updated_at="2026-12-17T00:00:00+00:00",
+            )
+        )
+        assert system_file.exists()
+
+    def test_unconfirmed_system_self_answer_refuses(
+        self,
+        real_gate: None,
+        busy_preflight: None,
+        hermetic_system_registry: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The finding's pin: holder with the RIGHT id, NO claim row →
+        the busy-port refusal names the missing confirmation."""
+        monkeypatch.setattr(
+            "vesma.service.instance.identify_http_holder",
+            lambda host, port, **_: "mine123",
+        )
+        with pytest.raises(pi.PortInventoryError, match="no claim row"):
+            pi.preflight_inventory(
+                (_surface("api", 8787),), own_instance_id="mine123", confirm_scope="system"
+            )
+
+    def test_confirmed_system_self_answer_passes(
+        self,
+        real_gate: None,
+        busy_preflight: None,
+        hermetic_system_registry: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._owning_system_claim(hermetic_system_registry)
+        monkeypatch.setattr(
+            "vesma.service.instance.identify_http_holder",
+            lambda host, port, **_: "mine123",
+        )
+        skipped = pi.preflight_inventory(
+            (_surface("api", 8787),), own_instance_id="mine123", confirm_scope="system"
+        )
+        assert skipped == [
+            "ports: api 8787 answers as THIS profile's instance (mine123) — "
+            "self re-install, gate passed"
+        ]
+
+    def test_user_scope_still_needs_no_confirmation(
+        self,
+        real_gate: None,
+        busy_preflight: None,
+        hermetic_system_registry: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(
+            "vesma.service.instance.identify_http_holder",
+            lambda host, port, **_: "mine123",
+        )
+        skipped = pi.preflight_inventory((_surface("api", 8787),), own_instance_id="mine123")
+        assert skipped  # no confirm_scope → the plain id match rules
+
+
 # ── the pure-stamp verdict discipline (ADR-0058 fix-11) ───────────────
 
 

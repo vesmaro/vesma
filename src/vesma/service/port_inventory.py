@@ -150,6 +150,7 @@ def preflight_inventory(
     *,
     timeout_s: float = 1.0,
     own_instance_id: str | None = None,
+    confirm_scope: str | None = None,
 ) -> list[str]:
     """Live-occupancy probe of every listening surface; loud refusal on a
     confirmed-busy port.
@@ -165,10 +166,24 @@ def preflight_inventory(
     surface's gate PASSES (the install continues regenerating over the
     live instance) and a loud report line rides back in the returned
     list. Any other holder — foreign id or unidentified — refuses as
-    before. Returns the self-skip report lines (empty on a quiet world);
+    before.
+
+    ``confirm_scope="system"`` (fix round 2, Security F-2) hardens the
+    self-skip for the SYSTEM leg: it fires only when the root-written
+    system registry corroborates the id
+    (:func:`vesma.service.instance_registry.system_registry_confirms`) —
+    a same-uid squatter can mint a matching id file (0644 by design: an
+    identifier, never a secret) but cannot plant a row in the 0750
+    registry; an uncorroborated self-answer refuses through the normal
+    busy-port path with the missing-confirmation fact named. The USER
+    scope passes no ``confirm_scope``: its registry is same-uid
+    writable, so a row there proves nothing extra (documented
+    difference, ADR-0058 §3 threat model).
+
+    Returns the self-skip report lines (empty on a quiet world);
     callers treat a ``None`` return from test seams as no lines.
     """
-    from vesma.service.instance import identify_http_holder
+    from vesma.service.instance import identify_http_holder, is_self_holder
 
     skipped: list[str] = []
     for surface in surfaces:
@@ -179,7 +194,23 @@ def preflight_inventory(
         except EndpointBusyError as exc:
             if own_instance_id is not None:
                 holder = identify_http_holder(surface.probe_host, surface.port)
-                if holder == own_instance_id:
+                # the ONE self-holder rule (fix round 2, Quality F-5) —
+                # the decision primitive is shared with the claim judge
+                if is_self_holder(holder, own_instance_id):
+                    if confirm_scope == "system":
+                        from vesma.service.instance_registry import system_registry_confirms
+
+                        if not system_registry_confirms(own_instance_id):
+                            raise PortInventoryError(
+                                f"{surface.role} port {surface.port} on {surface.probe_host} "
+                                f"answers with this profile's id ({own_instance_id}) but the "
+                                "system registry records no claim row for it — refusing "
+                                "(ADR-0058 §3 Security F-2): a matching id file can be "
+                                "planted by any same-uid process; the root-written system "
+                                "registry is the confirmation. If this is genuinely this "
+                                "profile's live service, stop it and re-install to "
+                                "re-record the claim."
+                            ) from exc
                     skipped.append(
                         f"ports: {surface.role} {surface.port} answers as THIS "
                         f"profile's instance ({holder}) — self re-install, "

@@ -1148,6 +1148,51 @@ class TestClaimJudgeWiring:
             install()
         assert "registry unreadable (injected)" in str(excinfo.value)
 
+    def test_install_reads_the_registry_once(
+        self,
+        isolated_home: Path,
+        no_host_systemctl: None,
+        fake_venv_installer: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Fix round 2 (Quality F-5): ONE merged claims read serves both
+        the judge's problems channel and the conflict probe — the
+        registry is not read twice per install."""
+        from vesma.service import instance_registry
+
+        calls: list[int] = []
+        real = instance_registry.load_claims
+
+        def counting() -> object:
+            calls.append(1)
+            return real()
+
+        monkeypatch.setattr(instance_registry, "load_claims", counting)
+        install()
+        assert len(calls) == 1
+
+    def test_install_reads_the_id_file_once(
+        self,
+        isolated_home: Path,
+        no_host_systemctl: None,
+        fake_venv_installer: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Fix round 2 (Quality F-5): the target home's persisted id is
+        read EXACTLY ONCE per install and handed to both self-skip
+        consumers (the live preflight and the claim judge) — one file
+        read, one identity decision basis."""
+        calls: list[int] = []
+        real = install_mod._persisted_home_id
+
+        def counting(settings: object) -> str | None:
+            calls.append(1)
+            return real(settings)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(install_mod, "_persisted_home_id", counting)
+        install()
+        assert len(calls) == 1
+
 
 class TestNonUserConffileRefusal:
     """ADR-0058 fix-5: a user-context installer never stamps a non-user

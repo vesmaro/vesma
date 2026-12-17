@@ -355,8 +355,30 @@ def test_system_target_publishes_fresh_identity_and_replaces_a_prior_id(
 # ── ADR-0058 fix-12: the registry loop closes after the re-mint ───────
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_system_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The fix-round-2 hermeticity seam (QA note a): EVERY apply in this
+    module runs the registry legs, and they read BOTH scopes — without
+    this stub a machine that happens to carry /var/lib/vesma/instances.json
+    (an installed system profile — the dev boxes and the incident machine
+    DO) leaks real system rows and problem lines into the pins, and a
+    root run could even take ownership of that file through an advisory
+    write. AUTOUSE: hermeticity must not depend on each test remembering
+    to request the seam. Same pattern as
+    ``tests/test_instance_registry.py::_hermetic_system_registry``; the
+    system-target tests stay doubly hermetic (the prefix-derived path
+    already resolves under tmp)."""
+    system_file = tmp_path / "system-state" / "instances.json"
+    monkeypatch.setattr(
+        "vesma.service.instance_registry.system_registry_path",
+        lambda prefix=None: system_file,
+        raising=False,
+    )
+    return system_file
+
+
 def test_apply_repoints_the_recorded_claim_row_of_the_migrated_home(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _hermetic_system_registry: Path
 ) -> None:
     """A claim row recorded for the destination home (the incident
     class: the booted system profile / a previously installed instance)
@@ -404,7 +426,9 @@ def test_apply_repoints_the_recorded_claim_row_of_the_migrated_home(
     assert state.problems == ()
 
 
-def test_apply_without_a_recorded_row_is_silent(tmp_path: Path) -> None:
+def test_apply_without_a_recorded_row_is_silent(
+    tmp_path: Path, _hermetic_system_registry: Path
+) -> None:
     """The fresh --to target has no rows — the advisory leg contributes
     nothing (no warnings about the registry at all)."""
     home = make_source_home(tmp_path)
@@ -412,3 +436,87 @@ def test_apply_without_a_recorded_row_is_silent(tmp_path: Path) -> None:
     result = _apply_user(home, target, json_out=True)
     assert result.exit_code == 0, _output(result)
     assert "registry" not in _output(result).lower()
+
+
+# ── ADR-0058 fix round 2 (P2): the SOURCE rows are retired too ────────
+
+
+def test_apply_drops_the_source_rows_and_keeps_the_destination_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _hermetic_system_registry: Path
+) -> None:
+    """The P2 cascade finding: rows recorded for the SOURCE home (claims
+    + wave-0) keep the OLD identity after the move, and ``status --all``
+    would compare them against the ports the MIGRATED home now serves —
+    a false «foreign instance-id» verdict forever. The mover retires the
+    source rows (DROPS them — the source keeps its old id file, so a
+    refresh would make the row lie) and re-points the destination's."""
+    from vesma.service import instance_registry
+    from vesma.service.instance_registry import (
+        InstanceClaim,
+        InstanceEntry,
+        claim,
+        load_claims,
+        load_registry,
+        record_instance,
+    )
+
+    home = make_source_home(tmp_path)
+    home_data = home / "data"
+    target = tmp_path / "new-home"
+    target_data = target / "data"
+
+    def fake_registry_path() -> Path:
+        return tmp_path / "state" / "vesma" / "instances.json"
+
+    monkeypatch.setattr(instance_registry, "registry_path", fake_registry_path)
+    monkeypatch.setattr("vesma.service.instance_registry.user_registry_path", fake_registry_path)
+    # rows for BOTH homes, both shapes, recorded BEFORE the move
+    claim(
+        InstanceClaim(
+            instance_id=SOURCE_ID,
+            profile="user",
+            home=str(home_data),
+            ports=(8787, 8790),
+            unit="vesma.service",
+            scope="user",
+            updated_at="2026-12-17T00:00:00+00:00",
+        )
+    )
+    claim(
+        InstanceClaim(
+            instance_id="premove1",
+            profile="user",
+            home=str(target_data),
+            ports=(8787,),
+            unit="vesma.service",
+            scope="user",
+            updated_at="2026-12-17T00:00:00+00:00",
+        )
+    )
+    assert (
+        record_instance(
+            InstanceEntry(
+                profile="user",
+                home=str(home_data),
+                endpoint=None,
+                unit="vesma.service",
+                instance_id=SOURCE_ID,
+                updated_at="2026-12-17T00:00:00+00:00",
+            )
+        )
+        is None
+    )
+
+    result = _apply_user(home, target)
+    assert result.exit_code == 0, _output(result)
+    dest_id = (target_data / ID_FILE_NAME).read_text(encoding="utf-8").strip()
+
+    # the destination row carries the FRESH identity
+    state = load_claims()
+    dest_rows = [row for row in state.claims if row.home == str(target_data)]
+    assert len(dest_rows) == 1
+    assert dest_rows[0].instance_id == dest_id
+    # the source rows are GONE (claim + wave-0) — no false foreign holder
+    assert all(row.home != str(home_data) for row in state.claims)
+    assert all(entry.home != str(home_data) for entry in load_registry().entries)
+    assert state.problems == ()

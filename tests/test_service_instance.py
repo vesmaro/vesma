@@ -30,6 +30,7 @@ from vesma.service.instance import (
     effective_mesh_socket_path,
     ensure_instance_id,
     id_file_path,
+    is_self_holder,
     preflight_api_port,
     read_persisted_instance_id,
     resolve_requested_instance_id,
@@ -312,3 +313,27 @@ class TestCurrentInstanceId:
         home.mkdir()
         id_file_path(home).write_text("!!!\n", encoding="utf-8")
         assert current_instance_id(home) == DEFAULT_INSTANCE_ID
+
+
+# ── ADR-0058 fix round 2 (Quality F-5): the ONE self-holder rule ──────
+
+
+class TestIsSelfHolder:
+    """The idempotent re-install decision lives in ONE primitive shared
+    by the live port preflight and the claim judge — the rule cannot
+    drift between the two gates (the skip/refusal TEXTS stay with the
+    callers; this pins the DECISION)."""
+
+    def test_match_is_self(self) -> None:
+        assert is_self_holder("mine123", "mine123") is True
+
+    def test_unidentified_holder_is_never_self(self) -> None:
+        assert is_self_holder(None, "mine123") is False
+
+    def test_install_without_persisted_id_never_skips(self) -> None:
+        assert is_self_holder("mine123", None) is False
+        assert is_self_holder(None, None) is False
+
+    def test_any_mismatch_is_foreign(self) -> None:
+        assert is_self_holder("zzz999", "mine123") is False
+        assert is_self_holder("mine123 ", "mine123") is False  # no lenient strip

@@ -153,7 +153,20 @@ def registry_path() -> Path:
 
 def load_registry() -> RegistryState:
     """Read the registry; missing file = empty state, corrupt file = empty
-    state + the problem line (advisory contract — readers surface it)."""
+    state + the problem line (advisory contract — readers surface it).
+
+    Ports contract (fix round 2, Quality F-4 — documented on purpose):
+    ON THIS PATH THE PORTS ARE NOT CONSUMED. The wave-0 parser is lenient
+    (an invalid port value is dropped, the row survives), and the
+    dropped-port note channel is wired only where a consumer actually
+    reads it: :func:`load_claims` passes the problems list, so the
+    collision/display path reports every drop. This reader serves
+    file-level reference views (DR-30's duplicate-id scan and the like)
+    where ports are irrelevant; its single problem slot is reserved for
+    file-level drift (unreadable file, unparsable row, scope drift) —
+    threading per-row port notes here would bury those signals. A
+    consumer that needs the drops reads through :func:`load_claims` (or
+    passes its own ``problems`` list to :func:`from_json_mapping`)."""
     path = registry_path()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -299,7 +312,7 @@ def record_user_profile_instance(unit_name: str, ports: tuple[int, ...] = ()) ->
     return problem
 
 
-def _mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]:
+def mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]:
     """The SYSTEM home's instance id + an advisory note (or ``None``).
 
     The id file is minted by the ROOT installer but must stay readable —
@@ -308,7 +321,12 @@ def _mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]
     never a secret). ``InstanceHomeMismatchError`` cannot happen here (no
     env claim at a system install); any other failure degrades
     advisorially to ``(None, problem)``.
-    """
+
+    This is the PUBLIC cross-module mint (fix round 2, Quality F-2 — the
+    ``identify_http_holder`` discipline from fix wave 1: a private name
+    is never called across modules). The system installer calls THIS;
+    the private ``_mint_system_instance_id`` below stays as the
+    intra-module delegate."""
     import grp
     import pwd
 
@@ -332,6 +350,14 @@ def _mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]
             f"the {SYSTEM_USER} account may not be able to rewrite it at boot"
         )
     return instance_id, note
+
+
+def _mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]:
+    """The private two-arg-era name — a thin delegate to
+    :func:`mint_system_instance_id` (kept for the intra-module caller and
+    the historical test seam; never called cross-module — pinned by
+    tests)."""
+    return mint_system_instance_id(system_home)
 
 
 def record_system_profile_instance(unit_name: str, ports: tuple[int, ...] = ()) -> str | None:
@@ -874,6 +900,79 @@ def refresh_claim_instance_id(*, home: str, instance_id: str) -> str | None:
     return "; ".join(problems) or None
 
 
+def forget_home_rows(*, home: str) -> str | None:
+    """Drop EVERY row recorded for ``home`` — claim rows AND wave-0
+    ``instances`` rows, in BOTH scope registries (ADR-0058 fix round 2,
+    the migrate-source retirement: after a move the SOURCE home's rows
+    keep the OLD identity, and ``vesma service status --all`` would
+    compare them against the ports the MIGRATED home now serves —
+    a false «foreign instance-id» verdict forever). The rows are dropped,
+    not re-pointed: the source home still carries its OLD id file (the
+    mover never re-identifies the source), so a refresh would make the
+    row lie about a home that never got the new identity.
+
+    Matching is realpath-normalized (the recorded spelling may differ
+    from the operator's ``--from`` — a trailing slash, ``~``, a symlink
+    leg) — the same discipline as the doctor's DR-30 home dedup.
+
+    ADVISORY by contract (same as :func:`refresh_claim_instance_id`):
+    returns the joined problem lines or ``None``; no row for the home is
+    the normal case and contributes nothing. Unparsable neighbor rows
+    are kept verbatim (the :func:`claim` rewrite discipline). Never
+    raises — the mover's caller surfaces the advisory lines."""
+    target = os.path.realpath(home)
+
+    def _matches(raw_home: object) -> bool:
+        return isinstance(raw_home, str) and (
+            raw_home == home or os.path.realpath(raw_home) == target
+        )
+
+    problems: list[str] = []
+    dropped = 0
+    for scope in CLAIM_SCOPES:
+        path = _scope_registry_path(scope)
+        doc, problem = _read_claim_doc(path)
+        if problem is not None:
+            problems.append(problem)
+            continue
+        changed = False
+        claims_raw = doc.get(CLAIMS_KEY)
+        if isinstance(claims_raw, list):
+            keep = [
+                raw
+                for raw in claims_raw
+                if not (isinstance(raw, dict) and _matches(raw.get("home")))
+            ]
+            if len(keep) != len(claims_raw):
+                doc[CLAIMS_KEY] = keep
+                dropped += len(claims_raw) - len(keep)
+                changed = True
+        entries_raw = doc.get("instances")
+        if isinstance(entries_raw, list):
+            keep = [
+                raw
+                for raw in entries_raw
+                if not (isinstance(raw, dict) and _matches(raw.get("home")))
+            ]
+            if len(keep) != len(entries_raw):
+                doc["instances"] = keep
+                dropped += len(entries_raw) - len(keep)
+                changed = True
+        if not changed:
+            continue
+        file_mode, parent_mode = _scope_modes(scope)
+        problem = _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
+        if problem is not None:
+            problems.append(problem)
+    if dropped:
+        logger.info(
+            "source-home rows retired after re-identity: home=%s dropped=%s",
+            home,
+            dropped,
+        )
+    return "; ".join(problems) or None
+
+
 def forget_claim(*, scope: str, home: str) -> str | None:
     """Drop one claim row (the claim-keyed counterpart of
     :func:`forget_instance`, for uninstall flows). Advisory: returns the
@@ -950,7 +1049,18 @@ class ClaimProbe:
     NOT collected because the caller's shared probe budget ran out —
     additive and defaulted after the two verbatim contract fields +
     ``listening_ports``; a caller that never passes a budget always
-    sees ``()``."""
+    sees ``()``.
+
+    Overlap invariant (fix round 2, Design): a port MAY appear in BOTH
+    ``listening_ports`` and ``unprobed_ports``. The two fields answer
+    different questions — ``listening_ports`` says "something ACCEPTS
+    here" (TCP evidence collected), ``unprobed_ports`` says "the IDENTITY
+    evidence is missing" (budget ran out before the ``/health`` probe).
+    A listener whose identity probe was budget-starved is legitimately
+    in both: treating the fields as disjoint would either lose a known
+    listener or hide a missing identity. Renderers of the union MUST
+    deduplicate (the ``status --all`` deep sweep — which renders this —
+    owns that half of the contract)."""
 
     claim: InstanceClaim
     live_holder_id: str | None
@@ -1008,9 +1118,20 @@ def probe_claim(
     )
 
 
-def find_conflicts(ports: Iterable[int], *, scope: str) -> list[Conflict]:
+def find_conflicts(
+    ports: Iterable[int],
+    *,
+    scope: str,
+    state: ClaimsState | None = None,
+) -> list[Conflict]:
     """The claim-collision judge (ADR-0058 §3): every recorded claim
     whose ports intersect ``ports``, with live-probe evidence attached.
+
+    ``state`` (fix round 2, Quality F-5): a pre-loaded merged claims read
+    — a caller that already read the registries (the installer judge
+    needs the problems channel anyway) passes it here so ONE read serves
+    both the problems and the conflicts; ``None`` (the default) reads
+    fresh, preserving the standalone behavior.
 
     Verdicts, per intersection:
 
@@ -1036,10 +1157,10 @@ def find_conflicts(ports: Iterable[int], *, scope: str) -> list[Conflict]:
             f"unknown conflict scope {scope!r} — expected one of {list(CLAIM_SCOPES)}"
         )
     wanted = {int(p) for p in ports}
-    state = load_claims()
-    stale_keys = {(row.scope, row.home) for row in state.stale_claims}
+    merged = load_claims() if state is None else state
+    stale_keys = {(row.scope, row.home) for row in merged.stale_claims}
     conflicts: list[Conflict] = []
-    for candidate in (*state.claims, *state.stale_claims):
+    for candidate in (*merged.claims, *merged.stale_claims):
         if not any(p in wanted for p in candidate.ports):
             continue
         evidence = probe_claim(candidate)
@@ -1080,11 +1201,55 @@ def find_conflicts(ports: Iterable[int], *, scope: str) -> list[Conflict]:
     return conflicts
 
 
+def system_registry_confirms(instance_id: str) -> bool:
+    """TRUE iff the SYSTEM registry records a row (claim OR wave-0) whose
+    identity is ``instance_id`` in the system scope (ADR-0058 fix round
+    2, Security F-2: the self-skip confirmation).
+
+    The security shape: the system registry lives in the 0750 root-owned
+    install-state directory and is written only by the root installer —
+    a same-uid process can MINT a matching id file (the id file is 0644
+    by design: an identifier, never a secret) but CANNOT plant a row
+    here. A live holder answering with the system home's id is therefore
+    trusted as "the profile itself" only when the root-written file
+    corroborates the id; otherwise the holder is treated as FOREIGN.
+
+    Conservative by construction: an absent, unreadable or half-read
+    registry NEVER confirms (the self-skip then never fires — the loud
+    refusal is the safe side). The USER scope deliberately needs no such
+    confirmation: the user registry is same-uid writable, so a claim row
+    in it adds nothing a hostile same-uid process could not also write —
+    there, the live id match alone stays the rule (documented
+    difference, ADR-0058 §3 threat model)."""
+    if not instance_id:
+        return False
+    doc, problem = _read_claim_doc(system_registry_path())
+    if problem is not None:
+        return False  # half-read / absent — never confirms
+    claims_raw = doc.get(CLAIMS_KEY)
+    if isinstance(claims_raw, list):
+        for raw in claims_raw:
+            parsed = _claim_from_json(raw)
+            if (
+                parsed is not None
+                and parsed.scope == "system"
+                and parsed.instance_id == instance_id
+            ):
+                return True
+    entries_raw = doc.get("instances")
+    if isinstance(entries_raw, list):
+        for raw in entries_raw:
+            entry = from_json_mapping(raw)
+            if entry is not None and entry.profile == "system" and entry.instance_id == instance_id:
+                return True
+    return False
+
+
 def judge_install_ports(
     ports: Iterable[int],
     *,
     scope: str,
-    own_instance_id: str | None = None,
+    own_instance_id: str | None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The installer's claim-collision verdict (ADR-0058 §3, fix wave):
     run :func:`find_conflicts` over the profile's full port inventory and
@@ -1099,29 +1264,76 @@ def judge_install_ports(
     - a holder that answered with ``own_instance_id`` is the TARGET
       PROFILE ITSELF (an idempotent re-install over the live instance)
       and is skipped — the caller must pass the target home's persisted
-      id (its id file) for that skip to exist;
+      id (its id file) for that skip to exist. ``own_instance_id`` is
+      KEYWORD-REQUIRED with no default (fix round 2 QA pin): omitting it
+      is a TypeError — a call-site that wants no self-skip passes
+      ``None`` EXPLICITLY (no implicit opt-out, the unitgen
+      required-kwarg pattern from fix wave 1). SYSTEM scope additionally
+      demands corroboration (Security F-2, fix round 2): the skip fires
+      only when :func:`system_registry_confirms` finds the id in the
+      root-written system registry; without the row the holder is
+      treated as FOREIGN — a loud WARN line joins the problems and the
+      normal refusal is produced (a same-uid squatter can mint a
+      matching id file, never a registry row). The USER scope keeps the
+      plain id match — its registry is same-uid writable, a claim row
+      there proves nothing extra;
     - the registry read problems (:attr:`ClaimsState.problems`) ride
       verbatim — a half-read registry is never silently judged: with
       refusals present the problems join the refusal text, clean runs
       surface them as report lines. The file is ADVISORY either way (the
       judge is the live probe); problems never block an install alone.
+
+    SIDE EFFECT (fix round 2, Quality F-6 — documented honestly):
+    judging WRITES the registries. :func:`find_conflicts` sanitizes its
+    own scope's stale claims (marks a silent row stale, clears a stale
+    mark when the row probes live again) DURING the verdict — before
+    the caller's first install mutation, but not write-free. This is
+    advisory registry hygiene (losing the mark degrades the display,
+    never the refusal logic), and it never touches the OTHER scope's
+    file across the privilege boundary. A caller that must not write at
+    all should not run the judge; the installers legitimately may.
     """
     wanted = {int(p) for p in ports}
+    # ONE registry read serves both the problems channel and the judge
+    # (fix round 2, Quality F-5); the pre-loaded state rides into
+    # find_conflicts so the merged view is read exactly once.
     state = load_claims()
-    conflicts = find_conflicts(wanted, scope=scope)
+    conflicts = find_conflicts(wanted, scope=scope, state=state)
+    from vesma.service.instance import is_self_holder
+
     refusals: list[str] = []
+    problems = list(state.problems)
     for conflict in conflicts:
         holder = conflict.live_holder_id
         if holder is None:
             continue
-        if own_instance_id is not None and holder == own_instance_id:
-            logger.info(
-                "install judge: port holder on %s answers as THIS profile's "
-                "instance (%s) — idempotent re-install, gate passed",
-                sorted(set(conflict.claim.ports) & wanted) or conflict.claim.ports,
-                holder,
-            )
-            continue
+        # the ONE self-holder rule — shared with the live preflight
+        if own_instance_id is not None and is_self_holder(holder, own_instance_id):
+            if scope == "system" and not system_registry_confirms(own_instance_id):
+                # Security F-2 (fix round 2): a SYSTEM-scope self-skip is
+                # corroborated by the root-written registry — a same-uid
+                # squatter can mint a matching id file (0644 by design)
+                # but cannot plant a row in the 0750 registry. No row →
+                # NO skip: the loud WARN line rides the report (the
+                # refusal path below is the safe side of the doubt).
+                intersection = sorted(set(conflict.claim.ports) & wanted)
+                problems.append(
+                    f"self-skip REFUSED: port(s) {', '.join(str(p) for p in intersection)} "
+                    f"answer with this profile's id ({own_instance_id}) but the system "
+                    "registry records no claim row for it — treating the holder as "
+                    "FOREIGN (a matching id file can be planted by any same-uid "
+                    "process; the root-written system registry is the confirmation). "
+                    "If this is genuinely this profile's live service, its claim row "
+                    "is missing — stop the service and re-install to re-record it"
+                )
+            else:
+                logger.info(
+                    "install judge: port holder on %s answers as THIS profile's "
+                    "instance (%s) — idempotent re-install, gate passed",
+                    sorted(set(conflict.claim.ports) & wanted) or conflict.claim.ports,
+                    holder,
+                )
+                continue
         intersection = sorted(set(conflict.claim.ports) & wanted)
         refusals.append(
             f"port(s) {', '.join(str(p) for p in intersection)}: a LIVE vesma instance "
@@ -1130,7 +1342,7 @@ def judge_install_ports(
             "stop the holder or give this profile its own ports; "
             "`vesma service status --all` diagnoses who holds what"
         )
-    return tuple(refusals), state.problems
+    return tuple(refusals), tuple(problems)
 
 
 def _write_doc(
@@ -1138,9 +1350,25 @@ def _write_doc(
 ) -> str | None:
     """Atomic doc write: tmp + fsync + replace, then the target mode
     (the tmp file lands 0600 from mkstemp; the window before chmod is
-    the STRICTER mode, never wider)."""
+    the STRICTER mode, never wider).
+
+    Ownership preservation (fix round 2, ADR-0058): a rewrite must never
+    silently change WHO owns the registry. The replace swaps the file for
+    a tmp owned by the effective uid — when an ADVISORY writer runs
+    across the privilege boundary (a root-run migrate retiring rows in a
+    USER-scope registry is the realistic case), the file would silently
+    become root-owned and the owner's own next claim write would fail
+    loud through no fault of theirs. The pre-replace owner (uid+gid,
+    when stat succeeds) is therefore restored on the replaced file; a
+    restore failure joins the returned problem line (advisory — never a
+    raw raise)."""
     payload = json.dumps(doc, indent=2, sort_keys=True)
     try:
+        try:
+            owner = path.stat()
+            owner_uid, owner_gid = owner.st_uid, owner.st_gid
+        except OSError:
+            owner_uid, owner_gid = None, None
         path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(path.parent, parent_mode)
         fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".instances-", suffix=".tmp")
@@ -1151,6 +1379,18 @@ def _write_doc(
                 os.fsync(handle.fileno())
             os.replace(tmp_name, path)
             os.chmod(path, file_mode)
+            if owner_uid is not None and (owner_uid != os.geteuid()):
+                # The replace made the file ours; give it back to whoever
+                # owned it (root can always; a non-root restorer of a
+                # foreign-owned file gets the advisory problem below).
+                try:
+                    os.chown(path, owner_uid, owner_gid if owner_gid is not None else -1)
+                except OSError as exc:
+                    return (
+                        f"instance registry rewrite could not restore the previous "
+                        f"owner of {path} (uid {owner_uid}): {exc} — the owner may "
+                        "lose write access to their own registry"
+                    )
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
@@ -1179,6 +1419,7 @@ __all__ = [
     "claim",
     "find_conflicts",
     "forget_claim",
+    "forget_home_rows",
     "forget_instance",
     "forget_profile_instance",
     "from_json_mapping",
@@ -1186,6 +1427,7 @@ __all__ = [
     "judge_install_ports",
     "load_claims",
     "load_registry",
+    "mint_system_instance_id",
     "port_listening",
     "probe_claim",
     "record_instance",
@@ -1193,6 +1435,7 @@ __all__ = [
     "record_user_profile_instance",
     "refresh_claim_instance_id",
     "registry_path",
+    "system_registry_confirms",
     "system_registry_path",
     "to_json_mapping",
     "user_registry_path",
