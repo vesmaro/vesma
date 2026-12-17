@@ -149,6 +149,7 @@ def load_registry() -> RegistryState:
             problem=f"instance registry has an unexpected shape ({path})",
         )
     entries: list[InstanceEntry] = []
+    drifted: list[InstanceEntry] = []
     for row in raw["instances"]:
         entry = from_json_mapping(row)
         if entry is None:
@@ -156,63 +157,83 @@ def load_registry() -> RegistryState:
                 entries=(),
                 problem=f"instance registry carries an unparsable row ({path})",
             )
+        if entry.profile == "system":
+            # Fix wave (ADR-0058 §3): a system-profile row in the USER
+            # registry is the pre-fix writers' legacy — system rows are
+            # written to (and read from) the system registry now. Honest
+            # drift: the rows stay readable, the problem line says so.
+            drifted.append(entry)
         entries.append(entry)
+    if drifted:
+        homes = ", ".join(entry.home for entry in drifted)
+        return RegistryState(
+            entries=tuple(entries),
+            problem=(
+                f"instance registry drift: {len(drifted)} system-profile row(s) sit "
+                f"in the user registry ({path}): {homes} — system rows belong in "
+                f"{system_registry_path()}"
+            ),
+        )
     return RegistryState(entries=tuple(entries))
 
 
 def record_instance(entry: InstanceEntry) -> str | None:
-    """Upsert one row (keyed by profile+home); ``None`` on success, else
-    the advisory problem line. Atomic: tmp + replace, 0600."""
-    state = load_registry()
-    if state.problem is not None and state.entries:
-        return state.problem  # never overwrite a registry we only half-read
-    rows = [to_json_mapping(item) for item in state.entries if _key(item) != _key(entry)]
+    """Upsert one row in the registry matching the row's own PROFILE
+    scope (fix wave, ADR-0058 §3: a ``system`` row belongs in the system
+    registry, a ``user`` row in the user one — never in the invoking
+    process's home file). Keyed by profile+home; ``None`` on success,
+    else the advisory problem line. Atomic: tmp + replace, scoped modes."""
+    return _record_instance_in(_scope_registry_path(entry.profile), entry, scope=entry.profile)
+
+
+def _record_instance_in(path: Path, entry: InstanceEntry, *, scope: str) -> str | None:
+    """The scoped upsert body: load the scope's doc, replace the
+    (profile, home) row in its ``instances`` array, write back through
+    the doc writer (the claims array and every other key ride along
+    untouched). Mirrors the wave-0 half-read rule: a registry that was
+    only half-read AND still carries rows is never overwritten."""
+    doc, problem = _read_claim_doc(path)
+    if problem is not None and doc.get("instances"):
+        return problem  # never overwrite a registry we only half-read
+    entries_raw = doc.get("instances")
+    rows = [
+        row
+        for row in (entries_raw if isinstance(entries_raw, list) else [])
+        if not (
+            isinstance(row, dict)
+            and row.get("profile") == entry.profile
+            and row.get("home") == entry.home
+        )
+    ]
     rows.append(to_json_mapping(entry))
-    return _write_rows(rows)
+    doc["instances"] = sorted(rows, key=lambda row: (str(row.get("profile")), str(row.get("home"))))
+    file_mode, parent_mode = _scope_modes(scope)
+    return _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
 
 
 def forget_instance(*, profile: str, home: str) -> str | None:
-    """Drop the row for (profile, home); ``None`` when done (including
-    "was already absent")."""
-    state = load_registry()
-    if state.problem is not None and state.entries:
-        return state.problem
-    rows = [to_json_mapping(item) for item in state.entries if _key(item) != (profile, home)]
-    return _write_rows(rows)
+    """Drop the row for (profile, home) — in the registry of the row's
+    OWN profile scope (fix wave; see :func:`record_instance`). ``None``
+    when done (including "was already absent")."""
+    path = _scope_registry_path(profile)
+    doc, problem = _read_claim_doc(path)
+    if problem is not None and doc.get("instances"):
+        return problem
+    entries_raw = doc.get("instances")
+    rows = [
+        row
+        for row in (entries_raw if isinstance(entries_raw, list) else [])
+        if not (isinstance(row, dict) and row.get("profile") == profile and row.get("home") == home)
+    ]
+    if isinstance(entries_raw, list) and len(rows) == len(entries_raw):
+        return None  # already absent
+    doc["instances"] = rows
+    file_mode, parent_mode = _scope_modes(profile)
+    return _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
 
 
 def _key(entry: InstanceEntry) -> tuple[str, str]:
     return (entry.profile, entry.home)
-
-
-def _write_rows(rows: list[dict[str, object]]) -> str | None:
-    path = registry_path()
-    payload = json.dumps(
-        {
-            "version": REGISTRY_VERSION,
-            "instances": sorted(rows, key=lambda row: (row["profile"], row["home"])),
-        },
-        indent=2,
-        sort_keys=True,
-    )
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
-        # mkstemp lands 0600 by itself — the registry never widens.
-        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".instances-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name)
-            raise
-    except OSError as exc:
-        return f"instance registry update failed ({path}): {exc}"
-    return None
 
 
 def record_user_profile_instance(unit_name: str, ports: tuple[int, ...] = ()) -> str | None:
@@ -318,15 +339,49 @@ def record_system_profile_instance(unit_name: str, ports: tuple[int, ...] = ()) 
 
 
 def forget_profile_instance(*, profile: str) -> str | None:
-    """Wave-0 writer for whole-profile uninstalls: drop the profile's row.
-    Removal is BY PROFILE on purpose — the uninstall must not depend on
-    the CURRENT settings (the row records the home as it was installed;
-    a since-drifted config must not orphan it)."""
-    state = load_registry()
-    rows = [item for item in state.entries if item.profile != profile]
-    if len(rows) == len(state.entries):
-        return None  # already absent
-    return _write_rows([to_json_mapping(item) for item in rows])
+    """Wave-0 writer for whole-profile uninstalls: drop the profile's
+    rows — the wave-0 ``instances`` row AND the §3 claim rows keyed by
+    that profile — from EVERY scope registry they sit in (advisory per
+    file: a registry this caller cannot write contributes its problem
+    line; the claim rows it leaves behind self-sanitize through the
+    judge). Removal is BY PROFILE on purpose — the uninstall must not
+    depend on the CURRENT settings (the row records the home as it was
+    installed; a since-drifted config must not orphan it)."""
+    problems: list[str] = []
+    for scope in CLAIM_SCOPES:
+        path = _scope_registry_path(scope)
+        doc, problem = _read_claim_doc(path)
+        if problem is not None:
+            problems.append(problem)
+            continue
+        changed = False
+        entries_raw = doc.get("instances")
+        if isinstance(entries_raw, list):
+            rows = [
+                row
+                for row in entries_raw
+                if not (isinstance(row, dict) and row.get("profile") == profile)
+            ]
+            if len(rows) != len(entries_raw):
+                doc["instances"] = rows
+                changed = True
+        claims_raw = doc.get(CLAIMS_KEY)
+        if isinstance(claims_raw, list):
+            rows = [
+                row
+                for row in claims_raw
+                if not (isinstance(row, dict) and row.get("profile") == profile)
+            ]
+            if len(rows) != len(claims_raw):
+                doc[CLAIMS_KEY] = rows
+                changed = True
+        if not changed:
+            continue
+        file_mode, parent_mode = _scope_modes(scope)
+        problem = _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
+        if problem is not None:
+            problems.append(problem)
+    return "; ".join(problems) or None
 
 
 # ── ADR-0058 (Now-P0c): scoped claims + the live-probe judge ──────────
@@ -571,7 +626,7 @@ def load_claims() -> ClaimsState:
     live: dict[tuple[str, str], InstanceClaim] = {}
     stale: dict[tuple[str, str], InstanceClaim] = {}
     problems: list[str] = []
-    for path in (user_registry_path(), system_registry_path()):
+    for scope, path in (("user", user_registry_path()), ("system", system_registry_path())):
         doc, problem = _read_claim_doc(path)
         if problem is not None:
             problems.append(problem)
@@ -582,6 +637,17 @@ def load_claims() -> ClaimsState:
                 entry = from_json_mapping(entry_raw)
                 if entry is None:
                     continue  # load_registry already reports this drift
+                if entry.profile != scope:
+                    # Fix wave (ADR-0058 §3): the row's PROFILE decides
+                    # the file it belongs in — a row sitting in the other
+                    # scope's registry is legacy drift, reported honestly
+                    # and NOT turned into a claim (the scope would lie).
+                    problems.append(
+                        f"instance registry drift: a {entry.profile!r} wave-0 row "
+                        f"({entry.home}) sits in the {scope!r} registry ({path}) — "
+                        "ignored for claims; scope follows the file of origin"
+                    )
+                    continue
                 live.setdefault((entry.profile, entry.home), _claim_from_entry(entry))
         claims_raw = doc.get(CLAIMS_KEY)
         if isinstance(claims_raw, list):
