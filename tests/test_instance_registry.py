@@ -1239,3 +1239,53 @@ class TestQaPins:
 
 
 INSTANCE_HEADER_LAZY = "X-Vesma-Instance-Id"
+
+
+# ── ADR-0058 fix round 2 (Quality F-2): the public cross-module mint ──
+
+
+class TestPublicSystemMint:
+    """``mint_system_instance_id`` is the PUBLIC cross-module mint (the
+    ``identify_http_holder`` discipline from fix wave 1: a private name
+    is never called across modules). The private spelling stays as the
+    intra-module delegate — and never leaves the owning module."""
+
+    def test_public_name_is_exported(self) -> None:
+        from vesma.service import instance_registry as reg
+
+        assert "mint_system_instance_id" in reg.__all__
+        assert callable(reg.mint_system_instance_id)
+        # the private name remains the intra-module delegate
+        assert callable(reg._mint_system_instance_id)
+
+    def test_private_name_is_never_used_cross_module(self) -> None:
+        """The grep pin: no module OUTSIDE instance_registry.py touches
+        the private spelling; the system installer calls the public one."""
+        src_root = Path(__file__).resolve().parents[1] / "src" / "vesma"
+        offenders: list[Path] = []
+        for path in sorted(src_root.rglob("*.py")):
+            if path.name == "instance_registry.py":
+                continue
+            if "_mint_system_instance_id" in path.read_text(encoding="utf-8"):
+                offenders.append(path)
+        assert offenders == []
+        installer = src_root / "service" / "system_install.py"
+        assert "instance_registry.mint_system_instance_id(" in installer.read_text(encoding="utf-8")
+
+    def test_private_name_delegates_to_the_public_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import grp
+        import os
+        import pwd
+
+        from vesma.service import instance_registry as reg
+        from vesma.service import unitgen
+
+        monkeypatch.setattr(unitgen, "SYSTEM_USER", pwd.getpwuid(os.geteuid()).pw_name)
+        monkeypatch.setattr(unitgen, "SYSTEM_GROUP", grp.getgrgid(os.getgid()).gr_name)
+        home = tmp_path / "sysroot"
+        private_id, private_note = reg._mint_system_instance_id(home)
+        public_id, public_note = reg.mint_system_instance_id(home)
+        assert (private_id, private_note) == (public_id, public_note)  # same home, id stable
+        assert private_id is not None and private_note is None

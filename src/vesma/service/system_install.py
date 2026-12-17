@@ -1181,7 +1181,7 @@ def install_system(prefix: Path | None = None) -> SystemInstallResult:
     #     mint — 0644 + service-account readable). Fail-loud: a vanished
     #     claim would silently disable every collision check on top of it.
     system_home = fhs.system_data_root(resolved_prefix)
-    claim_id, mint_note = instance_registry._mint_system_instance_id(system_home)
+    claim_id, mint_note = instance_registry.mint_system_instance_id(system_home)
     if mint_note is not None:
         report.append(f"WARN: {mint_note}")
     _claim_system_profile(

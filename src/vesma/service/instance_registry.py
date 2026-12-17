@@ -312,7 +312,7 @@ def record_user_profile_instance(unit_name: str, ports: tuple[int, ...] = ()) ->
     return problem
 
 
-def _mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]:
+def mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]:
     """The SYSTEM home's instance id + an advisory note (or ``None``).
 
     The id file is minted by the ROOT installer but must stay readable —
@@ -321,7 +321,12 @@ def _mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]
     never a secret). ``InstanceHomeMismatchError`` cannot happen here (no
     env claim at a system install); any other failure degrades
     advisorially to ``(None, problem)``.
-    """
+
+    This is the PUBLIC cross-module mint (fix round 2, Quality F-2 — the
+    ``identify_http_holder`` discipline from fix wave 1: a private name
+    is never called across modules). The system installer calls THIS;
+    the private ``_mint_system_instance_id`` below stays as the
+    intra-module delegate."""
     import grp
     import pwd
 
@@ -345,6 +350,14 @@ def _mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]
             f"the {SYSTEM_USER} account may not be able to rewrite it at boot"
         )
     return instance_id, note
+
+
+def _mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]:
+    """The private two-arg-era name — a thin delegate to
+    :func:`mint_system_instance_id` (kept for the intra-module caller and
+    the historical test seam; never called cross-module — pinned by
+    tests)."""
+    return mint_system_instance_id(system_home)
 
 
 def record_system_profile_instance(unit_name: str, ports: tuple[int, ...] = ()) -> str | None:
@@ -1372,6 +1385,7 @@ __all__ = [
     "judge_install_ports",
     "load_claims",
     "load_registry",
+    "mint_system_instance_id",
     "port_listening",
     "probe_claim",
     "record_instance",
