@@ -13,7 +13,12 @@ This module is the CANONICAL SOURCE of the injector (Phase 1 product wave,
 is a byte-compatible copy of this artifact ported at SHA db209fc4... — the
 live unit keeps running until its next update absorbs the repo form. Run as
 ``python -m vesma.mcp_injector --port 8789 --token-file <f> --secret-file <f>``
-(same flags as the deployed script); stdlib only, no third-party imports.
+(same flags as the deployed script); stdlib only at runtime — the one
+cross-module constant (``INSTANCE_HEADER``) is imported from
+:mod:`vesma.service.instance` when the package is importable and falls
+back to the pinned literal otherwise (a bare-python3 copy stays
+bootable; the fallback literal is drift-pinned against the canonical
+constant by tests).
 
 ROTATION INVARIANT (contract section 5): rotation period (12h, 2x/day) must
 stay strictly below the token TTL (24h). The one 401 retry on file change
@@ -34,6 +39,16 @@ Security posture:
   - client Authorization is always stripped, never forwarded upstream;
   - token/secret file unreadable -> fail-closed 503, core sees no garbage;
   - startup refuses to run unless both files are 0600 and owned by euid;
+  - upstream instance pin (ADR-0058 §5, Now-P0f): at startup the injector
+    probes ``GET {upstream}/health`` (its OWN outbound diagnostic request,
+    never routed through the proxy path-allowlist) and reads the
+    ``X-Vesma-Instance-Id`` header. With ``--expected-instance-id`` (or
+    ``VESMA_EXPECT_INSTANCE_ID``) set, a mismatch — or an unreachable
+    upstream ("plane down") — is a loud exit-2 refusal: the injector never
+    silently forwards traffic to a foreign core (CWE-441 confused deputy,
+    the 2026-12-17 port-war incident class). With the pin unset the
+    injector warns "pinning OFF (operator opt-out)", logs the discovered
+    id, and serves as before;
   - logs carry statuses and timings only, never headers, bodies or secrets.
 
 Fix wave 2026-11-06 (ArchCom contract T6 + review): peer-check on accept,
@@ -66,6 +81,13 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+try:
+    from vesma.service.instance import INSTANCE_HEADER
+except ImportError:  # bare-python3 artifact mode: no vesma package (or its
+    # service deps) importable — the pinned literal keeps the standalone copy
+    # bootable; drift against the canonical constant is pinned by tests.
+    INSTANCE_HEADER = "X-Vesma-Instance-Id"
+
 LOG = logging.getLogger("vesma-mcp-injector")
 
 # Hop-by-hop headers (RFC 9110 7.6.1) - never forwarded in either direction.
@@ -85,6 +107,18 @@ HOP_BY_HOP = {
 RESTATE_HEADERS = {"server", "date"}
 
 CONNECT_TIMEOUT_S = 2.0  # upstream CONNECT only; reads stay unbounded (SSE)
+
+#: The startup instance-pin probe budget (ADR-0058 §5): a stalled foreign
+#: holder must not wedge the injector start past this.
+PIN_PROBE_TIMEOUT_S = 5.0
+
+#: The probe path — the core's own unauthenticated liveness endpoint. The
+#: probe is the injector's OUTBOUND diagnostic: it never travels through the
+#: proxy request path, so the path-allowlist does not (and must not) admit it.
+PIN_PROBE_PATH = "/health"
+
+#: The env form of the pin (CLI ``--expected-instance-id`` wins over it).
+EXPECTED_INSTANCE_ENV = "VESMA_EXPECT_INSTANCE_ID"
 
 
 class _UpstreamConnection(http.client.HTTPConnection):
@@ -117,6 +151,7 @@ class _Cfg:
     rate_events: deque[float]
     rate_lock: threading.Lock
     conn_sem: threading.BoundedSemaphore
+    expected_instance_id: str | None
     started: float
 
 
@@ -149,6 +184,112 @@ def _read_credential(path: str) -> bytes | None:
     except OSError as exc:
         LOG.error("credential file unreadable: %s: %s", path, exc.strerror)
         return None
+
+
+def _resolve_expected_instance_id(cli_value: str | None) -> str | None:
+    """The pin: explicit CLI flag first, then ``VESMA_EXPECT_INSTANCE_ID``.
+
+    Whitespace-only forms are unset. The value is never validated against
+    the instance-id grammar here: a malformed pin simply never matches and
+    fails loud at startup, which is the correct operator-visible outcome.
+    """
+    for value in (cli_value, os.environ.get(EXPECTED_INSTANCE_ENV)):
+        if value is not None and value.strip():
+            return value.strip()
+    return None
+
+
+def _probe_upstream_instance() -> tuple[int | None, str | None, str | None]:
+    """One outbound GET ``{upstream}/health``; return (status, id, error).
+
+    This is the injector's own diagnostic request — NOT a proxied one: it
+    carries no Authorization header (the core's /health is unauthenticated)
+    and does not consult the path-allowlist. ``status``/``id`` are None on
+    transport failure with ``error`` carrying the strerror-class reason
+    (never header or credential values).
+    """
+    conn = http.client.HTTPConnection(CFG.up_host, CFG.up_port, timeout=PIN_PROBE_TIMEOUT_S)
+    try:
+        conn.request("GET", PIN_PROBE_PATH, headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        resp.read()  # drain the small body: close() with unread data sends RST
+        raw = resp.getheader(INSTANCE_HEADER)
+        instance_id = raw.strip() if isinstance(raw, str) and raw.strip() else None
+        return resp.status, instance_id, None
+    except OSError as exc:
+        return None, None, exc.strerror or repr(exc)
+    finally:
+        with contextlib.suppress(Exception):  # best-effort close
+            conn.close()
+
+
+def _verify_upstream_pin() -> int | None:
+    """Startup instance-pin gate (ADR-0058 §5). Returns a refusal exit code
+    (2) or None to proceed.
+
+    Outcomes:
+    - pin set, upstream answers with the SAME id  -> INFO, proceed;
+    - pin set, DIFFERENT id (or none — a non-vesma holder does not send
+      the header)  -> loud exit-2 mismatch diagnosis with both ids;
+    - pin set, upstream unreachable  -> loud exit-2 "plane down" refusal,
+      honestly distinct from a mismatch (the core may simply not be up yet);
+    - pin unset  -> WARNING "pinning OFF (operator opt-out)" plus the
+      discovered id, proceed (proxy behavior is unchanged in this mode).
+
+    All messages are reason-free: ids and statuses only, never tokens or
+    Authorization values (the probe carries no credentials at all).
+    """
+    status, actual, error = _probe_upstream_instance()
+    expected = CFG.expected_instance_id
+
+    if expected is None:
+        LOG.warning("pinning OFF (operator opt-out)")
+        if status is None:
+            LOG.warning(
+                "could not discover upstream instance id: %s:%d not answering (%s)",
+                CFG.up_host,
+                CFG.up_port,
+                error or "no answer",
+            )
+        else:
+            LOG.info("upstream instance id: %s", actual or "<absent>")
+        return None
+
+    if status is None:
+        LOG.error(
+            "refusing to start: upstream plane down — %s:%d gave no answer "
+            "within %ds (%s); the instance pin cannot be verified against a "
+            "dead endpoint",
+            CFG.up_host,
+            CFG.up_port,
+            int(PIN_PROBE_TIMEOUT_S),
+            error or "no answer",
+        )
+        LOG.error(
+            "hint: start the core first; if a foreign deployment holds the "
+            "endpoint, see ADR-0058 / `vesma service status --all`"
+        )
+        return 2
+
+    if actual != expected:
+        LOG.error(
+            "refusing to start: upstream instance mismatch — expected %s: %s, "
+            "actual: %s (probe HTTP %d at %s:%d)",
+            INSTANCE_HEADER,
+            expected,
+            actual or "<absent>",
+            status,
+            CFG.up_host,
+            CFG.up_port,
+        )
+        LOG.error(
+            "hint: a second deployment may have taken the endpoint — see "
+            "ADR-0058 / `vesma service status --all`"
+        )
+        return 2
+
+    LOG.info("pinned to instance %s", actual)
+    return None
 
 
 def _rate_allow() -> bool:
@@ -534,6 +675,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-conns", type=int, default=64)
     parser.add_argument("--rate-max", type=int, default=100)
     parser.add_argument("--rate-window-sec", type=float, default=10.0)
+    parser.add_argument(
+        "--expected-instance-id",
+        default=None,
+        help=(
+            "refuse to serve unless the upstream answers with this "
+            f"{INSTANCE_HEADER} (env {EXPECTED_INSTANCE_ENV}; unset = "
+            "pinning OFF, operator opt-out)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -554,6 +704,7 @@ def main(argv: list[str] | None = None) -> int:
     CFG.rate_events = deque()
     CFG.rate_lock = threading.Lock()
     CFG.conn_sem = threading.BoundedSemaphore(args.max_conns)
+    CFG.expected_instance_id = _resolve_expected_instance_id(args.expected_instance_id)
     CFG.started = time.monotonic()
 
     if CFG.listen_host != "127.0.0.1":
@@ -565,6 +716,12 @@ def main(argv: list[str] | None = None) -> int:
         if err:
             LOG.error("refusing to start: %s", err)
             return 2
+
+    # ADR-0058 §5 (Now-P0f): verify the upstream identity BEFORE the socket
+    # binds — the injector must never listen while pointed at a foreign core.
+    refusal = _verify_upstream_pin()
+    if refusal is not None:
+        return refusal
 
     server = ThreadingHTTPServer((CFG.listen_host, CFG.listen_port), InjectorHandler)
     server.daemon_threads = True

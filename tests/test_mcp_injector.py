@@ -123,7 +123,20 @@ class _DummyHandler(BaseHTTPRequestHandler):
             os.replace(tmp, path)
         self._respond(action)
 
+    def _health_probe(self) -> None:
+        # The injector's startup pin probe (ADR-0058 §5) is injector-
+        # internal diagnostics, not part of the scripted client<->core
+        # conversation these tests pin: answer it plainly, record nothing,
+        # consume no scripted action.
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
     def do_GET(self) -> None:
+        if self.path.split("?", 1)[0] == "/health":
+            self._health_probe()
+            return
         self._handle()
 
     def do_POST(self) -> None:
