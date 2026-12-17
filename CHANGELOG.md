@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.23.1] — 2026-12-17
+
 ### Changed
 
 - **CLI save receipts carry the store identity** (incident 2026-12-17: a wrong-store write — harness shells anchor `VESMA_CONFIG` at a fallback store while the served store lives elsewhere — was invisible in an id-only receipt, the "confabulated receipts" class) (`src/vesma/cli/main.py` `_print_saved` now prints `→ store <db_path>` on every CLI save surface — add / ingest url / ingest file; additive text only; tests `tests/test_save_receipt_store_identity.py`).
