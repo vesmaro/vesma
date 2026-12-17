@@ -1249,7 +1249,7 @@ def judge_install_ports(
     ports: Iterable[int],
     *,
     scope: str,
-    own_instance_id: str,
+    own_instance_id: str | None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The installer's claim-collision verdict (ADR-0058 §3, fix wave):
     run :func:`find_conflicts` over the profile's full port inventory and
