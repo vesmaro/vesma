@@ -596,7 +596,11 @@ class TestRestToolCallsSignal:
         assert resp.json() == {"accepted": 1}
         mgr = api_main._manager
         assert mgr is not None and mgr._vitals_store is not None
-        rows = _channel_rows(mgr._vitals_store.db_path)
+        # Scope to the signal rows this test pins: the manager's B1.3
+        # reconcile tick fires on the first processor pass (its guard is
+        # falsy-last-ts) and lands a kind='reconcile' row concurrently —
+        # by design, not part of the 202-accepted signal contract.
+        rows = [r for r in _channel_rows(mgr._vitals_store.db_path) if r["kind"] == "signal"]
         assert len(rows) == 1
         assert (rows[0]["kind"], rows[0]["seq"], rows[0]["count"]) == ("signal", 1, 5)
         assert rows[0]["transport_errors"] == 1
