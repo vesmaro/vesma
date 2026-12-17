@@ -49,6 +49,17 @@ Security posture:
     the 2026-12-17 port-war incident class). With the pin unset the
     injector warns "pinning OFF (operator opt-out)", logs the discovered
     id, and serves as before;
+  - mid-flight pin re-verification (ADR-0058 §5 fix wave, cascade P2):
+    the startup probe gates the bind once, so the pin is re-checked on
+    EVERY upstream answer before any byte of it reaches the client —
+    the injector opens one upstream connection per forward, so per-forward
+    IS per-(re)connect. A mismatch — or an absent ``X-Vesma-Instance-Id``
+    on a proven-alive answer — is the same loud death-for-respawn class as
+    the bridge transport loss: a deterministic FATAL line + ``os._exit(2)``
+    (the unit's ``Restart=always`` + ``StartLimitIntervalSec=0`` respawns
+    into the startup gate, which keeps refusing while the foreign holder
+    persists — a loud restart loop in the journal is the intended posture).
+    A core that moved mid-session is never silently forwarded to;
   - logs carry statuses and timings only, never headers, bodies or secrets.
 
 Fix wave 2026-11-06 (ArchCom contract T6 + review): peer-check on accept,
@@ -80,6 +91,7 @@ import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NoReturn
 
 try:
     from vesma.service.instance import INSTANCE_HEADER
@@ -290,6 +302,44 @@ def _verify_upstream_pin() -> int | None:
 
     LOG.info("pinned to instance %s", actual)
     return None
+
+
+def _die_for_pin_mismatch(expected: str, actual: str | None) -> NoReturn:
+    """Loud death-for-respawn on a MID-FLIGHT pin mismatch (ADR-0058 §5).
+
+    The startup probe verified the pin once (:func:`_verify_upstream_pin`);
+    this is the re-verification leg. The core moved (re-minted identity),
+    was replaced by a foreign deployment, or stopped identifying itself —
+    a proxy that stays alive past that point is the confused-deputy class
+    the pin exists to close (CWE-441, the 2026-12-17 port-war incident).
+
+    ``os._exit`` on purpose, mirroring the bridge's ``_die_for_respawn``
+    (ADR-0052 transport-loss verdict): deterministic and immediate from a
+    handler thread, no unwinding to wedge a ThreadingHTTPServer worker;
+    the unit's ``Restart=always`` + ``StartLimitIntervalSec=0`` respawns
+    the injector and the startup probe re-refuses while the foreign holder
+    persists — a loud restart loop in the journal is the intended
+    fail-loud posture. The print, not the logger: one deterministic FATAL
+    line per death on stderr (the unit's StandardError=journal captures
+    it; the logging config is not a given in every embedding).
+
+    Reason-free by contract: the header name, both ids and the endpoint
+    only — never headers, bodies or credential values.
+    """
+    print(
+        f"[vesma-mcp-injector] FATAL: upstream instance mismatch mid-flight — "
+        f"expected {INSTANCE_HEADER}: {expected}, actual: {actual or '<absent>'} "
+        f"(at {CFG.up_host}:{CFG.up_port}) — exiting for unit respawn",
+        file=sys.stderr,
+        flush=True,
+    )
+    print(
+        "hint: the endpoint's identity changed after startup — see ADR-0058 / "
+        "`vesma service status --all`",
+        file=sys.stderr,
+        flush=True,
+    )
+    os._exit(2)
 
 
 def _rate_allow() -> bool:
@@ -504,6 +554,8 @@ class InjectorHandler(BaseHTTPRequestHandler):
                     return 400, False, False
 
         resp = self._upstream(method, path, body, token)
+        if resp is not None:
+            self._verify_pinned_response(resp)  # ADR-0058 §5: may os._exit(2)
         retried = changed = False
         if resp is not None and resp.status == 401:
             # One retry, ONLY if the token file changed between attempts.
@@ -518,6 +570,8 @@ class InjectorHandler(BaseHTTPRequestHandler):
                     resp.close()
                 LOG.warning("401 with changed token file, retrying once")
                 resp = self._upstream(method, path, body, fresh)
+                if resp is not None:
+                    self._verify_pinned_response(resp)  # the retry answer too
         if resp is not None:
             self._stream_response(resp, method)
         return (resp.status if resp is not None else 502), retried, changed
@@ -538,6 +592,29 @@ class InjectorHandler(BaseHTTPRequestHandler):
         finally:
             with contextlib.suppress(OSError):
                 self.connection.settimeout(self.timeout)
+
+    def _verify_pinned_response(self, resp: http.client.HTTPResponse) -> None:
+        """Mid-flight pin re-verification (ADR-0058 §5 fix wave, cascade P2).
+
+        Every upstream answer is checked BEFORE any byte of it reaches the
+        client — both the first attempt and the 401-retry, so a foreign
+        holder never even receives the retry. The header being absent on a
+        proven-alive HTTP answer is mismatch-class: the real core names its
+        instance on every response (the API middleware attaches the header
+        unconditionally), so silence means the endpoint is no longer ours.
+        The injector opens one upstream connection per forward, so
+        per-forward IS per-(re)connect — the re-verification repeats on
+        every fresh connection after a transport loss. Opt-out mode (pin
+        unset) is unchanged by design.
+        """
+        expected = CFG.expected_instance_id
+        if expected is None:
+            return
+        raw = resp.getheader(INSTANCE_HEADER)
+        actual = raw.strip() if isinstance(raw, str) and raw.strip() else None
+        if actual == expected:
+            return
+        _die_for_pin_mismatch(expected, actual)
 
     def _upstream(
         self, method: str, path: str, body: bytes, token: bytes
