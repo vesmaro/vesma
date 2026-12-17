@@ -798,7 +798,7 @@ If you see `Errors: N`, the `summary.errors` list (printed to stderr at DEBUG le
 
 ## `migrate-store`
 
-Move a 5.x store to the 6.0 layout: `vesma.db`, canonical `vesma:*` tags, `project:vesma` slug, `vesma:` config section, home `~/.vesma/` (ADR-0044). **Explicit-only**: both `--from` and `--to` are required — discovery never picks a store for you. **Dry-run by default**: without `--apply` the command prints the plan (paths and counters) and writes nothing. Safety gates on `--apply`: a SQLite backup-API snapshot is taken and verified first; a live socket or a held database lock is a loud refusal; the `mnemos:no-federate` trust marker stays byte-stable (never rewritten); the report prints paths and numbers only, never record contents. Re-running on an already-migrated store is a LOUD REFUSAL (exit code 7, `AlreadyMigratedError` — pinned by the store-migration tests), never a silent second mutation.
+Move a 5.x store to the 6.0 layout: `vesma.db`, canonical `vesma:*` tags, `project:vesma` slug, `vesma:` config section, home `~/.vesma/` (ADR-0044). **Explicit-only**: both `--from` and `--to` are required — discovery never picks a store for you. **Dry-run by default**: without `--apply` the command prints the plan (paths and counters) and writes nothing. Safety gates on `--apply`: a SQLite backup-API snapshot is taken and verified first; a live socket or a held database lock is a loud refusal; the `mnemos:no-federate` trust marker stays byte-stable (never rewritten); the report prints paths and numbers only, never record contents. Re-running on an already-migrated store is a LOUD REFUSAL (exit code 7, `AlreadyMigratedError` — pinned by the store-migration tests), never a silent second mutation. Every `--apply` unconditionally re-mints the destination instance identity (ADR-0058 §4 — a new store home is a new instance; the opt-out flag was rejected by the archcom): the report prints the identity rebind `old → new`, and the price is announced on stdout — agent tokens bound to the old id (`aud=<old>`) are invalidated until the token rotator runs.
 
 ### Options
 
@@ -1005,7 +1005,7 @@ Use this to verify the consolidated `~/.vesma/` layout after upgrade or migratio
 
 ### `doctor service`
 
-Service installation check (layout v1 §3.10, DR-01…DR-13): component manifests, venvs, the unit, the environment. **Read-only by contract**: a finding carries severity OK / WARN / FAIL and a ready fix command, and the doctor never executes fixes itself. Exit codes: `0` = all OK, `1` = one or more FAIL, `2` = warnings only. `--json` emits the findings for scripting / CI.
+Service installation check (layout v1 §3.10, DR-01…DR-30): component manifests, venvs, the unit, the environment. **Read-only by contract**: a finding carries severity OK / WARN / FAIL and a ready fix command, and the doctor never executes fixes itself. Exit codes: `0` = all OK, `1` = one or more FAIL, `2` = warnings only. `--json` emits the findings for scripting / CI. The ADR-0058 hardening adds three checks: DR-28 unit origin discipline (a `vesma*` unit without the `vesma:generator=` stamp — born outside the installer), DR-29 manual restart policy (`Restart=always` + `StartLimitIntervalSec=0` on core-class units; the injector pattern is exempt by design, SEC-04), and DR-30 duplicate identity (one instance-id claimed by several store homes — a blocker-class WARN whose fix is `vesma migrate-store`).
 
 ```bash
 vesma doctor service
@@ -1469,6 +1469,7 @@ Installing the Vesma service (USER profile) and driving the supervisor (service-
 vesma service install
 vesma service uninstall [name] [--all]
 vesma service status [component] [--socket PATH]
+vesma service status --all [--deep]
 vesma service health [component] [--socket PATH]
 vesma service start {component} | --all [--socket PATH]
 vesma service stop {component} | --all [--force] [--socket PATH]
@@ -1481,7 +1482,7 @@ vesma service run [--socket PATH] [--config PATH]
 |------|---------|
 | `install` | Install the service (USER profile): component manifests, data dirs, venvs, the systemd user unit. |
 | `uninstall [name]` | Remove one component; with `--all`, the whole installation. |
-| `status [component]` | Live component state (or one component) as JSON. |
+| `status [component]` | Live component state (or one component) as JSON. With `--all`, machine-wide instance discovery instead (see the client verbs below). |
 | `health [component]` | Global and per-component health — the supervisor's own verdict. |
 | `start {component} \| --all` | Start a component (idempotent) — or every installed one in dependency order (topo). |
 | `stop {component} \| --all` | Stop (idempotent), `--force` is the hard kill — `--all` in REVERSE dependency order. |
@@ -1501,7 +1502,7 @@ Removes only files the install flow owns (manifest, env file, venv). Component d
 
 All client verbs require a running supervisor (`vesma service run`); with a silent control socket they exit 1 with a hint. `--socket <path>` overrides the socket (tests, multi-instance machines).
 
-- `status` prints the live state (running / stopped / failed plus PID and uptime where available) as JSON for every installed component — or only the one named as the argument.
+- `status` prints the live state (running / stopped / failed plus PID and uptime where available) as JSON for every installed component — or only the one named as the argument. `--all` switches to machine-wide INSTANCE discovery (ADR-0058 §6) and needs no supervisor: three layers — instance-registry claims → `vesma*` systemd unit scan (user and system scopes) → hello-probe of each claimed endpoint — with explicit discrepancy lines between the layers. `--deep` (only with `--all`) additionally probes the config-declared default ports (api, mesh.tcp, mcp.front) for live holders outside the registry; a port scan beyond the claimed/config-declared ports is never done. The `--all` output carries no secrets (ids, ports, paths, unit names only); combining `--all` with a component name or `--socket` is a usage refusal — different discovery planes.
 - `health` is the supervisor's own verdict (healthz semantics): `OK` when the component process answers its readiness probe; `DEGRADED` / `FAIL` with the reason otherwise. Run it after `start` / `restart` to confirm the component actually came up.
 - `start` launches the component from its installed manifest. An already-running component is reported as-is instead of failing — start scripts can invoke it unconditionally. Bare invocation refuses (never a bulk mutation); `--all` starts in dependency order (`depends_on` before dependents). Confirm readiness with `vesma service health`.
 - `stop` stops gracefully first (SIGTERM, short grace period); `--force` skips the graceful phase and SIGKILLs after a short delay — for a wedged process only, since in-flight work is lost. An already-stopped component is reported as-is. `--all` stops in REVERSE dependency order (dependents torn down before what they depend on).
@@ -1532,7 +1533,7 @@ vesma service logs board --follow
 vesma service stop board
 ```
 
-Installation diagnostics — `vesma doctor service` (read-only, DR-01…DR-13).
+Installation diagnostics — `vesma doctor service` (read-only, DR-01…DR-30).
 
 ---
 
