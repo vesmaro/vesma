@@ -5853,6 +5853,253 @@ class TestZcodePluginCarrier:
         assert verify.all_current
 
 
+class TestAgentsSkillDuplicates:
+    """The dual-surface retire for ~/.agents/skills (6.23.3 train).
+
+    ``~/.agents`` is the shared compat surface read by BOTH carrier-bearing
+    faces — the zcode harness cache carrier AND the VS Code agent-plugins
+    carrier — so the ``agents`` target's flat-skills skip must key on
+    EITHER carrier, not the zcode one alone (the VS Code face kept the
+    visible duplicate layer in the harness skill panel). Covers the skip
+    rule and the owner-controlled ``--prune-duplicates`` mover (MOVE to a
+    timestamped backup dir, never delete; idempotent; foreign and
+    unstamped entries are never touched).
+    """
+
+    @pytest.fixture
+    def agents_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[IntegrationManager, Path]:
+        """Manager over the REAL shipped pack with a fake home holding ~/.agents."""
+        # The manager home must BE the process home (second-home guard):
+        # simulate the flow running inside the fake home.
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        (home / ".agents").mkdir(parents=True)
+        cfg = load_targets(home=home)
+        return (
+            IntegrationManager(version="9.9.9", pack_root=None, targets_config=cfg, home=home),
+            home,
+        )
+
+    @staticmethod
+    def _install_vscode_carrier(home: Path, *, version: str = "6.23.1") -> Path:
+        """Install the hub carrier in the published depth-5 agent-plugins layout."""
+        carrier = (
+            home
+            / ".vscode"
+            / "agent-plugins"
+            / "github.com"
+            / "Korrnals"
+            / "vscode-plugins"
+            / "plugins"
+            / "vesma"
+        )
+        carrier.mkdir(parents=True)
+        (carrier / "plugin.json").write_text(
+            json.dumps({"name": "vesma", "version": version}), encoding="utf-8"
+        )
+        return carrier
+
+    @staticmethod
+    def _seed_stamped_skill(home: Path, rel: Path, *, version: str = "6.23.1") -> Path:
+        """Mint a stamped flat skill copy the way the pre-fix installer did."""
+        dest = home / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(
+            stamp_content("# Stale flat skill\n\nMinted beside the carrier.\n", version),
+            encoding="utf-8",
+        )
+        return dest
+
+    # ── skip rule: either carrier face owns the agents skills surface ────────
+
+    def test_setup_skips_agents_flat_skills_under_vscode_carrier(self, agents_env) -> None:
+        """РЕСУРРЕКЦИЯ-ПИН (dual-surface): a live VS Code agent-plugins carrier
+        ALONE — no zcode cache — suppresses the flat ~/.agents/skills layer
+        and sweeps the stamped copies; MCP registration for the agents
+        target is NOT affected (stays keyed on the zcode carrier only)."""
+        mgr, home = agents_env
+        self._install_vscode_carrier(home)
+        assert find_plugin_carrier(home) is not None
+        assert find_zcode_plugin_carrier(home) is None, "zcode cache is NOT involved here"
+        skills_dir = mgr.targets.get("agents").deploy_map["skills"]
+        stale = self._seed_stamped_skill(home, Path(".agents/skills/vesma-recall/SKILL.md"))
+        user_file = skills_dir / "keeper" / "user-note.md"
+        user_file.parent.mkdir(parents=True, exist_ok=True)
+        user_file.write_text("user's own skill\n", encoding="utf-8")
+
+        result = mgr.setup("agents", vesma_bin="/bin/vesma")
+
+        assert not stale.exists(), "stamped flat copy swept beside the vscode carrier"
+        assert user_file.exists(), "unstamped foreign file is never touched"
+        assert not any(skills_dir.rglob("SKILL.md")), "no flat pack skills written"
+        skips = [r for r in result.files if r.note == ZCODE_CARRIER_SKILLS_NOTE]
+        assert skips, "every pack skill gets an honest SKIPPED row"
+        assert all(r.status == DeployStatus.SKIPPED for r in skips)
+        # The rest of the agents deploy map is unaffected.
+        assert (home / ".agents" / "schemas" / SCHEMAS_MANIFEST_NAME).is_file()
+        assert (
+            read_agents_md_version((home / ".agents" / "AGENTS.md").read_text(encoding="utf-8"))
+            == "9.9.9"
+        )
+        # MCP semantics unchanged: the vscode carrier does not serve the
+        # agents compat layer — the manual registration still happens.
+        mcp = json.loads((home / ".agents" / "mcp.json").read_text(encoding="utf-8"))
+        assert mcp["mcpServers"]["vesma"]["command"] == "/bin/vesma"
+
+    def test_agents_flat_skills_deploy_without_any_carrier(self, agents_env) -> None:
+        """No carrier of either face → CLI-only machine: flat skills deploy
+        stamped as before, no carrier-skip rows (behavior unchanged)."""
+        mgr, home = agents_env
+        assert find_plugin_carrier(home) is None
+        assert find_zcode_plugin_carrier(home) is None
+        stale = self._seed_stamped_skill(home, Path(".agents/skills/vesma-recall/SKILL.md"))
+        result = mgr.setup("agents", vesma_bin="/bin/vesma")
+        skills_dir = mgr.targets.get("agents").deploy_map["skills"]
+        deployed = [p for p in sorted(skills_dir.rglob("*")) if p.is_file()]
+        assert deployed, "flat skills deploy without any carrier"
+        assert read_stamp(stale.read_text(encoding="utf-8")) == "9.9.9"
+        assert not [r for r in result.files if r.note == ZCODE_CARRIER_SKILLS_NOTE]
+
+    def test_verify_skips_agents_skills_under_vscode_carrier(self, agents_env) -> None:
+        """verify rides the same gate: no MISSING rows for pack skills under
+        the vscode carrier — the surface is carrier-owned, not the CLI's."""
+        mgr, home = agents_env
+        self._install_vscode_carrier(home)
+        mgr.setup("agents", vesma_bin="/bin/vesma")
+        verify = mgr.verify("agents")
+        assert not [r for r in verify.files if r.status == DeployStatus.MISSING]
+        assert verify.all_current
+
+    # ── prune: the owner-controlled mover ─────────────────────────────────────
+
+    def test_prune_moves_stamped_duplicates_to_backup(self, agents_env) -> None:
+        """Happy path: every stamped vesma-* entry MOVES (never deletes) into
+        the timestamped backup dir under the home; the report pairs each
+        source with its destination; foreign and unstamped entries stay."""
+        mgr, home = agents_env
+        dup_a = self._seed_stamped_skill(home, Path(".agents/skills/vesma-recall/SKILL.md"))
+        dup_b = self._seed_stamped_skill(home, Path(".agents/skills/vesma-search/SKILL.md"))
+        content_a = dup_a.read_text(encoding="utf-8")
+        content_b = dup_b.read_text(encoding="utf-8")
+        keeper = home / ".agents" / "skills" / "keeper" / "note.md"
+        keeper.parent.mkdir(parents=True)
+        keeper.write_text("user's own\n", encoding="utf-8")
+        unstamped = home / ".agents" / "skills" / "vesma-shadow" / "SKILL.md"
+        unstamped.parent.mkdir(parents=True)
+        unstamped.write_text("# no stamp\n", encoding="utf-8")
+
+        result = mgr.prune_duplicate_skills()
+
+        assert result.backup_dir is not None
+        backup = result.backup_dir
+        assert backup == (home / ".local" / "share" / "vesma" / "backups" / backup.name), (
+            "the backup lands under the served home's vesma state dir"
+        )
+        assert backup.name.startswith("skills-prune-")
+        moved_sources = [src for src, _dest in result.moved]
+        assert sorted(p.name for p in moved_sources) == ["vesma-recall", "vesma-search"]
+        assert result.kept == 2, "keeper/ and the unstamped vesma-* dir stay"
+        for src, dest in result.moved:
+            assert not src.exists(), "MOVE, not copy: the source is gone"
+            assert dest == backup / src.name
+        assert (backup / "vesma-recall" / "SKILL.md").read_text(encoding="utf-8") == content_a
+        assert (backup / "vesma-search" / "SKILL.md").read_text(encoding="utf-8") == content_b
+        assert keeper.exists()
+        assert unstamped.exists(), "an unstamped vesma-* dir is not provably ours — stays"
+
+    def test_prune_is_idempotent(self, agents_env) -> None:
+        """A second run with nothing left to prune is a safe no-op: nothing
+        moves, NO new backup directory is created, the first backup stays."""
+        mgr, home = agents_env
+        self._seed_stamped_skill(home, Path(".agents/skills/vesma-recall/SKILL.md"))
+        first = mgr.prune_duplicate_skills()
+        assert first.moved and first.backup_dir is not None
+        backup_snapshot = sorted(p.name for p in first.backup_dir.iterdir())
+
+        second = mgr.prune_duplicate_skills()
+
+        assert second.moved == ()
+        assert second.backup_dir is None, "an empty prune never creates a backup shell"
+        assert sorted(p.name for p in first.backup_dir.iterdir()) == backup_snapshot
+
+    def test_prune_never_touches_non_vesma_entries(self, agents_env) -> None:
+        """Foreign names and unstamped directories survive byte-identical,
+        wherever they sit in the skills directory."""
+        mgr, home = agents_env
+        skills = home / ".agents" / "skills"
+        foreign_dir = skills / "my-own-skill" / "SKILL.md"
+        foreign_dir.parent.mkdir(parents=True)
+        foreign_dir.write_text("# mine\n", encoding="utf-8")
+        foreign_file = skills / "notes.md"
+        foreign_file.write_text("user notes\n", encoding="utf-8")
+        unstamped_vesma_named = skills / "vesma-unstamped" / "SKILL.md"
+        unstamped_vesma_named.parent.mkdir(parents=True)
+        unstamped_vesma_named.write_text("# looks ours but carries no stamp\n", encoding="utf-8")
+
+        result = mgr.prune_duplicate_skills()
+
+        assert result.moved == ()
+        assert result.backup_dir is None
+        assert foreign_dir.read_text(encoding="utf-8") == "# mine\n"
+        assert foreign_file.read_text(encoding="utf-8") == "user notes\n"
+        assert unstamped_vesma_named.read_text(encoding="utf-8") == (
+            "# looks ours but carries no stamp\n"
+        )
+
+    def test_prune_dry_run_reports_without_moving(self, agents_env) -> None:
+        """``dry_run`` reports exactly what WOULD move and where — the
+        surface stays untouched, no backup directory is created."""
+        mgr, home = agents_env
+        dup = self._seed_stamped_skill(home, Path(".agents/skills/vesma-recall/SKILL.md"))
+
+        result = mgr.prune_duplicate_skills(dry_run=True)
+
+        assert len(result.moved) == 1
+        src, dest = result.moved[0]
+        assert src == dup.parent and dup.exists(), "dry-run moves nothing"
+        assert dest == result.backup_dir / "vesma-recall"
+        assert not result.backup_dir.exists(), "dry-run never creates the backup dir"
+
+    # ── CLI flag ──────────────────────────────────────────────────────────────
+
+    def test_prune_duplicates_cli_flag_moves_and_reports(
+        self, agents_env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``vesma integration setup --prune-duplicates`` is a prune-only run:
+        it moves the duplicates, prints what moved and where, exits 0; the
+        follow-up run is the explicit no-op; --target is refused."""
+        mgr, home = agents_env
+        import vesma.cli.util as util_mod
+
+        monkeypatch.setattr(util_mod, "_manager", lambda pack_root=None, home=None: mgr)
+        self._seed_stamped_skill(home, Path(".agents/skills/vesma-recall/SKILL.md"))
+        keeper = home / ".agents" / "skills" / "notes.md"
+        keeper.write_text("user notes\n", encoding="utf-8")
+
+        refused = runner.invoke(
+            app, ["integration", "setup", "--prune-duplicates", "--target", "agents"]
+        )
+        assert refused.exit_code == 1
+        refused_flat = " ".join(refused.output.split())
+        assert "--prune-duplicates prunes the shared ~/.agents/skills surface only" in refused_flat
+        assert "--target does not apply" in refused_flat
+
+        first = runner.invoke(app, ["integration", "setup", "--prune-duplicates"])
+        assert first.exit_code == 0
+        assert "Moving duplicates into backup" in first.output
+        assert "vesma-recall" in first.output
+        assert "Pruned 1 duplicate(s)" in first.output
+        dup_gone = not (home / ".agents" / "skills" / "vesma-recall").exists()
+        assert dup_gone
+        assert keeper.read_text(encoding="utf-8") == "user notes\n"
+
+        second = runner.invoke(app, ["integration", "setup", "--prune-duplicates"])
+        assert second.exit_code == 0
+        assert "Nothing to prune" in second.output
+
+
 class TestMemoryStatusCodex:
     """``memory status`` reads the Codex TOML config (keys only)."""
 
