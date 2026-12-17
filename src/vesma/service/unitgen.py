@@ -574,6 +574,7 @@ def generate_injector_unit(
     port: int = INJECTOR_DEFAULT_PORT,
     upstream_port: int = INJECTOR_DEFAULT_UPSTREAM_PORT,
     listen_host: str = "127.0.0.1",
+    expected_instance_id: str | None,
     extra_args: Collection[str] = (),
 ) -> str:
     """Generate the MCP token injector systemd --user unit (ADR-0052).
@@ -603,6 +604,19 @@ def generate_injector_unit(
       127.0.0.1 only and the module itself refuses any other listen host
       (mirrored here at generation time).
 
+    ``expected_instance_id`` is a REQUIRED keyword (ADR-0058 §5 fix wave,
+    cascade P1): a unit is born PINNED unless the caller passes ``None`` —
+    and ``None`` is the EXPLICIT operator opt-out (CLI
+    ``--no-instance-pin``), never a silent default. The value is the
+    target store home's current id, read by the CALLER through the public
+    :func:`vesma.service.instance.read_persisted_instance_id` — this
+    generator stays filesystem-pure (paths in → unit text out), the birth
+    flow in the CLI owns the read. The pin travels as argv
+    ``--expected-instance-id`` (the injector unit carries all of its
+    configuration as argv flags — it has no ``Environment=`` lines): with
+    it, the injector refuses a foreign core at startup AND mid-flight;
+    without it, the injector runs «pinning OFF (operator opt-out)».
+
     ``extra_args`` appends verbatim injector flags (e.g.
     ``--no-sse-get``) after the pinned argv; callers own their values.
     """
@@ -626,6 +640,11 @@ def generate_injector_unit(
         render_path(token_file, home),
         "--secret-file",
         render_path(secret_file, home),
+        *(
+            ("--expected-instance-id", expected_instance_id)
+            if expected_instance_id is not None
+            else ()
+        ),
         *extra_args,
     ]
     exec_start = " ".join(_quote_unit_value(part) for part in exec_argv)
