@@ -813,6 +813,52 @@ def _resolve_port_surfaces() -> tuple[tuple[port_inventory.PortSurface, ...], An
         ) from exc
 
 
+def _file_uid(path: Path) -> int | None:
+    """The file owner's uid, or ``None`` when the stat fails (absent
+    target — the seam the uid-refusal pin patches)."""
+    try:
+        return path.stat().st_uid
+    except OSError:
+        return None
+
+
+def _ensure_user_stamp_target(path: Path) -> None:
+    """The user installer refuses to stamp a NON-USER conffile (ADR-0058
+    fix-5, the mirror of the system leg's install-state gate).
+
+    The stamp target is the config the settings resolution just read —
+    which follows ``VESMA_CONFIG``: a shell that leaks a SYSTEM path
+    into the env (the harness shells export it; incident 2026-12-17)
+    would otherwise have a user-context installer merge its inventory
+    into the root-owned ``/etc/vesma`` conffile. Two refusal facts, both
+    loud, BEFORE any mutation: the path lives in the system conffile
+    zone (fhs-derived, no literals), or an EXISTING target file is
+    root-owned while this installer runs unprivileged. An absent file
+    (the canonical fallback path, not yet on disk) has nothing to
+    protect — no refusal."""
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        resolved = path
+    zone = fhs.system_config_root()
+    if resolved == zone or zone in resolved.parents:
+        raise InstallError(
+            f"refusing to stamp a non-user conffile: {resolved} lives in the "
+            "system config zone — the user installer only stamps the USER "
+            "profile's config (check VESMA_CONFIG and the profile you mean "
+            "to install; the system profile installs via `vesma system install`)"
+        )
+    uid = _file_uid(path)
+    if uid is None:
+        return  # nothing on disk yet — the canonical fallback, user-owned to be
+    if uid == 0 and os.geteuid() != 0:
+        raise InstallError(
+            f"refusing to stamp a non-user conffile: {resolved} is root-owned "
+            "but this install runs unprivileged — a user-context installer "
+            "never mutates root-owned files (check VESMA_CONFIG)"
+        )
+
+
 def install() -> InstallResult:
     """Install the service: manifests, data dirs, venvs, unit. Idempotent.
 
@@ -871,6 +917,7 @@ def install() -> InstallResult:
     config_for_stamp = (
         resolved_config if resolved_config is not None else layout.canonical_config_path()
     )
+    _ensure_user_stamp_target(config_for_stamp)
     report.extend(port_inventory.stamp_ports(surfaces, config_for_stamp))
 
     # 1c. The claim (ADR-0058 §3, fix wave) — the full inventory ports,

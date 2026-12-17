@@ -1147,3 +1147,37 @@ class TestClaimJudgeWiring:
         with pytest.raises(InstallError) as excinfo:
             install()
         assert "registry unreadable (injected)" in str(excinfo.value)
+
+
+class TestNonUserConffileRefusal:
+    """ADR-0058 fix-5: a user-context installer never stamps a non-user
+    conffile (the VESMA_CONFIG leak class, incident 2026-12-17) — the
+    refusal is loud and typed, BEFORE any mutation."""
+
+    def test_system_zone_config_refuses(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vesma.service import fhs
+
+        target = isolated_home / "etc" / "vesma" / "config.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text("api: {port: 8787}\n", encoding="utf-8")
+        monkeypatch.setattr(fhs, "default_prefix", lambda: isolated_home)
+        monkeypatch.setenv("VESMA_CONFIG", str(target))
+        with pytest.raises(InstallError, match="refusing to stamp a non-user conffile"):
+            install()
+        # before any mutation: the file is byte-identical
+        assert target.read_text(encoding="utf-8") == "api: {port: 8787}\n"
+
+    def test_root_owned_config_refuses_unprivileged(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if os.geteuid() == 0:  # pragma: no cover — never root in the suite
+            pytest.skip("the pin needs an unprivileged runner")
+        target = isolated_home / "rooty" / "config.yaml"
+        target.parent.mkdir(parents=True)
+        target.write_text("api: {port: 8787}\n", encoding="utf-8")
+        monkeypatch.setenv("VESMA_CONFIG", str(target))
+        monkeypatch.setattr(install_mod, "_file_uid", lambda p: 0)
+        with pytest.raises(InstallError, match="refusing to stamp a non-user conffile"):
+            install()
