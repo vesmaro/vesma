@@ -670,3 +670,82 @@ def test_system_target_retires_the_source_registry_rows(
         "source data home — a retired row keeps the OLD identity and reads "
         "as a foreign holder (fix round 4, QF-4)"
     )
+
+
+def test_system_target_retires_flat_source_rows_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _hermetic_system_registry: Path
+) -> None:
+    """Quality (cascade wave 5): the SYSTEM leg wires the same shape-aware
+    retirement — a flat source's rows (recorded against the home ROOT by
+    a plain-user source install) are retired by the system leg as well.
+    A regression to a hardcoded ``<home>/data`` retirement path leaves
+    them behind silently (the flat path does not exist)."""
+    from vesma.service.instance_registry import (
+        InstanceClaim,
+        InstanceEntry,
+        claim,
+        load_claims,
+        record_instance,
+    )
+
+    env = _make_system_prefix(tmp_path)
+    monkeypatch.setattr(fhs_mod, "default_prefix", lambda: env["prefix"])
+    monkeypatch.setattr(
+        sm, "_run_systemctl", lambda args: "inactive" if "is-active" in args else ""
+    )
+
+    home = make_source_home(tmp_path)
+    flat_data_root = home  # data_dir == home for the flat pre-2.1 layout
+
+    def fake_registry_path() -> Path:
+        return tmp_path / "state" / "vesma" / "instances.json"
+
+    monkeypatch.setattr(ir_mod, "registry_path", fake_registry_path)
+    monkeypatch.setattr("vesma.service.instance_registry.user_registry_path", fake_registry_path)
+
+    claim(
+        InstanceClaim(
+            instance_id=SOURCE_ID,
+            profile="user",
+            home=str(flat_data_root),
+            ports=(8787, 8790),
+            unit="vesma.service",
+            scope="user",
+            updated_at="2026-12-18T00:00:00+00:00",
+        )
+    )
+    assert (
+        record_instance(
+            InstanceEntry(
+                profile="user",
+                home=str(flat_data_root),
+                endpoint=None,
+                unit="vesma.service",
+                instance_id=SOURCE_ID,
+                updated_at="2026-12-18T00:00:00+00:00",
+            )
+        )
+        is None
+    )
+
+    # flatten the source to the pre-2.1 layout: db AND id file at the root
+    (home / "data" / "mnemos.db").rename(home / "mnemos.db")
+    (home / "data" / ID_FILE_NAME).rename(home / ID_FILE_NAME)
+    (home / "data").rmdir()
+
+    plan = sm.build_plan(home, None, apply=True, target="system")
+    report = sm.run_migration(plan)
+    assert report.instance_id_rebind is not None
+
+    surviving_claims = [row for row in load_claims().claims if row.home == str(flat_data_root)]
+    assert surviving_claims == [], (
+        f"{len(surviving_claims)} flat-form claim row(s) survived the SYSTEM-leg "
+        "move — the retirement must target the shape-aware layout.data_dir"
+    )
+    surviving_entries = [
+        entry for entry in ir_mod.load_registry().entries if entry.home == str(flat_data_root)
+    ]
+    assert surviving_entries == [], (
+        f"{len(surviving_entries)} flat-form wave-0 row(s) survived the SYSTEM-leg "
+        "move — the retirement must target the shape-aware layout.data_dir"
+    )

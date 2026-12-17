@@ -455,6 +455,29 @@ class TestStatusAllBudgetKeepsProvenVerdicts:
         assert "foreign777" in out
         assert "probe budget exhausted, 1 endpoints unprobed: 9302" in out
 
+    def test_native_overlap_tail_does_not_repeat_a_listening_port(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """QA (cascade round 5): ClaimProbe documents that ONE port can be
+        in listening_ports AND unprobed_ports (the TCP phase completes,
+        the identity phase is budget-starved). The additive unprobed tail
+        deduplicates against the verdict's listening ports — a proven
+        verdict must not have its port repeated by the tail."""
+        claim(_claim(instance_id="bbb222", ports=(9301,)))
+        self._mixed_probe_claim(
+            monkeypatch,
+            "bbb222",
+            holder_id="realsrv1",
+            listening=(9301,),
+            unprobed=(9301,),
+        )
+        _units(monkeypatch, [])
+        result = _run("--all")
+        assert result.exit_code == 0
+        out = _flat(result.output)
+        assert "FOREIGN holder (realsrv1)" in out  # the verdict, not masked
+        assert "; unprobed (budget exhausted: 9301)" not in out  # the tail dedups
+
     def test_own_holder_verdict_survives_partial_budget(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
