@@ -667,13 +667,18 @@ class InjectorHandler(BaseHTTPRequestHandler):
 
         Since the F-1 fix round this is the BACKSTOP leg: the connection is
         already identity-gated by the credential-free probe before its
-        first credentialed byte (:meth:`_gate_upstream_identity`); this
-        check covers the documented probe-to-send re-connect gap
-        (``Connection: close`` probe answers) and any answer arriving past
-        the gate. The injector opens one upstream connection per forward,
-        so per-forward IS per-(re)connect — the gate repeats on every
-        fresh connection after a transport loss. Opt-out mode (pin unset)
-        is unchanged by design.
+        first credentialed byte (:meth:`_gate_upstream_identity`), and a
+        ``Connection: close`` probe answer dies at that gate outright
+        (cascade round 3 — the verified socket comes back closed, so the
+        gate refuses instead of letting the credential auto-open an
+        ungated one). What remains here is the per-response backstop: any
+        answer arriving past the gate — e.g. the probe-to-send gap where
+        the verified peer silently closes and the credentialed send would
+        ride a fresh socket — is disbelieved and kills the injector. The
+        injector opens one upstream connection per forward, so per-forward
+        IS per-(re)connect — the gate repeats on every fresh connection
+        after a transport loss. Opt-out mode (pin unset) is unchanged by
+        design.
         """
         expected = CFG.expected_instance_id
         if expected is None:
@@ -748,15 +753,15 @@ class InjectorHandler(BaseHTTPRequestHandler):
         the pinned identity over the credential-free probe. The
         credentialed request reuses that verified socket: TCP binds a
         connection terminally to its peer process, so no identity swap
-        window exists on it. Documented residual window: if the probe
-        answer forces a close (``Connection: close`` or unframable), http.client
-        silently re-opens a fresh socket for the credentialed request, and
-        a port capture landing exactly in that re-connect gap could still
-        see one request — the response-side re-verification
-        (:meth:`_verify_pinned_response`) remains the backstop that kills
-        the injector the moment such an answer arrives. The pinned core
-        keeps its connections alive, so in practice the verified socket is
-        reused.
+        window exists on it. A probe answer that tears the verified
+        socket (``Connection: close`` or unframable) dies at the gate
+        itself (cascade round 3 — the conn.sock check): the credential
+        request never auto-opens an ungated re-connect. What remains
+        documented is the per-response backstop
+        (:meth:`_verify_pinned_response`): any upstream answer arriving
+        past the gate is re-verified, and a foreign one kills the
+        injector the moment it arrives. The pinned core keeps its
+        connections alive, so in practice the verified socket is reused.
         """
         conn = _UpstreamConnection(CFG.up_host, CFG.up_port, timeout=CONNECT_TIMEOUT_S)
         expected = CFG.expected_instance_id
