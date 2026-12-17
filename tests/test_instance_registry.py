@@ -1125,7 +1125,8 @@ class TestForgetHomeRows:
     ) -> None:
         """Cascade round 6 (Design): the canonical caller ALSO retires a
         pathologically nested separate install whose own home equals
-        ``<src>/data`` — the documented accepted residual, executable
+        ``<home>/data/data`` (one ``/data`` leg below this caller's
+        target) — the documented accepted residual, executable
         form (registry rows only; the live probe re-judges)."""
         claim(_claim(scope="user", home="/srv/store/data/data", instance_id="nest0001"))
         assert record_instance(_entry(profile="user", home="/srv/store/data/data")) is None
@@ -1140,7 +1141,9 @@ class TestForgetHomeRows:
         round-7 review): the extension is DOWNWARD only — a canonical
         caller must not retire or alter a row recorded under the plain
         home spelling. The hermetic registry holds exactly that one row,
-        so exact equality pins the full survivor content."""
+        so exact equality pins the survivor count and its identity
+        fields (the fixtures' ports/unit/updated_at ride along verbatim
+        by the keep-rows-verbatim contract)."""
         claim(_claim(scope="user", home="/srv/store", instance_id="plain001"))
         assert record_instance(_entry(profile="user", home="/srv/store")) is None
         assert forget_home_rows(home="/srv/store/data") is None
@@ -1165,6 +1168,13 @@ class TestForgetHomeRows:
         surviving_claims = [c for c in load_claims().claims if c.home == "/srv/store/data/data"]
         assert surviving_claims, (
             "the two-legs-down nested row must survive a flat-root retirement "
+            "(the matcher reaches exactly one /data leg — ADR-0058 residual)"
+        )
+        # round 8 (Design/Security/Quality): the entries side rides the same
+        # _matches loop — pin it symmetrically with the claims side.
+        surviving_entries = [e for e in load_registry().entries if e.home == "/srv/store/data/data"]
+        assert surviving_entries, (
+            "the two-legs-down nested ENTRY must survive a flat-root retirement "
             "(the matcher reaches exactly one /data leg — ADR-0058 residual)"
         )
 
