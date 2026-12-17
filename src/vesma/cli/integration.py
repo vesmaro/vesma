@@ -56,6 +56,7 @@ import shutil
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -79,6 +80,7 @@ __all__ = [
     "DeployStatus",
     "IntegrationManager",
     "PluginCarrier",
+    "SkillPruneResult",
     "Target",
     "TargetsConfig",
     "VerifyResult",
@@ -291,9 +293,31 @@ ZCODE_CARRIER_TARGETS = frozenset({"zcode", "agents"})
 #: the owner demolished in canon wave-3 — plugin = skills carrier, CLI =
 #: supervisor, «не дублируется»).
 ZCODE_CARRIER_SKILLS_NOTE = (
-    "flat skills handled by the zcode plugin carrier (agent-plugins/vesma) "
+    "flat skills handled by the vesma plugin carrier (agent-plugins/vesma) "
     "— flat copies removed (stamped-only)"
 )
+
+#: Target names whose flat skills deploy is ALSO suppressed by a live
+#: vscode hub carrier (dual-surface retire, 6.23.3 train): only the
+#: ``agents`` compat layer. ``~/.agents/skills`` is read by BOTH
+#: carrier-bearing faces — the zcode harness cache carrier
+#: (:func:`find_zcode_plugin_carrier`) and the VS Code agent-plugins
+#: carrier (:func:`find_plugin_carrier`) — so EITHER face owning the
+#: plugin surface makes the flat CLI copies the visible duplicate layer
+#: the owner demolished. The zcode target's own skills dir is read only
+#: by the zcode harness (the zcode-carrier gate already covers it), and
+#: the copilot target keeps its native ``~/.copilot/skills`` story (the
+#: vscode carrier gate there is MCP-only). CLI-only machines — no
+#: carrier of either face — keep the flat-copy behavior unchanged.
+AGENTS_COMPAT_SKILLS_TARGETS = frozenset({"agents"})
+
+#: Name prefix of the CLI-minted flat skill copies — every pack skill is
+#: named ``vesma-*``. The prune mover (``IntegrationManager
+#: .prune_duplicate_skills``) only ever relocates entries with this prefix
+#: AND a valid ``vesma-integration`` stamp somewhere inside; anything else
+#: in the directory is user property and stays untouched (same discipline
+#: as the carrier sweep and :meth:`_remove_orphans`).
+VESMA_SKILL_PREFIX = "vesma-"
 
 #: Per-channel MCP tool naming for the pack agents (2026-12-15): an MCP
 #: server raised by a harness PLUGIN is session-visible under the
@@ -1055,6 +1079,26 @@ class UninstallResult:
     mcp_note: str = ""
 
 
+@dataclass(frozen=True)
+class SkillPruneResult:
+    """Aggregate result of a duplicate-skills prune.
+
+    ``moved`` pairs every relocated entry with its backup destination (the
+    report surface — "print what was moved and where"); ``backup_dir`` is
+    ``None`` when there was nothing to prune (no directory is created for
+    an empty prune — a re-run never leaves fresh empty backup shells).
+    """
+
+    #: The scanned flat-skills surface (the ``agents`` target's skills dir).
+    skills_dir: Path
+    #: Where the duplicates were (or would be, under ``dry_run``) moved.
+    backup_dir: Path | None
+    #: ``(source, backup_destination)`` per relocated entry.
+    moved: tuple[tuple[Path, Path], ...] = ()
+    #: Entries left untouched: foreign names and unstamped ``vesma-*`` dirs.
+    kept: int = 0
+
+
 # ── Manager ───────────────────────────────────────────────────────────────────
 
 
@@ -1410,7 +1454,7 @@ class IntegrationManager:
         )
 
     def _carrier_owns_skills(self, target: Target) -> bool:
-        """True when the zcode plugin carrier owns this target's skills surface.
+        """True when a live vesma plugin carrier owns this target's skills surface.
 
         Carrier-skills canon (canon wave-3; one-organism wave 2026-12-11):
         on the zcode-family targets (:data:`ZCODE_CARRIER_TARGETS`) a live
@@ -1419,8 +1463,20 @@ class IntegrationManager:
         rule as the MCP registration skip. Keyed by TARGET NAME (the
         ``agents`` compat layer shares its format with carrier-less
         harnesses, which keep their own story when no carrier is installed).
+
+        Dual-surface retire (6.23.3 train): the ``agents`` compat layer
+        (:data:`AGENTS_COMPAT_SKILLS_TARGETS`) additionally counts the VS
+        Code agent-plugins carrier (:meth:`_plugin_carrier_present` — the
+        same presence gate as the copilot MCP-registration skip), because
+        harnesses with the hub plugin installed compat-read
+        ``~/.agents/skills`` beside their plugin faces — the flat copies
+        are the visible duplicate layer in the harness skill panel. MCP
+        registration and per-channel tool naming stay keyed on the zcode
+        carrier only (:meth:`_carrier_serves_mcp` is untouched).
         """
-        return self._carrier_serves_mcp(target)
+        if self._carrier_serves_mcp(target):
+            return True
+        return target.name in AGENTS_COMPAT_SKILLS_TARGETS and self._plugin_carrier_present()
 
     def _skip_carrier_skills(
         self, target: Target, files: list[Path], dest_dir: Path, *, dry_run: bool
@@ -1469,11 +1525,107 @@ class IntegrationManager:
                         status=DeployStatus.UPDATED,
                         deployed_version=deployed_version,
                         note=(
-                            "stamped flat copy removed — skills owned by the zcode plugin carrier"
+                            "stamped flat copy removed — skills owned by the vesma plugin carrier"
                         ),
                     )
                 )
         return results
+
+    # ── Duplicate-skills prune ─────────────────────────────────────────────────
+
+    @staticmethod
+    def _entry_is_stamped_vesma(entry: Path) -> bool:
+        """Whether a skills-dir entry provably belongs to the CLI layer.
+
+        A file carries the current-generation stamp itself; a directory is
+        ours when ANY file inside it does (the nested ``<name>/SKILL.md``
+        layout). Content is read with ``errors="replace"`` — an undecodable
+        payload simply never matches the stamp, never crashes the scan.
+        """
+        if entry.is_file():
+            content = entry.read_text(encoding="utf-8", errors="replace")
+            return read_stamp(content) is not None
+        if entry.is_dir():
+            for path in entry.rglob("*"):
+                if not path.is_file():
+                    continue
+                if read_stamp(path.read_text(encoding="utf-8", errors="replace")) is not None:
+                    return True
+        return False
+
+    def _prune_backup_dir(self) -> Path:
+        """Timestamped backup root for a prune run (MOVE, never delete).
+
+        Follows the installer's backup-dir conventions: a dated directory
+        under the vesma state home of the SERVED home (``<home>/.local/
+        share/vesma/backups/skills-prune-<UTC>`` — the same own-home
+        discipline as the self-update catalog), so a run is recoverable by
+        moving the directory back. Within one run the source names are
+        unique, so destinations cannot collide; across runs the timestamp
+        isolates the batches.
+        """
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        return self.home / ".local" / "share" / "vesma" / "backups" / f"skills-prune-{stamp}"
+
+    def prune_duplicate_skills(self, *, dry_run: bool = False) -> SkillPruneResult:
+        """Move stamped ``vesma-*`` duplicates out of ``~/.agents/skills/``.
+
+        The repair surface for the dual-surface bug (6.23.3 train): a
+        machine where the flat CLI copies were minted beside a live plugin
+        carrier shows duplicate skills in every harness that reads both
+        sources. This is the owner-controlled alternative to the carrier
+        sweep — the sweep (delete, stamped-only) runs inside
+        ``deploy``/``setup``, while THIS mover relocates each duplicate
+        into a timestamped backup directory so the removal is recoverable.
+
+        Selection discipline: only entries named ``vesma-*``
+        (:data:`VESMA_SKILL_PREFIX`) carrying a valid ``vesma-integration``
+        stamp (:meth:`_entry_is_stamped_vesma`) move; foreign names and
+        unstamped ``vesma-*`` directories are user property and stay
+        untouched. Idempotent: a second run finds nothing stamped and is a
+        safe no-op that does not even create a backup directory.
+
+        Raises:
+            ValueError: if the shipped registry has no ``agents`` skills
+                surface (never expected — pinned by the registry tests).
+        """
+        target = self.targets.get("agents")
+        if target is None:
+            raise ValueError("Unknown target: 'agents'")
+        dest_dir = target.deploy_map.get(ArtefactKind.SKILLS.value)
+        if dest_dir is None:
+            raise ValueError("Target 'agents' has no skills deploy surface")
+
+        kept = 0
+        candidates: list[Path] = []
+        if dest_dir.is_dir():
+            for entry in sorted(dest_dir.iterdir()):
+                if entry.name.startswith(VESMA_SKILL_PREFIX) and self._entry_is_stamped_vesma(
+                    entry
+                ):
+                    candidates.append(entry)
+                else:
+                    kept += 1
+
+        if not candidates:
+            return SkillPruneResult(skills_dir=dest_dir, backup_dir=None, kept=kept)
+
+        backup_dir = self._prune_backup_dir()
+        if not dry_run:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+        moved: list[tuple[Path, Path]] = []
+        for entry in candidates:
+            dest = backup_dir / entry.name
+            suffix = 2
+            while dest.exists():
+                dest = backup_dir / f"{entry.name}-{suffix}"
+                suffix += 1
+            if not dry_run:
+                shutil.move(str(entry), str(dest))
+            moved.append((entry, dest))
+        return SkillPruneResult(
+            skills_dir=dest_dir, backup_dir=backup_dir, moved=tuple(moved), kept=kept
+        )
 
     def _assemble_agents_md_file(self, existing: str, block_body: str) -> tuple[str, str | None]:
         """Build the desired full content of an AGENTS.md file.
@@ -3027,10 +3179,12 @@ class IntegrationManager:
         is removed from the deprecated editor ``mcp.json`` so the harness
         config stays the only user-level carrier.
 
-        Carrier-skills (2026-12-14): with a live zcode plugin carrier the
+        Carrier-skills (2026-12-14): with a live vesma plugin carrier the
         skills leg of ``deploy`` is skipped and stamped flat copies are
         swept (:meth:`_skip_carrier_skills`) — re-running setup can no
-        longer resurrect the flat duplicate layer beside the carrier.
+        longer resurrect the flat duplicate layer beside the carrier (the
+        zcode cache carrier for the zcode-family targets; 6.23.3 also the
+        VS Code agent-plugins carrier for the ``agents`` compat layer).
         """
         result = self.deploy(target_name, dry_run=dry_run)
         # Self-heal: clear stamped orphans the pack no longer deploys
