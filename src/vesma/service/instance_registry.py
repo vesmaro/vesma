@@ -424,12 +424,12 @@ def user_registry_path() -> Path:
 def system_registry_path(prefix: Path | None = None) -> Path:
     """The SYSTEM scope registry: ``/var/lib/vesma/instances.json``.
 
-    [ASSUMPTION, ADR-0058 Now-P0c] The FHS manifest has no state-DIRECTORY
-    role (only the ``install_state`` FILE role), so the system registry
-    rides the install-state directory — derived from the manifest, no
-    independent path math, ``prefix`` keeps the dest-dir technique
-    testable. Discovery nuance: the manifest holds ``data_root`` at
-    ``0750 vesma:vesma``, so the full merged picture is readable by root
+    The system registry rides the install-state directory (ADR-0058 §3):
+    the FHS manifest has no state-DIRECTORY role (only the
+    ``install_state`` FILE role), so the path derives from the manifest
+    with no independent path math, and ``prefix`` keeps the dest-dir
+    technique testable. Discovery nuance: the manifest holds ``data_root``
+    at ``0750 vesma:vesma``, so the full merged picture is readable by root
     and by the vesma service account; a plain-login process gets the
     advisory problem line and its user-scope rows (``sudo vesma service
     status --all`` sees the whole machine — the diagnosis command).
