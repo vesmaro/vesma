@@ -1005,8 +1005,8 @@ def install_system(prefix: Path | None = None) -> SystemInstallResult:
     # ADR-0058 Now-P0a (§1): the SYSTEM profile's port inventory — resolved
     # from the FHS conffile the unit actually runs with
     # (``Environment="VESMA_CONFIG=/etc/vesma/config.yaml"``), live-checked
-    # BEFORE the first mutation. A confirmed-busy port refuses the install
-    # loudly; the stamp lands after the config root exists (step 2).
+    # BEFORE the first install mutation. A confirmed-busy port refuses the
+    # install loudly; the stamp lands after the config root exists (step 2).
     system_config = fhs.system_config_path(resolved_prefix)
     # The idempotent re-install gate (ADR-0058 §3 fix wave): the data
     # root's persisted id is read BEFORE the probe so a holder answering
@@ -1019,12 +1019,16 @@ def install_system(prefix: Path | None = None) -> SystemInstallResult:
     system_config_entry = manifest.entry("shared_config")
 
     # ADR-0058 §3 (fix wave): the claim-registry judge — AFTER the live
-    # port preflight, BEFORE the first mutation. A claim intersecting the
-    # system inventory whose holder answers the identity probe refuses
-    # the install loudly (the 2026-12-17 incident class); a holder that
-    # answers with THIS data root's persisted id is the profile itself
-    # (idempotent re-install) and passes. Registry read problems ride the
-    # refusal/report — the file stays advisory, the live probe judges.
+    # port preflight, BEFORE the first install mutation (the judge may
+    # sanitize its OWN stale claims while judging — advisory registry
+    # hygiene, never an install mutation, never the other scope's file).
+    # A claim intersecting the system inventory whose holder answers the
+    # identity probe refuses the install loudly (the 2026-12-17 incident
+    # class); a holder that answers with THIS data root's persisted id is
+    # the profile itself (idempotent re-install — corroborated by the
+    # root-written registry, Security F-2) and passes. Registry read
+    # problems ride the refusal/report — the file stays advisory, the
+    # live probe judges.
     ports = tuple(sorted({surface.port for surface in surfaces}))
     refusals, registry_problems = instance_registry.judge_install_ports(
         ports, scope="system", own_instance_id=system_own_id

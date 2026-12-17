@@ -899,9 +899,12 @@ def install() -> InstallResult:
     #     claims whose ports intersect this inventory are probed LIVE —
     #     a confirmed live holder refuses the install loudly (holder
     #     named); registry read problems ride the refusal/report (a
-    #     half-read registry is never silently judged). Runs while the
-    #     live probe is the judge and the file is advisory only. The
-    #     persisted id arrives from the single read above (F-5).
+    #     half-read registry is never silently judged). Runs before the
+    #     first install mutation — but the judge itself may sanitize its
+    #     OWN stale claims while judging (advisory registry hygiene,
+    #     never an install mutation, never the other scope's file;
+    #     Quality F-6, documented honestly). The persisted id arrives
+    #     from the single read above (F-5).
     ports = tuple(sorted({surface.port for surface in surfaces}))
     refusals, registry_problems = instance_registry.judge_install_ports(
         ports, scope="user", own_instance_id=own_instance_id
