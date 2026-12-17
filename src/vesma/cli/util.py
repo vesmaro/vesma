@@ -270,6 +270,36 @@ def _resolve_agents_to_wire(
     return []
 
 
+def _run_skill_prune(*, home: Path | None, dry_run: bool) -> None:
+    """Run the duplicate-skills prune and print the move report.
+
+    Prune-only mode of ``integration setup --prune-duplicates``: no
+    deploy, no MCP registration, no agent wiring — the stamped
+    ``vesma-*`` duplicates of ``~/.agents/skills`` relocate into the
+    timestamped backup dir (or the honest no-op line when the surface is
+    already clean).
+    """
+    mgr = _manager(home=home)
+    prefix = "[cyan][dry-run][/cyan] " if dry_run else ""
+    try:
+        result = mgr.prune_duplicate_skills(dry_run=dry_run)
+    except Exception as exc:
+        console.print(f"[red]✗ Prune failed: {exc}[/red]")
+        raise typer.Exit(1) from exc
+    if not result.moved:
+        console.print(
+            f"{prefix}Nothing to prune — no stamped vesma-* duplicates in {result.skills_dir}."
+        )
+        return
+    backup = result.backup_dir if result.backup_dir is not None else "<none>"
+    console.print(f"{prefix}Moving duplicates into backup: [bold]{backup}[/bold]")
+    for src, dest in result.moved:
+        console.print(f"  {prefix}{src} [dim]→[/dim] {dest}")
+    untouched = f", {result.kept} non-vesma/unstamped entries untouched" if result.kept else ""
+    verb = "Would prune" if dry_run else "Pruned"
+    console.print(f"[green]✓[/green] {verb} {len(result.moved)} duplicate(s){untouched}.")
+
+
 def _run_agent_wiring(
     agents: list[AgentInfo],
     *,
@@ -348,6 +378,16 @@ def setup_cmd(
         bool,
         typer.Option("--dry-run", help="Show what would be deployed without writing"),
     ] = False,
+    prune_duplicates: Annotated[
+        bool,
+        typer.Option(
+            "--prune-duplicates",
+            help="Prune-only repair run: move stamped vesma-* skill duplicates "
+            "out of ~/.agents/skills/ into a timestamped backup directory "
+            "(MOVE, never delete; a re-run with nothing to prune is a safe "
+            "no-op). Skips deploy, MCP registration and agent wiring.",
+        ),
+    ] = False,
     no_mcp: Annotated[
         bool,
         typer.Option("--no-mcp", help="Skip MCP server registration"),
@@ -416,6 +456,12 @@ def setup_cmd(
       all unwired agents, so it is a no-op.
     * ``--precise`` — use individual ``vesma/vesma_*`` tokens instead of
       the ``vesma/*`` wildcard.
+    * ``--prune-duplicates`` — prune-only repair run: move the stamped
+      ``vesma-*`` duplicates out of ``~/.agents/skills/`` into a
+      timestamped backup dir (MOVE, never delete; a re-run with nothing
+      to prune is a safe no-op). Skips deploy, MCP registration and
+      wiring; incompatible with ``--target`` (the pruned surface is the
+      shared ``agents`` compat layer, not a per-harness target).
     * ``--no-mcp``, ``--dry-run``, ``--home`` — unchanged.
 
     There is NO interactive prompt anywhere in the default path (owner
@@ -426,6 +472,15 @@ def setup_cmd(
     if wire_agents and no_wire_agents:
         console.print("[red]--wire-agents and --no-wire-agents are mutually exclusive.[/red]")
         raise typer.Exit(1)
+    if prune_duplicates and target:
+        console.print(
+            "[red]--prune-duplicates prunes the shared ~/.agents/skills surface only "
+            "— --target does not apply.[/red]"
+        )
+        raise typer.Exit(1)
+    if prune_duplicates:
+        _run_skill_prune(home=home, dry_run=dry_run)
+        return
 
     targets = _resolve_targets(target, home)
     if not targets:
