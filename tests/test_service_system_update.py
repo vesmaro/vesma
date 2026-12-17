@@ -460,11 +460,24 @@ class TestSy05ConffileDiscipline:
         assert not (sim / "etc/vesma/components.d/metrics.yaml.rpmnew").exists()
 
     def test_config_yaml_never_seeded_or_touched(self, installed_old: Path, seams: Seam) -> None:
+        # ADR-0058 Now-P0a: the INSTALLER stamps the external-port
+        # inventory into config.yaml; the UPDATER still adds nothing
+        # (SY-05: operator config sections are never seeded or touched).
+        import yaml
+
         config = installed_old / "etc/vesma/config.yaml"
-        assert not config.exists()
+        assert config.exists()  # the port inventory is stamped by install
+        assert yaml.safe_load(config.read_text(encoding="utf-8")) == {
+            "api": {"port": 8787},
+            "mcp": {"front": {"port": 8790}},
+            "mesh": {"tcp": {"port": 8790}},
+        }
+        before = config.read_bytes()
         update_system()
-        assert not config.exists(), (
-            "config.yaml is operator-provisioned — the installer/updater never seeds it (SY-05)"
+        assert config.read_bytes() == before, (
+            "config.yaml is untouched by the updater (SY-05) — it carries"
+            " only the ADR-0058 port inventory and operator sections"
+            " remain operator-provisioned"
         )
 
     def test_rpmnew_records_survive_next_install_state_rewrite(
