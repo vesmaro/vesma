@@ -1120,6 +1120,33 @@ class TestForgetHomeRows:
         assert load_claims().claims == ()
         assert load_registry().entries == ()
 
+    def test_canonical_caller_over_match_is_the_documented_residual(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        """Cascade round 6 (Design): the canonical caller ALSO retires a
+        pathologically nested separate install whose own home equals
+        ``<src>/data`` — the documented accepted residual, executable
+        form (registry rows only; the live probe re-judges)."""
+        claim(_claim(scope="user", home="/srv/store/data/data", instance_id="nest0001"))
+        assert record_instance(_entry(profile="user", home="/srv/store/data/data")) is None
+        assert forget_home_rows(home="/srv/store/data") is None
+        assert load_claims().claims == ()
+        assert load_registry().entries == ()
+
+    def test_canonical_caller_never_matches_a_plain_home_row(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        """The boundary (cascade round 6, Quality): the extension is
+        DOWNWARD only — a canonical caller must not retire a row
+        recorded under the plain home spelling."""
+        claim(_claim(scope="user", home="/srv/store", instance_id="plain001"))
+        assert record_instance(_entry(profile="user", home="/srv/store")) is None
+        assert forget_home_rows(home="/srv/store/data") is None
+        surviving_claims = [c for c in load_claims().claims if c.home == "/srv/store"]
+        surviving_entries = [e for e in load_registry().entries if e.home == "/srv/store"]
+        assert surviving_claims, "the plain-home row must survive (no upward match)"
+        assert surviving_entries, "the plain-home row must survive (no upward match)"
+
     def test_no_row_is_the_normal_case(self, _hermetic_system_registry: Path) -> None:
         assert forget_home_rows(home="/never/recorded") is None
 

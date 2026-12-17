@@ -914,16 +914,21 @@ def forget_home_rows(*, home: str) -> str | None:
     Matching is realpath-normalized (the recorded spelling may differ
     from the operator's ``--from`` — a trailing slash, ``~``, a symlink
     leg) — the same discipline as the doctor's DR-30 home dedup. Fix
-    round 4 (Security F-W4-SEC-1): BOTH recorded spellings match — the
-    acceptance (cascade round 5, Design): the ``<home>/data`` leg can
-    also retire rows of a PATHOLOGICALLY nested separate install whose
-    own home equals ``<src>/data`` — advisory-class (registry rows only,
-    never store data; the live probe re-judges) and accepted as the
-    price of covering the historical flat spelling.
-    plain home AND the canonical ``<home>/data`` store dir (a flat
-    pre-2.1 source records its rows against the home root, a migrated
-    6.0 home under ``<home>/data``); matching only one spelling leaves
-    the other's rows behind after a move.
+    round 4 (Security F-W4-SEC-1): both historical row spellings match
+    when the retirement targets the FLAT root — the plain home AND the
+    canonical ``<home>/data`` store dir (a flat pre-2.1 source records
+    its rows against the home root, a migrated 6.0 home under
+    ``<home>/data``); matching only one spelling leaves the other's rows
+    behind after a move.
+
+    Accepted residual (cascade round 5, Design): the matching is
+    DIRECTION-dependent — a caller targeting the canonical
+    ``<home>/data`` matches canonical rows and also a PATHOLOGICALLY
+    nested separate install whose own home equals ``<src>/data``
+    (advisory-class: registry rows only, never store data; the live
+    probe re-judges); a caller targeting the flat root does NOT match a
+    canonical-spelling row. Both sides are pinned in
+    ``tests/test_instance_registry.py`` (TestForgetHomeRows).
 
     ADVISORY by contract (same as :func:`refresh_claim_instance_id`):
     returns the joined problem lines or ``None``; no row for the home is

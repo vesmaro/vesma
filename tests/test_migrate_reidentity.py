@@ -675,7 +675,7 @@ def test_system_target_retires_the_source_registry_rows(
 def test_system_target_retires_flat_source_rows_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _hermetic_system_registry: Path
 ) -> None:
-    """Quality (cascade wave 5): the SYSTEM leg wires the same shape-aware
+    """Quality (cascade round 5): the SYSTEM leg wires the same shape-aware
     retirement — a flat source's rows (recorded against the home ROOT by
     a plain-user source install) are retired by the system leg as well.
     A regression to a hardcoded ``<home>/data`` retirement path leaves
