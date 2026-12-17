@@ -27,6 +27,7 @@ from vesma.service.instance_registry import (
     InstanceClaim,
     InstanceEntry,
     RegistryClaimError,
+    _claim_from_json,
     claim,
     find_conflicts,
     forget_home_rows,
@@ -1145,7 +1146,8 @@ class TestForgetHomeRows:
         AND the profile — cascade round 10, Design/QA/Docs: a flipped
         profile must not pass silently; cascade round 11, Security/
         Quality: profile-scope TRANSPOSITIONS are pinned separately on
-        the parser (test_claim_profile_scope_distinct_fields). The
+        the parser
+        (``TestClaimProfileScopeDistinctFields.test_parser_keeps_profile_and_scope_distinct``). The
         keep-filter preserves survivor rows as their original dicts,
         never rewriting them; the fixtures' remaining fields — endpoint,
         ports, unit, updated_at — are unasserted."""
@@ -1182,6 +1184,47 @@ class TestForgetHomeRows:
             "the two-legs-down nested ENTRY must survive a flat-root retirement "
             "(the matcher reaches exactly one /data leg — ADR-0058 residual)"
         )
+
+    def test_claim_write_side_keeps_profile_and_scope_distinct(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        """Design (cascade round 12): the WRITE side mirrors the read pin —
+        a contract-legal claim with distinct fields (profile≠scope)
+        round-trips into the system registry under BOTH keys, not
+        silently rewritten to the coincidence spelling."""
+        assert (
+            claim(
+                InstanceClaim(
+                    instance_id="wrt0001",
+                    profile="user",
+                    home="/srv/system-store",
+                    ports=(8787,),
+                    unit="vesma.service",
+                    scope="system",
+                    updated_at="2026-12-18T00:00:00+00:00",
+                )
+            )
+            is None
+        )
+        surviving = [
+            (row.profile, row.scope) for row in load_claims().claims if row.instance_id == "wrt0001"
+        ]
+        assert surviving == [("user", "system")]
+        raw_row = json.loads(_hermetic_system_registry.read_text(encoding="utf-8"))
+        claim_rows = [
+            raw for raw in raw_row.get(CLAIMS_KEY, []) if raw.get("instance_id") == "wrt0001"
+        ]
+        assert claim_rows == [
+            {
+                "instance_id": "wrt0001",
+                "profile": "user",
+                "home": "/srv/system-store",
+                "ports": [8787],
+                "unit": "vesma.service",
+                "scope": "system",
+                "updated_at": "2026-12-18T00:00:00+00:00",
+            }
+        ]
 
     def test_no_row_is_the_normal_case(self, _hermetic_system_registry: Path) -> None:
         assert forget_home_rows(home="/never/recorded") is None
@@ -1420,8 +1463,6 @@ class TestClaimProfileScopeDistinctFields:
     parser contract is pinned directly on ``_claim_from_json``."""
 
     def test_parser_keeps_profile_and_scope_distinct(self) -> None:
-        from vesma.service.instance_registry import _claim_from_json
-
         raw = {
             "instance_id": "dstn111",
             "profile": "user",
