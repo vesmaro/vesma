@@ -26,6 +26,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
+import subprocess  # nosec B404 - subprocess needed for systemctl with fixed argv
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +35,7 @@ from typing import Annotated, Any, NoReturn, TypeVar
 
 import typer
 from rich.console import Console
+from rich.table import Table
 from rich.text import Text
 
 from vesma.service import layout
@@ -50,6 +53,7 @@ from vesma.service.errors import ManifestError
 from vesma.service.home_lock import WriterLockBusyError, writer_lock
 from vesma.service.install import InstallError, UninstallResult, install, uninstall
 from vesma.service.instance_registry import (
+    InstanceClaim,
     forget_profile_instance,
     record_user_profile_instance,
 )
@@ -326,16 +330,233 @@ def status(
     socket: Annotated[
         Path | None, typer.Option("--socket", help="Control socket override (tests).")
     ] = None,
+    all_: Annotated[
+        bool,
+        typer.Option(
+            "--all",
+            help=(
+                "Machine-wide layered discovery (ADR-0058 §6): registry claims → "
+                "systemd unit scan → hello-probe, with explicit discrepancies."
+            ),
+        ),
+    ] = False,
+    deep: Annotated[
+        bool,
+        typer.Option(
+            "--deep",
+            help=(
+                "With --all: also probe the config-declared default ports (api, "
+                "mesh.tcp, mcp.front) for live holders outside the registry."
+            ),
+        ),
+    ] = False,
 ) -> None:
-    """Show the component state tree (or one component).
+    """Show the component state tree (or one component), or — with --all —
+    every vesma instance on the machine.
 
-    Prints the live state (running/stopped/failed plus PID and uptime where
-    available) as JSON for every installed component, or only the one named
-    as the argument. Requires the supervisor to be up (`vesma service run`);
-    exits 1 with a hint when the control socket does not answer.
+    Default form: the live state (running/stopped/failed plus PID and uptime
+    where available) as JSON for every installed component, or only the one
+    named as the argument. Requires the supervisor to be up (`vesma service
+    run`); exits 1 with a hint when the control socket does not answer.
+
+    `--all` needs no supervisor: it merges the instance registries, scans
+    `vesma*` systemd units (user and system; an unavailable systemctl is an
+    honest `n/a`, not a failure) and hello-probes each claimed endpoint
+    (loopback, ≤3 s), printing layer discrepancies explicitly. Port-scan
+    beyond the claimed/config-declared ports is NOT done — that is `--deep`'s
+    job. The output carries no secrets (ids, ports, paths, unit names only).
     """
+    if all_:
+        if component is not None:
+            _fail(
+                "--all discovers every instance machine-wide; a component name is a "
+                "control-socket question — pass either --all or a component, not both"
+            )
+        if socket is not None:
+            _fail("--all does not use the control socket — pass either --all or --socket")
+        _status_all(deep=deep)
+        return
     result = _with_client(socket, lambda client: client.status(component))
     console.print_json(json.dumps(result))
+
+
+# ── status --all: machine-wide layered discovery (ADR-0058 §6) ─────────
+
+
+def _scan_units() -> tuple[list[tuple[str, str]], str | None]:
+    """Layer 2 — the systemd unit scan: every ``vesma*`` unit file, user
+    AND system scope. Honest ``n/a``: a missing systemctl, a failing
+    scope or a timeout yields a problem line, never a crash. Returns
+    deduplicated ``(unit name, state)`` pairs."""
+    systemctl = shutil.which("systemctl")
+    if systemctl is None:
+        return [], "unit scan: n/a (systemctl not found — no systemd on this machine)"
+    units: list[tuple[str, str]] = []
+    problems: list[str] = []
+    for scope_flag, scope_name in (("--user", "user"), ("--system", "system")):
+        try:
+            result = subprocess.run(  # nosec B603 - fixed argv, no shell
+                [systemctl, scope_flag, "list-unit-files", "vesma*", "--no-legend", "--plain"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            problems.append(f"unit scan ({scope_name}): n/a ({type(exc).__name__})")
+            continue
+        if result.returncode != 0:
+            # A silent systemctl failure (no stderr, no stdout — e.g. a
+            # container without a running systemd) still names its exit
+            # code; a diagnosis line must never end in a bare colon.
+            detail = (
+                result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+            )[:200]
+            problems.append(f"unit scan ({scope_name}): n/a (systemctl failed: {detail})")
+            continue
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if not parts or not parts[0].startswith("vesma"):
+                continue
+            units.append((parts[0], parts[1] if len(parts) > 1 else "?"))
+    deduped: list[tuple[str, str]] = []
+    for pair in units:
+        if pair not in deduped:
+            deduped.append(pair)
+    return deduped, ("; ".join(problems) if problems else None)
+
+
+def _deep_sweep_lines(claims: tuple[InstanceClaim, ...]) -> list[str]:
+    """``--deep`` layer: probe the config-declared external ports (api,
+    mesh.tcp, mcp.front) that NO claim covers; anything answering there
+    is an uncoordinated holder — the exact incident class of
+    2026-12-17. An unreadable config degrades to an ``n/a`` line."""
+    from pydantic import ValidationError
+
+    from vesma.config import Settings
+
+    try:
+        settings = Settings()
+        candidates = sorted(
+            {
+                int(settings.api.port),
+                int(settings.mesh.tcp.port),
+                int(settings.mcp.front.port),
+            }
+        )
+    except (ValidationError, ValueError, OSError) as exc:
+        return [f"deep sweep: n/a (config unreadable: {type(exc).__name__})"]
+    claimed = {p for row in claims for p in row.ports}
+    from vesma.service import instance as instance_mod
+    from vesma.service import instance_registry as registry
+
+    lines: list[str] = []
+    for port in candidates:
+        if port <= 0 or port in claimed:
+            continue
+        # Module-qualified calls: tests patch the registry module's probe
+        # seams, and these must route through it (no stale import bindings).
+        if not registry.port_listening(registry.PROBE_HOST, port):
+            continue
+        holder = instance_mod._identify_http_holder(registry.PROBE_HOST, port)
+        who = f"answers as {holder}" if holder else "does not identify itself"
+        lines.append(f"live endpoint outside the registry: port {port} {who}")
+    return lines
+
+
+def _status_all(*, deep: bool) -> None:
+    """Layered machine-wide discovery (ADR-0058 §6): the registry claims
+    set the ORDER of display, the unit scan reconciles with systemd, the
+    hello-probe verifies liveness and identity. Discrepancies print
+    explicitly; the output carries no secrets (ids, ports, paths, unit
+    names only). Diagnostic command — findings keep exit code 0; the
+    loud-refusal class lives in the install/serve paths."""
+    from vesma.service import instance_registry as registry
+
+    # Module-qualified calls (test seams): status --all is READ-ONLY —
+    # the judge's stale-mark sanitization belongs to find_conflicts, not
+    # to a diagnostic.
+    state = registry.load_claims()
+    for problem in state.problems:
+        console.print("[yellow]![/yellow]", Text(problem))
+    claims = (*state.claims, *state.stale_claims)
+    probes = {row: registry.probe_claim(row) for row in claims}
+    stale_keys = {(row.scope, row.home) for row in state.stale_claims}
+
+    table = Table(title="vesma instances (service status --all)")
+    table.add_column("instance-id")
+    table.add_column("scope")
+    table.add_column("profile")
+    table.add_column("ports")
+    table.add_column("home")
+    table.add_column("unit")
+    table.add_column("liveness")
+    for row, evidence in probes.items():
+        holder = evidence.live_holder_id
+        if holder is not None and holder == row.instance_id:
+            liveness = f"live ({holder})"
+        elif holder is not None:
+            liveness = f"FOREIGN holder ({holder})"
+        elif evidence.listening_ports:
+            held = ", ".join(str(p) for p in evidence.listening_ports)
+            liveness = f"occupied, unidentified ({held})"
+        elif (row.scope, row.home) in stale_keys:
+            liveness = "silent (stale claim)"
+        else:
+            liveness = "silent"
+        table.add_row(
+            Text(row.instance_id or "(unminted)"),
+            Text(row.scope),
+            Text(row.profile),
+            Text(", ".join(str(p) for p in row.ports) or "-"),
+            Text(row.home),
+            Text(row.unit or "-"),
+            Text(liveness),
+        )
+    console.print(table)
+    if not claims:
+        console.print(
+            "registry: no instance claims recorded — nothing installed here, or "
+            "the registries are unreadable (see the '!' lines above)"
+        )
+
+    units, unit_problem = _scan_units()
+    if unit_problem is not None:
+        console.print(Text(unit_problem))
+    elif not units:
+        console.print("unit scan: no vesma* units found")
+    else:
+        rendered = ", ".join(f"{name} ({state_})" for name, state_ in units)
+        console.print(f"unit scan: {len(units)} vesma* unit(s): {rendered}")
+
+    lines: list[str] = []
+    claimed_units = {row.unit for row in claims if row.unit}
+    for name, unit_state in units:
+        if name not in claimed_units:
+            lines.append(f"unit without a registry claim: {name} ({unit_state})")
+    for row, evidence in probes.items():
+        if evidence.live_holder_id is None and not evidence.listening_ports:
+            ports = ", ".join(str(p) for p in row.ports) or "-"
+            lines.append(
+                f"registry claim without a live endpoint: {row.instance_id or '(unminted)'} "
+                f"({row.home}, ports {ports})"
+            )
+        elif evidence.live_holder_id is not None and evidence.live_holder_id != row.instance_id:
+            lines.append(
+                f"endpoint holds a foreign instance-id: {row.home} claims "
+                f"{row.instance_id or '(unminted)'} but the endpoint answers as "
+                f"{evidence.live_holder_id}"
+            )
+    if deep:
+        lines.extend(_deep_sweep_lines(claims))
+
+    console.print()
+    if lines:
+        console.print("[bold]Discrepancies:[/bold]")
+        for line in lines:
+            console.print(Text(f"- {line}"))
+    else:
+        console.print("no discrepancies: registry, units and live endpoints agree")
 
 
 @service_app.command("health")
