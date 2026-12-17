@@ -3405,11 +3405,14 @@ def _run_user_migration(plan: MigrationPlan) -> MigrationReport:
         # the store under <home>/data — the key the rows were written
         # with). Fix round 2 (P2): the SOURCE home's rows are retired —
         # they keep the old identity and would read as a foreign holder
-        # of the ports the migrated home now serves.
+        # of the ports the migrated home now serves. Fix round 4: the
+        # retirement path is the SHAPE-AWARE layout.data_dir — a flat
+        # pre-2.1 source keeps its db at the home root (data_dir == home),
+        # not under <home>/data.
         _refresh_registry_after_rebind(
             plan.target_home / "data", applied["instance_id_rebind"], warnings
         )
-        _retire_source_registry_rows(plan.source_home / "data", warnings)
+        _retire_source_registry_rows(layout.data_dir, warnings)
     except StoreMigrationError:
         raise
     except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError) as exc:
@@ -3704,9 +3707,11 @@ def _run_system_migration(
     # Advisory — a user-side caller lacks write rights over the system
     # registry and gets the honest advisory line instead. Fix round 2
     # (P2): the source home's own rows are retired (dropped, not
-    # re-pointed — the source keeps its old id file).
+    # re-pointed — the source keeps its old id file). Fix round 4: the
+    # path is the SHAPE-AWARE layout.data_dir (flat source: data_dir is
+    # the home root, not <home>/data).
     _refresh_registry_after_rebind(data_root, applied["instance_id_rebind"], warnings)
-    _retire_source_registry_rows(plan.source_home / "data", warnings)
+    _retire_source_registry_rows(layout.data_dir, warnings)
 
     disposition = "migrated-<ts>" if config_final.name != config_target.name else "written"
     return MigrationReport(

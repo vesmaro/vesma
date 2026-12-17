@@ -913,7 +913,12 @@ def forget_home_rows(*, home: str) -> str | None:
 
     Matching is realpath-normalized (the recorded spelling may differ
     from the operator's ``--from`` — a trailing slash, ``~``, a symlink
-    leg) — the same discipline as the doctor's DR-30 home dedup.
+    leg) — the same discipline as the doctor's DR-30 home dedup. Fix
+    round 4 (Security F-W4-SEC-1): BOTH recorded spellings match — the
+    plain home AND the canonical ``<home>/data`` store dir (a flat
+    pre-2.1 source records its rows against the home root, a migrated
+    6.0 home under ``<home>/data``); matching only one spelling leaves
+    the other's rows behind after a move.
 
     ADVISORY by contract (same as :func:`refresh_claim_instance_id`):
     returns the joined problem lines or ``None``; no row for the home is
@@ -921,11 +926,15 @@ def forget_home_rows(*, home: str) -> str | None:
     are kept verbatim (the :func:`claim` rewrite discipline). Never
     raises — the mover's caller surfaces the advisory lines."""
     target = os.path.realpath(home)
+    target_data = os.path.realpath(str(Path(home) / "data"))
 
     def _matches(raw_home: object) -> bool:
-        return isinstance(raw_home, str) and (
-            raw_home == home or os.path.realpath(raw_home) == target
-        )
+        if not isinstance(raw_home, str):
+            return False
+        if raw_home == home:
+            return True
+        resolved = os.path.realpath(raw_home)
+        return resolved in (target, target_data)
 
     problems: list[str] = []
     dropped = 0
