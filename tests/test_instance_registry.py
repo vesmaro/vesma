@@ -753,3 +753,39 @@ class TestScopeFileOfOrigin:
         merged = load_claims()
         assert [(row.scope, row.home) for row in merged.claims] == [("system", str(system_root))]
         assert merged.problems == ()
+
+
+class TestForeignScopeField:
+    def test_claim_row_with_foreign_scope_field_is_unparsable(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        """A row claiming scope='system' while sitting in the USER file is
+        never displayed as a system claim (scope = file of origin); it is
+        an honest problem line instead — the Security P3 display-lie fix."""
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [],
+                    CLAIMS_KEY: [
+                        {
+                            "instance_id": "intruder",
+                            "profile": "system",
+                            "home": "/var/lib/vesma",
+                            "ports": [8787],
+                            "unit": "vesma.service",
+                            "scope": "system",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        merged = load_claims()
+        assert merged.claims == ()
+        assert any("foreign scope field" in p for p in merged.problems)
+        # the user-scope judge never sees it either
+        assert iter_claims() == []

@@ -622,7 +622,15 @@ def load_claims() -> ClaimsState:
     the same (scope, home); the system file is read LAST so an explicit
     system claim wins over a same-key derived row. A scope registry
     that is missing contributes nothing (normal); an unreadable one
-    contributes its problem line and no rows (advisory)."""
+    contributes its problem line and no rows (advisory).
+
+    Scope follows the FILE OF ORIGIN (fix wave, ADR-0058 §3): a row
+    sitting in a scope's registry is that scope's row — a row whose
+    embedded scope field names the OTHER scope (or a wave-0 row whose
+    profile does) is honest drift: a problem line, and never a claim.
+    The writers (:func:`claim`, :func:`record_instance`) always place a
+    row in its own scope's file; the field check is the read-side
+    defense against hand edits and legacy rows."""
     live: dict[tuple[str, str], InstanceClaim] = {}
     stale: dict[tuple[str, str], InstanceClaim] = {}
     problems: list[str] = []
@@ -655,6 +663,18 @@ def load_claims() -> ClaimsState:
                 parsed = _claim_from_json(raw)
                 if parsed is None:
                     problems.append(f"instance registry carries an unparsable claim row ({path})")
+                    continue
+                if parsed.scope != scope:
+                    # Fix wave (ADR-0058 §3): the scope of a claim is the
+                    # FILE it lies in — a row carrying the other scope's
+                    # field is unparsable, never a displayed claim (the
+                    # file-of-origin rule beats the row's self-declared
+                    # scope: display-truth over embedded data).
+                    problems.append(
+                        f"instance registry carries a claim row with a foreign "
+                        f"scope field ({parsed.scope!r} row in the {scope!r} "
+                        f"registry, {path}) — treated as unparsable"
+                    )
                     continue
                 target = stale if isinstance(raw, dict) and raw.get(STALE_KEY) else live
                 target[parsed.scope, parsed.home] = parsed
