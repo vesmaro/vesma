@@ -345,7 +345,8 @@ async def _amain(
         raise
     except KeyboardInterrupt:
         raise
-    except BaseException as exc:  # the loud-death boundary itself (anyio wraps failures in ExceptionGroup)
+    # the loud-death boundary itself (anyio wraps failures in ExceptionGroup)
+    except BaseException as exc:
         _die_loud(upstream, evidence, f"{type(exc).__name__}: {exc}")
     finally:
         await client.aclose()
