@@ -1141,18 +1141,20 @@ class TestForgetHomeRows:
         round-7 review): the extension is DOWNWARD only — a canonical
         caller must not retire or alter a row recorded under the plain
         home spelling. The hermetic registry holds exactly that one row,
-        so exact equality pins the survivor count and its identity
-        fields (the keep-filter preserves survivor rows as their
-        original dicts, never rewriting them; the fixtures' remaining
-        fields — endpoint, ports, unit, updated_at — are unasserted)."""
+        so exact equality pins the survivor count, its identity fields
+        AND the profile (cascade round 10, Design/QA/Docs: a flipped
+        profile must not pass silently) — the keep-filter preserves
+        survivor rows as their original dicts, never rewriting them; the
+        fixtures' remaining fields — endpoint, ports, unit, updated_at —
+        are unasserted)."""
         claim(_claim(scope="user", home="/srv/store", instance_id="plain001"))
         assert record_instance(_entry(profile="user", home="/srv/store")) is None
         assert forget_home_rows(home="/srv/store/data") is None
-        assert [(c.scope, c.home, c.instance_id) for c in load_claims().claims] == [
-            ("user", "/srv/store", "plain001")  # the claim fixture carries the id
+        assert [(c.profile, c.scope, c.home, c.instance_id) for c in load_claims().claims] == [
+            ("user", "user", "/srv/store", "plain001")  # the claim fixture carries the id
         ]
-        assert [(e.home, e.instance_id) for e in load_registry().entries] == [
-            ("/srv/store", None)  # the _entry() fixture records an unminted id
+        assert [(e.profile, e.home, e.instance_id) for e in load_registry().entries] == [
+            ("user", "/srv/store", None)  # the _entry() fixture records an unminted id
         ]
 
     def test_flat_caller_leaves_a_two_legs_down_nested_row_alive(
