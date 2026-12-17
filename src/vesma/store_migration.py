@@ -3311,6 +3311,37 @@ def _refresh_registry_after_rebind(
         )
 
 
+def _retire_source_registry_rows(
+    source_data_dir: Path, rebind: IdentityRebind, warnings: list[str]
+) -> None:
+    """Retire the SOURCE home's registry rows after the move (ADR-0058
+    fix round 2, the P2 half of the migrate loop): rows recorded for the
+    source (claims + wave-0, both scopes) keep the OLD identity — the
+    same «foreign instance-id» noise class as the destination half above,
+    this time against a home that will be retired. The rows are DROPPED,
+    not re-pointed: the source still carries its old id file (the mover
+    never re-identifies the source), so a refresh would make the row lie.
+    ADVISORY: problems and the no-row normal case ride the warnings,
+    never the exit code."""
+    try:
+        from vesma.service.instance_registry import forget_home_rows
+
+        problem = forget_home_rows(home=str(source_data_dir))
+    except Exception as exc:
+        warnings.append(
+            f"source registry-row retirement failed advisorially "
+            f"({type(exc).__name__}: {exc}) — the retired source's rows, if "
+            "any, self-sanitize through the live-probe judge"
+        )
+        return
+    if problem is not None:
+        warnings.append(
+            f"source registry-row retirement advisorial: {problem} — the "
+            "retired source's rows, if any, self-sanitize through the "
+            "live-probe judge"
+        )
+
+
 def _run_user_migration(plan: MigrationPlan) -> MigrationReport:
     """The B3 5.x → 6.0 namespace move (explicit ``--to`` path)."""
     warnings = list(plan.quiesce_warnings)
@@ -3374,10 +3405,13 @@ def _run_user_migration(plan: MigrationPlan) -> MigrationReport:
         # ADR-0058 fix-12: the published home's registry rows re-point at
         # the fresh identity (advisory; the canonical home shape carries
         # the store under <home>/data — the key the rows were written
-        # with).
+        # with). Fix round 2 (P2): the SOURCE home's rows are retired —
+        # they keep the old identity and would read as a foreign holder
+        # of the ports the migrated home now serves.
         _refresh_registry_after_rebind(
             plan.target_home / "data", applied["instance_id_rebind"], warnings
         )
+        _retire_source_registry_rows(layout.data_dir, applied["instance_id_rebind"], warnings)
     except StoreMigrationError:
         raise
     except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError) as exc:
@@ -3670,8 +3704,11 @@ def _run_system_migration(
     # freshly minted identity (the incident class: the duplicated PROD id
     # made status --all report a foreign holder for the LEGAL migration).
     # Advisory — a user-side caller lacks write rights over the system
-    # registry and gets the honest advisory line instead.
+    # registry and gets the honest advisory line instead. Fix round 2
+    # (P2): the source home's own rows are retired (dropped, not
+    # re-pointed — the source keeps its old id file).
     _refresh_registry_after_rebind(data_root, applied["instance_id_rebind"], warnings)
+    _retire_source_registry_rows(layout.data_dir, applied["instance_id_rebind"], warnings)
 
     disposition = "migrated-<ts>" if config_final.name != config_target.name else "written"
     return MigrationReport(

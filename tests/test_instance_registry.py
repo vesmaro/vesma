@@ -29,6 +29,7 @@ from vesma.service.instance_registry import (
     RegistryClaimError,
     claim,
     find_conflicts,
+    forget_home_rows,
     forget_instance,
     forget_profile_instance,
     from_json_mapping,
@@ -917,6 +918,90 @@ class TestRefreshClaimInstanceId:
         path.write_text("{ not json", encoding="utf-8")
         problem = refresh_claim_instance_id(home="/h1", instance_id="fresh9")
         assert problem is not None and "unreadable" in problem
+
+
+# ── ADR-0058 fix round 2 (P2): the migrate SOURCE rows are retired ────
+
+
+class TestForgetHomeRows:
+    def test_drops_claim_and_wave0_rows_in_both_scopes_only_for_the_home(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        claim(_claim(scope="user", home="/moved/home", instance_id="oldone1"))
+        claim(
+            _claim(scope="system", home="/moved/home", instance_id="sysold1", unit="vesma.service")
+        )
+        assert record_instance(_entry(profile="user", home="/moved/home")) is None
+        # neighbors that must survive
+        claim(_claim(scope="user", home="/other/home", instance_id="keep001"))
+        assert record_instance(_entry(profile="user", home="/other/home")) is None
+
+        problem = forget_home_rows(home="/moved/home")
+        assert problem is None
+        merged = load_claims()
+        assert [(row.scope, row.home) for row in merged.claims] == [("user", "/other/home")]
+        assert merged.problems == ()
+        wave0 = [e for e in load_registry().entries if e.home == "/moved/home"]
+        assert wave0 == []
+        assert [e.home for e in load_registry().entries] == ["/other/home"]
+
+    def test_realpath_normalized_matching(self, _hermetic_system_registry: Path) -> None:
+        """The operator's ``--from`` spelling may differ from the recorded
+        row (trailing slash, a redundant ``.`` leg) — the same physical
+        home must match (the DR-30 realpath discipline)."""
+        claim(_claim(scope="user", home="/srv/store", instance_id="oldone1"))
+        assert forget_home_rows(home="/srv/store/") is None
+        assert load_claims().claims == ()
+
+    def test_no_row_is_the_normal_case(self, _hermetic_system_registry: Path) -> None:
+        assert forget_home_rows(home="/never/recorded") is None
+
+    def test_unreadable_registry_reports_not_raises(self, _hermetic_system_registry: Path) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text("{ not json", encoding="utf-8")
+        problem = forget_home_rows(home="/h1")
+        assert problem is not None and "unreadable" in problem
+
+    def test_unparsable_neighbor_row_is_kept_verbatim(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps({"version": 1, "instances": [], CLAIMS_KEY: [{"nope": 1}]}),
+            encoding="utf-8",
+        )
+        claim(_claim(scope="user", home="/gone/home", instance_id="oldone1"))
+        assert forget_home_rows(home="/gone/home") is None
+        rows = json.loads(path.read_text(encoding="utf-8"))[CLAIMS_KEY]
+        assert rows == [{"nope": 1}]
+
+    def test_rewrite_preserves_the_file_owner(
+        self,
+        _hermetic_system_registry: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The ownership-preservation pin (wiring level): when the writer's
+        effective uid DIFFERS from the registry file's owner, the rewrite
+        must hand the file back (os.chown with the pre-replace owner) —
+        a root-run advisory writer must never silently take the owner's
+        file away."""
+        import os
+
+        import vesma.service.instance_registry as reg
+
+        claim(_claim(scope="user", home="/gone/home", instance_id="oldone1"))
+        path = registry_path()
+        owner = path.stat()
+        real_uid, real_gid = owner.st_uid, owner.st_gid
+        chown_calls: list[tuple[str, int, int]] = []
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(
+            reg.os, "chown", lambda p, uid, gid: chown_calls.append((str(p), uid, gid))
+        )
+        assert forget_home_rows(home="/gone/home") is None
+        assert [(uid, gid) for _p, uid, gid in chown_calls] == [(real_uid, real_gid)]
 
 
 # ── ADR-0058 fix-13: the QA pins (busy fixture + mirror privilege) ────

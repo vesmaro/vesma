@@ -874,6 +874,79 @@ def refresh_claim_instance_id(*, home: str, instance_id: str) -> str | None:
     return "; ".join(problems) or None
 
 
+def forget_home_rows(*, home: str) -> str | None:
+    """Drop EVERY row recorded for ``home`` — claim rows AND wave-0
+    ``instances`` rows, in BOTH scope registries (ADR-0058 fix round 2,
+    the migrate-source retirement: after a move the SOURCE home's rows
+    keep the OLD identity, and ``vesma service status --all`` would
+    compare them against the ports the MIGRATED home now serves —
+    a false «foreign instance-id» verdict forever). The rows are dropped,
+    not re-pointed: the source home still carries its OLD id file (the
+    mover never re-identifies the source), so a refresh would make the
+    row lie about a home that never got the new identity.
+
+    Matching is realpath-normalized (the recorded spelling may differ
+    from the operator's ``--from`` — a trailing slash, ``~``, a symlink
+    leg) — the same discipline as the doctor's DR-30 home dedup.
+
+    ADVISORY by contract (same as :func:`refresh_claim_instance_id`):
+    returns the joined problem lines or ``None``; no row for the home is
+    the normal case and contributes nothing. Unparsable neighbor rows
+    are kept verbatim (the :func:`claim` rewrite discipline). Never
+    raises — the mover's caller surfaces the advisory lines."""
+    target = os.path.realpath(home)
+
+    def _matches(raw_home: object) -> bool:
+        return isinstance(raw_home, str) and (
+            raw_home == home or os.path.realpath(raw_home) == target
+        )
+
+    problems: list[str] = []
+    dropped = 0
+    for scope in CLAIM_SCOPES:
+        path = _scope_registry_path(scope)
+        doc, problem = _read_claim_doc(path)
+        if problem is not None:
+            problems.append(problem)
+            continue
+        changed = False
+        claims_raw = doc.get(CLAIMS_KEY)
+        if isinstance(claims_raw, list):
+            keep = [
+                raw
+                for raw in claims_raw
+                if not (isinstance(raw, dict) and _matches(raw.get("home")))
+            ]
+            if len(keep) != len(claims_raw):
+                doc[CLAIMS_KEY] = keep
+                dropped += len(claims_raw) - len(keep)
+                changed = True
+        entries_raw = doc.get("instances")
+        if isinstance(entries_raw, list):
+            keep = [
+                raw
+                for raw in entries_raw
+                if not (isinstance(raw, dict) and _matches(raw.get("home")))
+            ]
+            if len(keep) != len(entries_raw):
+                doc["instances"] = keep
+                dropped += len(entries_raw) - len(keep)
+                changed = True
+        if not changed:
+            continue
+        file_mode, parent_mode = _scope_modes(scope)
+        problem = _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
+        if problem is not None:
+            problems.append(problem)
+    if dropped:
+        logger.info(
+            "source-home rows retired after re-identity: home=%s dropped=%s",
+            home,
+            dropped,
+        )
+    return "; ".join(problems) or None
+
+
 def forget_claim(*, scope: str, home: str) -> str | None:
     """Drop one claim row (the claim-keyed counterpart of
     :func:`forget_instance`, for uninstall flows). Advisory: returns the
@@ -1138,9 +1211,25 @@ def _write_doc(
 ) -> str | None:
     """Atomic doc write: tmp + fsync + replace, then the target mode
     (the tmp file lands 0600 from mkstemp; the window before chmod is
-    the STRICTER mode, never wider)."""
+    the STRICTER mode, never wider).
+
+    Ownership preservation (fix round 2, ADR-0058): a rewrite must never
+    silently change WHO owns the registry. The replace swaps the file for
+    a tmp owned by the effective uid — when an ADVISORY writer runs
+    across the privilege boundary (a root-run migrate retiring rows in a
+    USER-scope registry is the realistic case), the file would silently
+    become root-owned and the owner's own next claim write would fail
+    loud through no fault of theirs. The pre-replace owner (uid+gid,
+    when stat succeeds) is therefore restored on the replaced file; a
+    restore failure joins the returned problem line (advisory — never a
+    raw raise)."""
     payload = json.dumps(doc, indent=2, sort_keys=True)
     try:
+        try:
+            owner = path.stat()
+            owner_uid, owner_gid = owner.st_uid, owner.st_gid
+        except OSError:
+            owner_uid, owner_gid = None, None
         path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(path.parent, parent_mode)
         fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".instances-", suffix=".tmp")
@@ -1151,6 +1240,18 @@ def _write_doc(
                 os.fsync(handle.fileno())
             os.replace(tmp_name, path)
             os.chmod(path, file_mode)
+            if owner_uid is not None and (owner_uid != os.geteuid()):
+                # The replace made the file ours; give it back to whoever
+                # owned it (root can always; a non-root restorer of a
+                # foreign-owned file gets the advisory problem below).
+                try:
+                    os.chown(path, owner_uid, owner_gid if owner_gid is not None else -1)
+                except OSError as exc:
+                    return (
+                        f"instance registry rewrite could not restore the previous "
+                        f"owner of {path} (uid {owner_uid}): {exc} — the owner may "
+                        "lose write access to their own registry"
+                    )
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
@@ -1179,6 +1280,7 @@ __all__ = [
     "claim",
     "find_conflicts",
     "forget_claim",
+    "forget_home_rows",
     "forget_instance",
     "forget_profile_instance",
     "from_json_mapping",
