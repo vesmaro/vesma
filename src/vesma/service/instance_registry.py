@@ -749,11 +749,20 @@ def claim(entry: InstanceClaim) -> None:
         raise RegistryClaimError(f"{problem} — refusing to claim over a registry we only half-read")
     stale_keys: set[tuple[str, str]] = set()
     keep: list[InstanceClaim] = []
+    unparsable: list[object] = []
     claims_raw = doc.get(CLAIMS_KEY)
     if isinstance(claims_raw, list):
         for raw in claims_raw:
             parsed = _claim_from_json(raw)
             if parsed is None:
+                # Fix wave (ADR-0058 §3): a row this rewrite cannot parse
+                # is KEPT VERBATIM — never laundered out of existence by
+                # the upsert — and surfaces as a logged problem line (a
+                # silent data loss would read as "the row was never
+                # there"). Unparsable rows sort last, after the parsed
+                # ones (they carry no usable scope/home keys).
+                unparsable.append(raw)
+                logger.warning("claim rewrite kept an unparsable row verbatim (%s): %r", path, raw)
                 continue
             if (parsed.scope, parsed.home) == (entry.scope, entry.home):
                 continue  # replaced by the fresh claim below
@@ -761,10 +770,12 @@ def claim(entry: InstanceClaim) -> None:
             if isinstance(raw, dict) and raw.get(STALE_KEY):
                 stale_keys.add((parsed.scope, parsed.home))
     fresh = dataclasses.replace(entry, updated_at=entry.updated_at or _now_iso())
-    rows = [_claim_to_json(item, stale=(item.scope, item.home) in stale_keys) for item in keep]
-    rows.append(_claim_to_json(fresh, stale=False))
-    rows.sort(key=lambda row: (row["scope"], row["home"]))
-    doc[CLAIMS_KEY] = rows
+    parsed_rows = [
+        _claim_to_json(item, stale=(item.scope, item.home) in stale_keys) for item in keep
+    ]
+    parsed_rows.append(_claim_to_json(fresh, stale=False))
+    parsed_rows.sort(key=lambda row: (row["scope"], row["home"]))
+    doc[CLAIMS_KEY] = [*parsed_rows, *unparsable]
     file_mode, parent_mode = _scope_modes(entry.scope)
     failure = _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
     if failure is not None:

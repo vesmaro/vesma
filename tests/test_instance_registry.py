@@ -854,3 +854,30 @@ class TestWave0PortsDiscipline:
         merged = load_claims()
         assert merged.claims == ()
         assert any("unparsable claim row" in p for p in merged.problems)
+
+
+class TestClaimRewriteKeepsUnparsable:
+    """Fix-8: a claim() rewrite must never launder an unparsable row out
+    of existence — the raw row is kept verbatim + a problem line."""
+
+    def test_upsert_preserves_the_unparsable_neighbor(
+        self, _hermetic_system_registry: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps({"version": 1, "instances": [], CLAIMS_KEY: [{"nope": 1}, 42]}),
+            encoding="utf-8",
+        )
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="vesma.service.instance_registry"):
+            claim(_claim(instance_id="fresh1"))
+        rows = json.loads(path.read_text(encoding="utf-8"))[CLAIMS_KEY]
+        kept = [row for row in rows if isinstance(row, dict) and row.get("nope") == 1]
+        assert kept == [{"nope": 1}]  # raw dict preserved verbatim
+        assert 42 in rows  # raw scalar preserved verbatim
+        assert [
+            row["instance_id"] for row in rows if isinstance(row, dict) and "instance_id" in row
+        ]
+        assert any("unparsable row" in rec.message for rec in caplog.records)
