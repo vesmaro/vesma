@@ -93,7 +93,7 @@ class PortSurface:
         answered on loopback (the canonical deployment — both profiles
         bind loopback by default)."""
         host = self.host.strip()
-        if host in ("", "0.0.0.0", "::", "*"):
+        if host in ("", "0.0.0.0", "::", "*"):  # nosec B104 - sentinel comparison for the occupancy probe, never a bind
             return "127.0.0.1"
         return host
 

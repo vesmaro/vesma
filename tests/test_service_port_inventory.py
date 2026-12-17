@@ -148,9 +148,21 @@ class TestInventoryComposition:
         mesh = next(s for s in surfaces if s.role == "mesh.tcp")
         assert (mesh.probe, mesh.port) == (False, 8791)
 
-    def test_wildcard_bind_probes_loopback(self) -> None:
-        surface = _surface("api", 8787, host="0.0.0.0")
-        assert surface.probe_host == "127.0.0.1"
+    @pytest.mark.parametrize(
+        ("host", "probed"),
+        [
+            ("", "127.0.0.1"),  # unset bind → wildcard default
+            ("0.0.0.0", "127.0.0.1"),  # IPv4 any
+            ("::", "127.0.0.1"),  # IPv6 any
+            ("*", "127.0.0.1"),  # shorthand any
+            ("192.168.1.10", "192.168.1.10"),  # passthrough — a real host is probed as-is
+        ],
+    )
+    def test_wildcard_bind_probes_loopback(self, host: str, probed: str) -> None:
+        # Guardrail for the nosec B104 on the sentinel comparison: every
+        # wildcard spelling probes loopback, a real host probes unchanged.
+        surface = _surface("api", 8787, host=host)
+        assert surface.probe_host == probed
         assert surface.config_key == "api.port"
 
 
