@@ -480,9 +480,7 @@ class TestPreflightSelfReinstall:
     refuses as before."""
 
     @pytest.fixture
-    def real_gate(
-        self, no_host_port_probe: Any, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def real_gate(self, no_host_port_probe: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         """Re-arm the REAL preflight_inventory (the suite-wide autouse
         stub keeps installer wiring tests off the host ports)."""
         monkeypatch.setattr(pi, "preflight_inventory", no_host_port_probe)
@@ -556,3 +554,39 @@ class TestPreflightSelfReinstall:
         )
         with pytest.raises(pi.PortInventoryError, match="occupied"):
             pi.preflight_inventory((_surface("api", 8787),))
+
+
+# ── the pure-stamp verdict discipline (ADR-0058 fix-11) ───────────────
+
+
+class TestPureStampFailClosed:
+    """The pure-stamp verdict must be deterministic (no env drift) and
+    fail-closed (a broken reference never answers 'pure')."""
+
+    def test_env_override_does_not_flip_the_verdict(
+        self, sim: Path, seams: _Seam, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = sim / "etc/vesma/config.yaml"
+        install_system()
+        assert pi.is_pure_port_stamp(config) is True
+        # the env that once shaped the Settings() anchor must not flip
+        # the verdict for the SAME bytes (the validate↔mutate TOCTOU
+        # flip class): the anchor is the code defaults now.
+        monkeypatch.setenv("VESMA_API__PORT", "9999")
+        monkeypatch.setenv("VESMA_MCP__FRONT__PORT", "8888")
+        assert pi.is_pure_port_stamp(config) is True
+
+    def test_broken_anchor_answers_false_never_crash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = tmp_path / "config.yaml"
+        pi.stamp_ports(pi.inventory_ports(_Settings()), target)
+        # force the marker onto the file (stamp of a merged config has none)
+        text = target.read_text(encoding="utf-8")
+        target.write_text(f"{pi.PORT_STAMP_MARKER}\n{text}", encoding="utf-8")
+
+        def _boom() -> Any:
+            raise ValueError("injected anchor failure")
+
+        monkeypatch.setattr(pi, "_pure_stamp_anchor", _boom)
+        assert pi.is_pure_port_stamp(target) is False  # fail-closed, no raw raise

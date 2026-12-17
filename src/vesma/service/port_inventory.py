@@ -269,13 +269,45 @@ def stamp_ports(
     return lines
 
 
+def _pure_stamp_anchor() -> tuple[PortSurface, ...]:
+    """The deterministic reference inventory of a PURE stamp: the config
+    SUB-MODELS' own field defaults (plain pydantic BaseModel
+    constructions — code constants).
+
+    Fix wave (ADR-0058 fix-11): the previous anchor constructed the full
+    ``Settings()``, which OBSERVES the environment — ``VESMA_*`` env
+    overrides and the CWD ``.env`` shaped the reference. Two uninstall
+    runs from different shells could then disagree about the SAME file,
+    and the validate↔mutate re-check (the TOCTOU gate) could flip on an
+    env change alone. Code defaults cannot drift mid-run; a pure stamp
+    is by definition what the installer writes on a DEFAULT config, so
+    the defaults are exactly the right reference."""
+    from vesma.config import ApiConfig, McpConfig, MeshConfig
+
+    class _Defaults:
+        """Duck-typed stand-in for ``Settings`` (the three sections the
+        inventory reads), built from the sub-models' field defaults."""
+
+        api = ApiConfig()
+        mcp = McpConfig()
+        mesh = MeshConfig()
+
+    return inventory_ports(_Defaults())
+
+
 def is_pure_port_stamp(path: Path) -> bool:
     """TRUE iff the config is provably installer-authored and untouched:
     the provenance marker as the first line AND the YAML body equal to
-    the DEFAULT inventory shape, byte-for-byte semantics (any operator
-    value, section or edit → False — the uninstall keeps the file under
-    the loud foreign-content refusal). Fail-closed: an unreadable,
-    unparsable or foreign-shaped file is never "pure"."""
+    the DEFAULT inventory shape (the deterministic code-defaults anchor —
+    see :func:`_pure_stamp_anchor`), byte-for-byte semantics (any
+    operator value, section or edit → False — the uninstall keeps the
+    file under the loud foreign-content refusal).
+
+    Fail-CLOSED (fix wave, ADR-0058 fix-11): an unreadable, unparsable
+    or foreign-shaped file is never "pure"; and if building the
+    reference shape itself raises (ValidationError/ValueError/
+    PortInventoryError), the verdict is False — the conservative answer
+    under the loud uninstall refusal, never a raw crash."""
     try:
         with path.open("r", encoding="utf-8") as handle:
             first_line = handle.readline()
@@ -286,9 +318,12 @@ def is_pure_port_stamp(path: Path) -> bool:
         return False
     if not isinstance(data, dict):
         return False
-    from vesma.config import Settings
+    from pydantic import ValidationError
 
-    return _stamp_shape(inventory_ports(Settings())) == data
+    try:
+        return _stamp_shape(_pure_stamp_anchor()) == data
+    except (ValidationError, ValueError, PortInventoryError):
+        return False
 
 
 def _stamp_shape(surfaces: tuple[PortSurface, ...]) -> dict[str, Any]:
