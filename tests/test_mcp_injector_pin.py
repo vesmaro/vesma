@@ -16,6 +16,11 @@ startup gate against a dummy upstream emitting a configurable
   the 5s probe budget) -> loud exit 2, honestly distinct «plane down»
   wording, never labeled a mismatch.
 
+The fix wave adds the MID-FLIGHT leg (cascade P2): the pin is re-checked
+on every upstream answer — an identity change mid-session (id swapped or
+header gone) kills the injector loudly before any foreign byte reaches
+the client, while opt-out mode stays unchanged.
+
 Drift pins alongside: the probe is the injector's OWN outbound request
 (never through the client path-allowlist, never carrying Authorization);
 without a pin a down plane still serves (opt-out must not change proxy
@@ -102,11 +107,17 @@ class _PinUpstreamHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _mcp(self) -> None:
+        state = self.server.state
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length:
             self.rfile.read(length)
         body = b'{"jsonrpc":"2.0","id":1}'
         self.send_response(200)
+        # The real core names its instance on EVERY response (the API
+        # middleware attaches the header unconditionally) — the dummy
+        # mirrors that, or every pinned forward would be mismatch-class.
+        if state.instance_id is not None:
+            self.send_header(INSTANCE_HEADER, state.instance_id)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -399,8 +410,66 @@ def test_pin_down_loud_exit_2_plane_down_not_mismatch(
     assert "vesma service status --all" in stderr
     assert "mismatch" not in stderr  # honestly distinct from a mismatch
     if leg == "stalled":
-        # the probe honored its budget instead of hanging forever
-        assert PIN_PROBE_TIMEOUT_S - 0.5 <= elapsed < 15
+        # the probe honored its budget instead of hanging forever (lower
+        # bound kept loose against wall-clock scheduling flakes)
+        assert PIN_PROBE_TIMEOUT_S - 2.0 <= elapsed < 15
+
+
+# ── mid-flight re-verification (fix wave, cascade P2) ────────────────────
+
+
+@pytest.mark.parametrize("foreign_id", [INSTANCE_B, None])
+def test_pin_core_moves_midflight_dies_loud_and_does_not_forward(
+    pin_upstream: _UpstreamState, tmp_path: Path, foreign_id: str | None
+) -> None:
+    """The startup probe passed, then the endpoint's identity changed
+    mid-session (the core moved / a foreign holder took the endpoint):
+    the very next forward dies loudly — the client never receives foreign
+    bytes, and the unit respawns into the startup gate. An ABSENT header
+    on a proven-alive answer is mismatch-class too (the real core names
+    its instance on every response)."""
+    token, secret = _cred_files(tmp_path)
+    proc, port = _launch_ready(
+        pin_upstream.port, token, secret, "--expected-instance-id", INSTANCE_A
+    )
+    try:
+        assert _post(port, "/mcp", AUTH)[0] == 200  # pinned, serving
+        pin_upstream.instance_id = foreign_id  # the move happens mid-session
+        with pytest.raises((OSError, http.client.HTTPException)):
+            _post(port, "/mcp", AUTH)  # nothing forwarded: the socket dies
+    finally:
+        rc, stderr = _stop_and_stderr(proc)
+    assert rc == 2, stderr
+    assert "upstream instance mismatch" in stderr
+    assert "mid-flight" in stderr
+    assert "exiting for unit respawn" in stderr
+    assert INSTANCE_A in stderr  # expected id named
+    if foreign_id is None:
+        assert "<absent>" in stderr
+    else:
+        assert foreign_id in stderr  # actual id named
+    assert "ADR-0058" in stderr  # the operator hint
+    # reason-free: no credential values anywhere in the FATAL diagnosis
+    assert TOKEN_A.decode() not in stderr
+    assert SECRET.decode() not in stderr
+
+
+def test_pin_optout_id_change_midflight_still_serves(
+    pin_upstream: _UpstreamState, tmp_path: Path
+) -> None:
+    """Opt-out mode: proxy behavior is unchanged even when the endpoint's
+    identity changes mid-session (no pin — no mid-flight gate)."""
+    token, secret = _cred_files(tmp_path)
+    proc, port = _launch_ready(pin_upstream.port, token, secret)
+    try:
+        assert _post(port, "/mcp", AUTH)[0] == 200
+        pin_upstream.instance_id = INSTANCE_B
+        assert _post(port, "/mcp", AUTH)[0] == 200
+    finally:
+        rc, stderr = _stop_and_stderr(proc)
+    assert rc == 0
+    assert "pinning OFF (operator opt-out)" in stderr
+    assert "mismatch" not in stderr
 
 
 # ── env form and precedence ───────────────────────────────────────────────

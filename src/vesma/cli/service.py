@@ -1136,6 +1136,17 @@ def injector_unit(
         int,
         typer.Option(help="The core's /mcp plane port (canon: 8787)."),
     ] = 8787,
+    no_instance_pin: Annotated[
+        bool,
+        typer.Option(
+            help=(
+                "Generate an UN-pinned unit — the explicit operator opt-out "
+                "(ADR-0058 §5). By default the command reads the store home's "
+                "current instance id (public service API) and stamps it, so "
+                "the injector refuses a foreign core at startup AND mid-flight."
+            )
+        ),
+    ] = False,
 ) -> None:
     """Render the systemd --user unit for the MCP token injector (ADR-0052).
 
@@ -1146,11 +1157,32 @@ def injector_unit(
     vesma-mcp-injector.service``. The rotation invariant (rotation period
     strictly below the token TTL — 2x/day cadence against 24h TTL) is a
     deployment property; see the ADR-0052 runbook section.
+
+    The unit is born PINNED (ADR-0058 §5 fix wave, cascade P1): unless
+    ``--no-instance-pin`` is passed, the store home's current instance id
+    (``vesma.data_dir`` — the identity the core serves on this machine;
+    read-only, never minted) is stamped into the unit argv — an id-less
+    home refuses the generation loud. The opt-out must stay a deliberate
+    flag, never an implicit default.
     """
+    from vesma.cli._manager import load_settings_or_exit
     from vesma.service.install import engine_venv
-    from vesma.service.unitgen import generate_injector_unit
+    from vesma.service.instance import read_persisted_instance_id
+    from vesma.service.unitgen import UnitGenerationError, generate_injector_unit
 
     try:
+        expected_instance_id: str | None = None
+        if not no_instance_pin:
+            store_home = load_settings_or_exit().vesma.data_dir
+            expected_instance_id = read_persisted_instance_id(store_home)
+            if expected_instance_id is None:
+                raise UnitGenerationError(
+                    "cannot pin the injector: the store home "
+                    f"{store_home} carries no instance id yet — start the "
+                    "core once (it mints the identity on first boot) or pass "
+                    "--no-instance-pin to generate an un-pinned unit "
+                    "deliberately (ADR-0058 §5)"
+                )
         console.print(
             generate_injector_unit(
                 layout.home(),
@@ -1159,6 +1191,7 @@ def injector_unit(
                 secret_file,
                 port=port,
                 upstream_port=upstream_port,
+                expected_instance_id=expected_instance_id,
             ),
             markup=False,
             highlight=False,
