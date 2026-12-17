@@ -916,7 +916,12 @@ def _resolve_system_port_surfaces(
     try:
         settings = load_settings(system_config)
         surfaces = port_inventory.inventory_ports(settings)
-        gate_lines = port_inventory.preflight_inventory(surfaces, own_instance_id=own_instance_id)
+        # Security F-2 (fix round 2): the SYSTEM leg's self-skip is
+        # corroborated by the root-written registry — a same-uid squatter
+        # can mint a matching id file, never a row in the 0750 registry.
+        gate_lines = port_inventory.preflight_inventory(
+            surfaces, own_instance_id=own_instance_id, confirm_scope="system"
+        )
         return surfaces, list(gate_lines or ())
     except port_inventory.PortInventoryError as exc:
         raise SystemInstallError(str(exc)) from exc

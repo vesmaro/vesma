@@ -42,6 +42,7 @@ from vesma.service.instance_registry import (
     record_user_profile_instance,
     refresh_claim_instance_id,
     registry_path,
+    system_registry_confirms,
     to_json_mapping,
 )
 
@@ -697,6 +698,152 @@ class TestInstallJudge:
         # stub would silently search nothing, so this pin re-arms it.
         with pytest.raises(RegistryClaimError, match="unknown conflict scope"):
             judge_install_ports([8787], scope="root")
+
+
+# ── ADR-0058 fix round 2 (Security F-2): the SYSTEM self-skip is ──────
+# ── corroborated by the root-written registry                        ──
+
+
+class TestSystemSelfSkipConfirmation:
+    """A live holder answering with the system home's id is trusted as
+    "the profile itself" ONLY when the root-written system registry
+    records the id — a same-uid squatter can mint a matching id file
+    (0644 by design), never a row in the 0750 registry. No row → NO
+    skip: the loud WARN + the normal refusal. The USER scope keeps the
+    plain id match (same-uid registry — a row there proves nothing)."""
+
+    @pytest.fixture
+    def real_judge(self, no_claim_judge_probes: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+        from vesma.service import instance_registry as reg
+
+        monkeypatch.setattr(reg, "find_conflicts", no_claim_judge_probes)
+        return no_claim_judge_probes
+
+    def test_confirmed_system_self_answer_skips(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        claim(
+            _claim(
+                scope="system",
+                home="/var/lib/vesma",
+                instance_id="sysown1",
+                ports=(8787,),
+            )
+        )
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "sysown1")
+        refusals, problems = judge_install_ports([8787], scope="system", own_instance_id="sysown1")
+        assert refusals == ()  # corroborated — the idempotent re-install
+        assert problems == ()
+
+    def test_unconfirmed_system_self_answer_refuses_with_warn(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The pin from the finding: a CONFLICT row (here: a user-scope
+        claim — both scopes are searched) whose holder answers with the
+        system home's id, but NO corroborating row in the root-written
+        system registry → refusal + loud WARN line (never a silent
+        skip)."""
+        claim(_claim(scope="user", home="/home/squatter", instance_id="squatt9", ports=(8787,)))
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "sysown1")
+        refusals, problems = judge_install_ports([8787], scope="system", own_instance_id="sysown1")
+        assert refusals != ()  # the normal refusal path
+        assert any("self-skip REFUSED" in p for p in problems)
+        assert any("sysown1" in p for p in problems)
+        assert any("no claim row" in p for p in problems)
+
+    def test_unreadable_system_registry_never_confirms(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        claim(_claim(scope="user", home="/home/squatter", instance_id="squatt9", ports=(8787,)))
+        _hermetic_system_registry.parent.mkdir(parents=True, exist_ok=True)
+        _hermetic_system_registry.write_text("{ not json", encoding="utf-8")
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "sysown1")
+        refusals, problems = judge_install_ports([8787], scope="system", own_instance_id="sysown1")
+        assert refusals != ()  # the conservative side: half-read never confirms
+        assert any("self-skip REFUSED" in p for p in problems)
+
+    def test_user_scope_keeps_the_plain_id_match(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The documented difference: the user registry is same-uid
+        writable — a claim row there proves nothing extra, so the
+        self-skip fires on the live id match alone (no confirmation)."""
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "mine123")
+        refusals, problems = judge_install_ports([8787], scope="user", own_instance_id="mine123")
+        assert refusals == ()
+        assert problems == ()
+
+    def test_confirms_accepts_claim_and_wave0_system_rows(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        assert not system_registry_confirms("sysown1")  # absent file
+        claim(_claim(scope="system", home="/var/lib/vesma", instance_id="sysown1"))
+        assert system_registry_confirms("sysown1")
+        # a wave-0 system row confirms too (the root wave-0 writer)
+        _hermetic_system_registry.parent.mkdir(parents=True, exist_ok=True)
+        _hermetic_system_registry.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [
+                        {
+                            "profile": "system",
+                            "home": "/var/lib/vesma",
+                            "endpoint": None,
+                            "unit": "vesma.service",
+                            "instance_id": "syswave0",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert system_registry_confirms("syswave0")
+
+    def test_confirms_rejects_foreign_shapes(self, _hermetic_system_registry: Path) -> None:
+        """A user-scope row (whatever file it sits in) never confirms a
+        SYSTEM identity; an unparsable claim row neither."""
+        _hermetic_system_registry.parent.mkdir(parents=True, exist_ok=True)
+        _hermetic_system_registry.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [],
+                    CLAIMS_KEY: [
+                        {
+                            "instance_id": "sysown1",
+                            "profile": "user",
+                            "home": "/home/x",
+                            "ports": [8787],
+                            "unit": "vesma.service",
+                            "scope": "user",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                        },
+                        {"nope": 1},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert not system_registry_confirms("sysown1")
+        assert not system_registry_confirms("")  # empty id never confirms
 
 
 # ── ADR-0058 §3 (fix wave): scope follows the file of origin ──────────

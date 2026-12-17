@@ -1494,3 +1494,47 @@ class TestPureStampToctouRecheck:
         # NOTHING was removed: the conffile and the recorded tree survive
         assert config.is_file()
         assert (sim / "var/lib/vesma/install-state.yaml").read_bytes() == state_before
+
+
+# ── ADR-0058 fix round 2 (Security F-2): the system leg demands ───────
+# ── registry corroboration for the preflight self-skip               ──
+
+
+class TestSystemPreflightConfirmationWiring:
+    """The SYSTEM leg's live preflight passes ``confirm_scope="system"``:
+    a holder answering with the data root's own id skips the gate only
+    when the root-written registry corroborates it (the judge half of
+    the same rule is pinned in tests/test_instance_registry.py)."""
+
+    def test_resolve_surfaces_demands_registry_confirmation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _Section:
+            def __init__(self, **kw: Any) -> None:
+                self.__dict__.update(kw)
+
+        class _Settings:
+            api = _Section(port=8787, host="127.0.0.1")
+            mcp = _Section(front=_Section(port=8790))
+            mesh = _Section(enabled=False, tcp=_Section(enabled=False, port=8790, bind="127.0.0.1"))
+
+        recorded: dict[str, Any] = {}
+        monkeypatch.setattr(si, "load_settings", lambda *_a, **_k: _Settings())
+
+        def fake_preflight(
+            surfaces: Any,
+            *,
+            own_instance_id: str | None = None,
+            confirm_scope: str | None = None,
+        ) -> list[str]:
+            recorded["own_instance_id"] = own_instance_id
+            recorded["confirm_scope"] = confirm_scope
+            return []
+
+        monkeypatch.setattr(si.port_inventory, "preflight_inventory", fake_preflight)
+        _surfaces, gate_lines = si._resolve_system_port_surfaces(
+            tmp_path / "config.yaml", own_instance_id="sysown1"
+        )
+        assert gate_lines == []
+        assert recorded["own_instance_id"] == "sysown1"
+        assert recorded["confirm_scope"] == "system"

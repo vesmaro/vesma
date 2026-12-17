@@ -1153,6 +1153,50 @@ def find_conflicts(ports: Iterable[int], *, scope: str) -> list[Conflict]:
     return conflicts
 
 
+def system_registry_confirms(instance_id: str) -> bool:
+    """TRUE iff the SYSTEM registry records a row (claim OR wave-0) whose
+    identity is ``instance_id`` in the system scope (ADR-0058 fix round
+    2, Security F-2: the self-skip confirmation).
+
+    The security shape: the system registry lives in the 0750 root-owned
+    install-state directory and is written only by the root installer —
+    a same-uid process can MINT a matching id file (the id file is 0644
+    by design: an identifier, never a secret) but CANNOT plant a row
+    here. A live holder answering with the system home's id is therefore
+    trusted as "the profile itself" only when the root-written file
+    corroborates the id; otherwise the holder is treated as FOREIGN.
+
+    Conservative by construction: an absent, unreadable or half-read
+    registry NEVER confirms (the self-skip then never fires — the loud
+    refusal is the safe side). The USER scope deliberately needs no such
+    confirmation: the user registry is same-uid writable, so a claim row
+    in it adds nothing a hostile same-uid process could not also write —
+    there, the live id match alone stays the rule (documented
+    difference, ADR-0058 §3 threat model)."""
+    if not instance_id:
+        return False
+    doc, problem = _read_claim_doc(system_registry_path())
+    if problem is not None:
+        return False  # half-read / absent — never confirms
+    claims_raw = doc.get(CLAIMS_KEY)
+    if isinstance(claims_raw, list):
+        for raw in claims_raw:
+            parsed = _claim_from_json(raw)
+            if (
+                parsed is not None
+                and parsed.scope == "system"
+                and parsed.instance_id == instance_id
+            ):
+                return True
+    entries_raw = doc.get("instances")
+    if isinstance(entries_raw, list):
+        for raw in entries_raw:
+            entry = from_json_mapping(raw)
+            if entry is not None and entry.profile == "system" and entry.instance_id == instance_id:
+                return True
+    return False
+
+
 def judge_install_ports(
     ports: Iterable[int],
     *,
@@ -1172,7 +1216,15 @@ def judge_install_ports(
     - a holder that answered with ``own_instance_id`` is the TARGET
       PROFILE ITSELF (an idempotent re-install over the live instance)
       and is skipped — the caller must pass the target home's persisted
-      id (its id file) for that skip to exist;
+      id (its id file) for that skip to exist. SYSTEM scope additionally
+      demands corroboration (Security F-2, fix round 2): the skip fires
+      only when :func:`system_registry_confirms` finds the id in the
+      root-written system registry; without the row the holder is
+      treated as FOREIGN — a loud WARN line joins the problems and the
+      normal refusal is produced (a same-uid squatter can mint a
+      matching id file, never a registry row). The USER scope keeps the
+      plain id match — its registry is same-uid writable, a claim row
+      there proves nothing extra;
     - the registry read problems (:attr:`ClaimsState.problems`) ride
       verbatim — a half-read registry is never silently judged: with
       refusals present the problems join the refusal text, clean runs
@@ -1183,18 +1235,37 @@ def judge_install_ports(
     state = load_claims()
     conflicts = find_conflicts(wanted, scope=scope)
     refusals: list[str] = []
+    problems = list(state.problems)
     for conflict in conflicts:
         holder = conflict.live_holder_id
         if holder is None:
             continue
         if own_instance_id is not None and holder == own_instance_id:
-            logger.info(
-                "install judge: port holder on %s answers as THIS profile's "
-                "instance (%s) — idempotent re-install, gate passed",
-                sorted(set(conflict.claim.ports) & wanted) or conflict.claim.ports,
-                holder,
-            )
-            continue
+            if scope == "system" and not system_registry_confirms(own_instance_id):
+                # Security F-2 (fix round 2): a SYSTEM-scope self-skip is
+                # corroborated by the root-written registry — a same-uid
+                # squatter can mint a matching id file (0644 by design)
+                # but cannot plant a row in the 0750 registry. No row →
+                # NO skip: the loud WARN line rides the report (the
+                # refusal path below is the safe side of the doubt).
+                intersection = sorted(set(conflict.claim.ports) & wanted)
+                problems.append(
+                    f"self-skip REFUSED: port(s) {', '.join(str(p) for p in intersection)} "
+                    f"answer with this profile's id ({own_instance_id}) but the system "
+                    "registry records no claim row for it — treating the holder as "
+                    "FOREIGN (a matching id file can be planted by any same-uid "
+                    "process; the root-written system registry is the confirmation). "
+                    "If this is genuinely this profile's live service, its claim row "
+                    "is missing — stop the service and re-install to re-record it"
+                )
+            else:
+                logger.info(
+                    "install judge: port holder on %s answers as THIS profile's "
+                    "instance (%s) — idempotent re-install, gate passed",
+                    sorted(set(conflict.claim.ports) & wanted) or conflict.claim.ports,
+                    holder,
+                )
+                continue
         intersection = sorted(set(conflict.claim.ports) & wanted)
         refusals.append(
             f"port(s) {', '.join(str(p) for p in intersection)}: a LIVE vesma instance "
@@ -1203,7 +1274,7 @@ def judge_install_ports(
             "stop the holder or give this profile its own ports; "
             "`vesma service status --all` diagnoses who holds what"
         )
-    return tuple(refusals), state.problems
+    return tuple(refusals), tuple(problems)
 
 
 def _write_doc(
@@ -1295,6 +1366,7 @@ __all__ = [
     "record_user_profile_instance",
     "refresh_claim_instance_id",
     "registry_path",
+    "system_registry_confirms",
     "system_registry_path",
     "to_json_mapping",
     "user_registry_path",
