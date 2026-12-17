@@ -1249,7 +1249,7 @@ def judge_install_ports(
     ports: Iterable[int],
     *,
     scope: str,
-    own_instance_id: str | None = None,
+    own_instance_id: str,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The installer's claim-collision verdict (ADR-0058 §3, fix wave):
     run :func:`find_conflicts` over the profile's full port inventory and
@@ -1264,7 +1264,11 @@ def judge_install_ports(
     - a holder that answered with ``own_instance_id`` is the TARGET
       PROFILE ITSELF (an idempotent re-install over the live instance)
       and is skipped — the caller must pass the target home's persisted
-      id (its id file) for that skip to exist. SYSTEM scope additionally
+      id (its id file) for that skip to exist. ``own_instance_id`` is
+      KEYWORD-REQUIRED with no default (fix round 2 QA pin): omitting it
+      is a TypeError — a call-site that wants no self-skip passes
+      ``None`` EXPLICITLY (no implicit opt-out, the unitgen
+      required-kwarg pattern from fix wave 1). SYSTEM scope additionally
       demands corroboration (Security F-2, fix round 2): the skip fires
       only when :func:`system_registry_confirms` finds the id in the
       root-written system registry; without the row the holder is

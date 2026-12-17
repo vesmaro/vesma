@@ -650,7 +650,7 @@ class TestInstallJudge:
         claim(_claim(instance_id="bbb222", ports=(8787,)))
         _listen(monkeypatch, {8787})
         _holder(monkeypatch, "bbb222")
-        refusals, problems = judge_install_ports([8787, 9001], scope="user")
+        refusals, problems = judge_install_ports([8787, 9001], scope="user", own_instance_id=None)
         assert len(refusals) == 1
         assert "bbb222" in refusals[0]
         assert "/opt/instances/one" in refusals[0]  # the claim home names the holder row
@@ -689,7 +689,7 @@ class TestInstallJudge:
             "vesma.service.instance_registry.load_claims",
             lambda: ClaimsState(problems=("half-read (injected)",)),
         )
-        refusals, problems = judge_install_ports([8787], scope="user")
+        refusals, problems = judge_install_ports([8787], scope="user", own_instance_id=None)
         assert refusals == ()  # no candidates — the file is advisory
         assert problems == ("half-read (injected)",)  # ...but never silently judged
 
@@ -697,7 +697,14 @@ class TestInstallJudge:
         # The scope validation lives in the (real) find_conflicts — the
         # stub would silently search nothing, so this pin re-arms it.
         with pytest.raises(RegistryClaimError, match="unknown conflict scope"):
-            judge_install_ports([8787], scope="root")
+            judge_install_ports([8787], scope="root", own_instance_id=None)
+
+    def test_own_instance_id_is_keyword_required_no_implicit_opt_out(self, real_judge: Any) -> None:
+        """QA pin (fix round 2, wave-2 item 8): dropping the id from a
+        call-site is a TypeError, not a silent no-skip judge — every
+        caller decides explicitly (``None`` = deliberate opt-out)."""
+        with pytest.raises(TypeError):
+            judge_install_ports([8787], scope="user")  # type: ignore[call-arg]
 
 
 # ── ADR-0058 fix round 2 (Security F-2): the SYSTEM self-skip is ──────
@@ -1210,7 +1217,7 @@ class TestQaPins:
         # judge calls find_conflicts through the module globals, so the
         # suite-wide stub is re-armed with the REAL one here
         monkeypatch.setattr(reg, "find_conflicts", no_claim_judge_probes)
-        refusals, _problems = judge_install_ports([port], scope="user")
+        refusals, _problems = judge_install_ports([port], scope="user", own_instance_id=None)
         assert any(holder_id in line for line in refusals)
         assert instance_mod.identify_http_holder("127.0.0.1", port) == holder_id
 
