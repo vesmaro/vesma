@@ -8,16 +8,22 @@ and a real SDK client session — no sockets mocked, no stubs involved.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from vesma.mcp_bridge import (
     DEFAULT_UPSTREAM,
+    UpstreamEvidence,
     auth_headers,
+    probe_upstream,
     resolve_token,
     resolve_upstream,
 )
@@ -201,3 +207,142 @@ def test_bridge_roundtrip_real_subprocess(tmp_path: Path) -> None:
     assert payload["tools"] == ["echo"]
     assert payload["answer"] == "echo:hi"
     assert payload["isError"] is False
+
+
+# ── loud upstream death: the 2026-12-17 port-war incident pin ───────────────
+
+
+class _StubResponse:
+    def __init__(self, status_code: int, headers: dict[str, str]) -> None:
+        self.status_code = status_code
+        self.headers = headers
+
+
+class _StubClient:
+    def __init__(
+        self, response: _StubResponse | None = None, error: Exception | None = None
+    ) -> None:
+        self._response = response
+        self._error = error
+
+    async def get(self, url: str, **kwargs: Any) -> _StubResponse:
+        if self._error is not None:
+            raise self._error
+        assert self._response is not None
+        return self._response
+
+
+def test_probe_transport_failure_yields_no_evidence() -> None:
+    client = _StubClient(error=OSError("connection refused"))
+    assert asyncio.run(probe_upstream(client, "http://127.0.0.1:9/mcp/")) is None
+
+
+def test_probe_captures_status_and_instance_header() -> None:
+    client = _StubClient(response=_StubResponse(401, {"X-Vesma-Instance-Id": " abc123def45 "}))
+    evidence = asyncio.run(probe_upstream(client, "http://127.0.0.1:8789/mcp/"))
+    assert evidence == UpstreamEvidence(status=401, instance_id="abc123def45")
+
+
+def test_probe_missing_header_is_none() -> None:
+    client = _StubClient(response=_StubResponse(200, {}))
+    evidence = asyncio.run(probe_upstream(client, "http://127.0.0.1:8789/mcp/"))
+    assert evidence == UpstreamEvidence(status=200, instance_id=None)
+
+
+def _bridge_env(upstream: str) -> dict[str, str]:
+    env = dict(os.environ)
+    env["VESMA_URL"] = upstream
+    env.pop("VESMA_TOKEN", None)
+    env["VESMA_TOKEN_FILE"] = "/nonexistent/env/file"
+    return env
+
+
+def test_bridge_dead_plane_exits_3_with_loud_stderr() -> None:
+    """Plane down → exit 3 + structured stderr (never the silent death)."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.run(
+        [sys.executable, "-m", "vesma.mcp_bridge"],
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=_bridge_env(f"http://127.0.0.1:{port}/mcp/"),
+        cwd=str(Path(__file__).resolve().parents[1]),
+    )
+    assert proc.returncode == 3, proc.stderr[-2000:]
+    assert "[vesma-mcp-bridge] ERROR" in proc.stderr
+    assert "no answer" in proc.stderr
+
+
+_REJECT_DRIVER = r"""
+import asyncio, json, os, subprocess, sys
+import uvicorn
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+
+async def _amain() -> None:
+    async def deny(request):
+        return JSONResponse(
+            {"detail": "denied"},
+            status_code=401,
+            headers={"X-Vesma-Instance-Id": "deadbeefcafe"},
+        )
+
+    app = Starlette(routes=[Route("/{rest:path}", deny, methods=["GET", "POST"])])
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+    uv = uvicorn.Server(config)
+    serve_task = asyncio.create_task(uv.serve())
+    while not uv.started:
+        await asyncio.sleep(0.05)
+    port = uv.servers[0].sockets[0].getsockname()[1]
+    env = dict(os.environ)
+    env["VESMA_URL"] = "http://127.0.0.1:%d/mcp/" % port
+    env.pop("VESMA_TOKEN", None)
+    env["VESMA_TOKEN_FILE"] = "/nonexistent/env/file"
+    proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "vesma.mcp_bridge"],
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=os.environ["VESMA_REPO_ROOT"],
+    )
+    uv.should_exit = True
+    await serve_task
+    print(json.dumps({"rc": proc.returncode, "stderr": proc.stderr[-1500:]}))
+
+
+asyncio.run(_amain())
+"""
+
+
+def test_bridge_token_rejected_exits_3_with_instance_evidence(tmp_path: Path) -> None:
+    """A 401 plane (foreign instance or stale token) → exit 3 + evidence."""
+    driver = tmp_path / "bridge_reject_driver.py"
+    driver.write_text(_REJECT_DRIVER, encoding="utf-8")
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["VESMA_REPO_ROOT"] = repo_root
+    proc = subprocess.run(
+        [sys.executable, str(driver)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=repo_root,
+        env=env,
+    )
+    assert proc.returncode == 0, (
+        f"driver failed rc={proc.returncode}\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr[-4000:]}"
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["rc"] == 3
+    assert "HTTP 401" in payload["stderr"]
+    assert "deadbeefcafe" in payload["stderr"]
+    assert "FOREIGN" in payload["stderr"]
