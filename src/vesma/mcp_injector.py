@@ -49,17 +49,26 @@ Security posture:
     the 2026-12-17 port-war incident class). With the pin unset the
     injector warns "pinning OFF (operator opt-out)", logs the discovered
     id, and serves as before;
-  - mid-flight pin re-verification (ADR-0058 §5 fix wave, cascade P2):
-    the startup probe gates the bind once, so the pin is re-checked on
-    EVERY upstream answer before any byte of it reaches the client —
-    the injector opens one upstream connection per forward, so per-forward
-    IS per-(re)connect. A mismatch — or an absent ``X-Vesma-Instance-Id``
-    on a proven-alive answer — is the same loud death-for-respawn class as
+  - mid-flight pin re-verification (ADR-0058 §5 fix wave, cascade P2;
+    capture window closed by the F-1 fix round): every FRESH upstream
+    connection is identity-gated BEFORE any credential is written to it —
+    the credential-free ``GET {upstream}/health`` probe (startup mechanics
+    and budget) travels first on that very connection, and only a verified
+    identity lets the credentialed request onto the same socket (TCP binds
+    a connection terminally to its peer process, so a foreign holder that
+    captures the port mid-session receives no Bearer token at all — the
+    response-side check alone left a one-request window for the 24h TTL
+    token). The pin is additionally re-checked on EVERY upstream answer
+    before any byte of it reaches the client (the backstop leg). A
+    mismatch — or an absent ``X-Vesma-Instance-Id`` on a proven-alive
+    answer, or a connection whose probe cannot verify the identity at all
+    (plane down mid-session) — is the same loud death-for-respawn class as
     the bridge transport loss: a deterministic FATAL line + ``os._exit(2)``
     (the unit's ``Restart=always`` + ``StartLimitIntervalSec=0`` respawns
     into the startup gate, which keeps refusing while the foreign holder
-    persists — a loud restart loop in the journal is the intended posture).
-    A core that moved mid-session is never silently forwarded to;
+    or the downtime persists — a loud restart loop in the journal is the
+    intended posture). A core that moved mid-session is never silently
+    forwarded to;
   - logs carry statuses and timings only, never headers, bodies or secrets.
 
 Fix wave 2026-11-06 (ArchCom contract T6 + review): peer-check on accept,
@@ -211,16 +220,19 @@ def _resolve_expected_instance_id(cli_value: str | None) -> str | None:
     return None
 
 
-def _probe_upstream_instance() -> tuple[int | None, str | None, str | None]:
-    """One outbound GET ``{upstream}/health``; return (status, id, error).
+def _send_instance_probe(
+    conn: http.client.HTTPConnection,
+) -> tuple[int | None, str | None, str | None]:
+    """One GET ``{upstream}/health`` over an EXISTING connection.
 
-    This is the injector's own diagnostic request — NOT a proxied one: it
-    carries no Authorization header (the core's /health is unauthenticated)
-    and does not consult the path-allowlist. ``status``/``id`` are None on
-    transport failure with ``error`` carrying the strerror-class reason
-    (never header or credential values).
+    Shared body of the startup and mid-flight instance probes (ADR-0058
+    §5): the request is the injector's own diagnostic — NOT a proxied one:
+    it carries no Authorization header (the core's /health is
+    unauthenticated) and does not consult the path-allowlist.
+    ``status``/``id`` are None on transport failure with ``error`` carrying
+    the strerror-class reason; a protocol-garbage answer is named by its
+    exception class only — foreign answer bytes never reach a log.
     """
-    conn = http.client.HTTPConnection(CFG.up_host, CFG.up_port, timeout=PIN_PROBE_TIMEOUT_S)
     try:
         conn.request("GET", PIN_PROBE_PATH, headers={"Accept": "application/json"})
         resp = conn.getresponse()
@@ -228,8 +240,22 @@ def _probe_upstream_instance() -> tuple[int | None, str | None, str | None]:
         raw = resp.getheader(INSTANCE_HEADER)
         instance_id = raw.strip() if isinstance(raw, str) and raw.strip() else None
         return resp.status, instance_id, None
-    except OSError as exc:
-        return None, None, exc.strerror or repr(exc)
+    except (OSError, http.client.HTTPException) as exc:
+        reason: str | None = exc.strerror if isinstance(exc, OSError) else type(exc).__name__
+        return None, None, reason or repr(exc)
+
+
+def _probe_upstream_instance() -> tuple[int | None, str | None, str | None]:
+    """One outbound GET ``{upstream}/health``; return (status, id, error).
+
+    The startup form of the probe (ADR-0058 §5): its own connection with
+    the full probe budget, closed afterwards. The mid-flight gate rides the
+    forward's own connection instead (:meth:`InjectorHandler.
+    _gate_upstream_identity`).
+    """
+    conn = http.client.HTTPConnection(CFG.up_host, CFG.up_port, timeout=PIN_PROBE_TIMEOUT_S)
+    try:
+        return _send_instance_probe(conn)
     finally:
         with contextlib.suppress(Exception):  # best-effort close
             conn.close()
@@ -335,6 +361,42 @@ def _die_for_pin_mismatch(expected: str, actual: str | None) -> NoReturn:
     )
     print(
         "hint: the endpoint's identity changed after startup — see ADR-0058 / "
+        "`vesma service status --all`",
+        file=sys.stderr,
+        flush=True,
+    )
+    os._exit(2)
+
+
+def _die_for_probe_failure(error: str | None) -> NoReturn:
+    """Loud death-for-respawn when the mid-flight identity probe cannot
+    verify the connection (ADR-0058 §5 fix round 2, cascade F-1).
+
+    The pinned injector's contract is to write a credential only past a
+    verified identity; a connection whose probe gets no verifiable answer
+    (connect refusal, protocol garbage, stall past the probe budget) is
+    exactly as unverifiable as a mismatched one — holding the connection
+    open would only invite the next forward to trust it. Honestly distinct
+    from a mismatch (the plane may simply be restarting — the same
+    distinction the startup gate draws, pinned by tests), but the same
+    ``os._exit(2)`` death-for-respawn class as
+    :func:`_die_for_pin_mismatch`, which carries the mechanics rationale
+    (deterministic exit from a handler thread; ``Restart=always`` +
+    ``StartLimitIntervalSec=0`` respawn into the startup gate).
+
+    Reason-free by contract: endpoint, budget and the strerror-class
+    reason only — never headers, bodies or credential values.
+    """
+    print(
+        f"[vesma-mcp-injector] FATAL: upstream identity probe failed mid-flight — "
+        f"no verifiable answer from {CFG.up_host}:{CFG.up_port} "
+        f"({error or 'no answer'}, budget {int(PIN_PROBE_TIMEOUT_S)}s) "
+        f"— exiting for unit respawn",
+        file=sys.stderr,
+        flush=True,
+    )
+    print(
+        "hint: the pinned plane went down mid-session — see ADR-0058 / "
         "`vesma service status --all`",
         file=sys.stderr,
         flush=True,
@@ -602,10 +664,16 @@ class InjectorHandler(BaseHTTPRequestHandler):
         proven-alive HTTP answer is mismatch-class: the real core names its
         instance on every response (the API middleware attaches the header
         unconditionally), so silence means the endpoint is no longer ours.
-        The injector opens one upstream connection per forward, so
-        per-forward IS per-(re)connect — the re-verification repeats on
-        every fresh connection after a transport loss. Opt-out mode (pin
-        unset) is unchanged by design.
+
+        Since the F-1 fix round this is the BACKSTOP leg: the connection is
+        already identity-gated by the credential-free probe before its
+        first credentialed byte (:meth:`_gate_upstream_identity`); this
+        check covers the documented probe-to-send re-connect gap
+        (``Connection: close`` probe answers) and any answer arriving past
+        the gate. The injector opens one upstream connection per forward,
+        so per-forward IS per-(re)connect — the gate repeats on every
+        fresh connection after a transport loss. Opt-out mode (pin unset)
+        is unchanged by design.
         """
         expected = CFG.expected_instance_id
         if expected is None:
@@ -616,11 +684,74 @@ class InjectorHandler(BaseHTTPRequestHandler):
             return
         _die_for_pin_mismatch(expected, actual)
 
+    def _gate_upstream_identity(self, conn: _UpstreamConnection, expected: str) -> None:
+        """Identity gate on a FRESH upstream connection, before any
+        credential touches it (ADR-0058 §5 fix round 2, cascade F-1).
+
+        The startup probe gates the bind once; this leg closes the
+        mid-flight capture window the response-side check alone cannot:
+        without it the FIRST forward after a foreign process takes the
+        endpoint delivers the Bearer token (24h TTL) to the wrong holder
+        before any answer can be disbelieved. The credential-free probe —
+        same mechanics, path and budget as the startup probe — travels
+        FIRST on THIS very connection; only a verified identity lets the
+        credentialed request onto it. The verdict is cached per connection
+        by construction: exactly one probe per connection open (the
+        injector opens one connection per forward; the 401-retry opens
+        another), and no send on an already-verified socket ever re-probes.
+
+        Deaths — the same loud death-for-respawn class as the response
+        side (:func:`_die_for_pin_mismatch` / :func:`_die_for_probe_failure`):
+        - wrong or absent id on a proven-alive probe answer -> the
+          mismatch death;
+        - no verifiable answer at all (connect refusal, protocol garbage,
+          stall past ``PIN_PROBE_TIMEOUT_S``) -> the honestly distinct
+          plane-down death.
+
+        The probe phase is bounded: the socket is armed with the probe
+        budget for the gate and un-armed again for the data phase (SSE and
+        long tool-call streams must never be cut by an idle-read timer).
+        """
+        try:
+            conn.connect()  # bounded by CONNECT_TIMEOUT_S
+        except OSError as exc:
+            _die_for_probe_failure(exc.strerror or repr(exc))
+        sock = conn.sock
+        if sock is None:  # pragma: no cover - connect() above just set it
+            _die_for_probe_failure("no socket after connect")
+        sock.settimeout(PIN_PROBE_TIMEOUT_S)
+        status, actual, error = _send_instance_probe(conn)
+        if status is None:
+            _die_for_probe_failure(error)
+        if actual != expected:
+            _die_for_pin_mismatch(expected, actual)
+        sock.settimeout(None)
+
     def _upstream(
         self, method: str, path: str, body: bytes, token: bytes
     ) -> http.client.HTTPResponse | None:
-        """One upstream connection per request (loopback connect is ~free)."""
+        """One upstream connection per request (loopback connect is ~free).
+
+        F-1 (ADR-0058 §5 fix round 2): with the pin set the connection is
+        identity-gated FIRST (:meth:`_gate_upstream_identity`) — the
+        Bearer token is written only to a socket whose peer just proved
+        the pinned identity over the credential-free probe. The
+        credentialed request reuses that verified socket: TCP binds a
+        connection terminally to its peer process, so no identity swap
+        window exists on it. Documented residual window: if the probe
+        answer forces a close (``Connection: close`` or unframable), http.client
+        silently re-opens a fresh socket for the credentialed request, and
+        a port capture landing exactly in that re-connect gap could still
+        see one request — the response-side re-verification
+        (:meth:`_verify_pinned_response`) remains the backstop that kills
+        the injector the moment such an answer arrives. The pinned core
+        keeps its connections alive, so in practice the verified socket is
+        reused.
+        """
         conn = _UpstreamConnection(CFG.up_host, CFG.up_port, timeout=CONNECT_TIMEOUT_S)
+        expected = CFG.expected_instance_id
+        if expected is not None:
+            self._gate_upstream_identity(conn, expected)
         headers: dict[str, str] = {}
         for key, value in self.headers.items():
             lk = key.lower()
