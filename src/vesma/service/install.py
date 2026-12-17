@@ -47,7 +47,7 @@ import tempfile
 from pathlib import Path
 from typing import Final
 
-from vesma.service import fhs, layout, unitgen
+from vesma.service import fhs, layout, port_inventory, unitgen
 from vesma.service.errors import ManifestError
 from vesma.service.manifest import (
     ComponentManifest,
@@ -709,8 +709,39 @@ def _daemon_reload() -> str:
     return "ok"
 
 
+def _resolve_port_surfaces() -> tuple[port_inventory.PortSurface, ...]:
+    """The profile's port inventory, live-checked (ADR-0058 Now-P0a §1).
+
+    Loads the profile settings the way ``serve`` would, inventories the
+    externally occupiable ports and probes each listening surface. Any
+    refusal or unusable config becomes :class:`InstallError` — the
+    installer never guesses ports and never proceeds past a confirmed
+    collision.
+    """
+    try:
+        from vesma.config import load_settings
+
+        settings = load_settings()
+        surfaces = port_inventory.inventory_ports(settings)
+        port_inventory.preflight_inventory(surfaces)
+        return surfaces
+    except port_inventory.PortInventoryError as exc:
+        raise InstallError(str(exc)) from exc
+    except Exception as exc:
+        raise InstallError(
+            "port inventory: the profile config is unreadable "
+            f"({type(exc).__name__}: {exc}) — refusing to install with guessed "
+            "ports (ADR-0058 §1 fail-loud)"
+        ) from exc
+
+
 def install() -> InstallResult:
-    """Install the service: manifests, data dirs, venvs, unit. Idempotent."""
+    """Install the service: manifests, data dirs, venvs, unit. Idempotent.
+
+    The external-port inventory (ADR-0058 §1) is live-checked BEFORE any
+    mutation and stamped into the profile config: a confirmed-busy port
+    refuses the whole install loudly.
+    """
     report: list[str] = []
 
     # 0. Generation stamp (layout v2 §3.1/§3.3) — FIRST, before any dir is
@@ -727,8 +758,27 @@ def install() -> InstallResult:
             + ", ".join(downgraded)
         )
 
+    # 0b. The external-port inventory (ADR-0058 Now-P0a, §1): every port
+    #     this profile may occupy is live-checked BEFORE any mutation — a
+    #     confirmed-busy port refuses the whole install loudly (the
+    #     port-war class never repeats silently). The inventory is then
+    #     stamped into the profile config right after the canonical dirs
+    #     exist (step 1).
+    surfaces = _resolve_port_surfaces()
+
     # 1. Canonical dirs, explicit modes.
     _ensure_canonical_dirs()
+
+    # 1b. Stamp the verified port inventory into the profile config (the
+    #     file the settings resolution just read — value-consistent by
+    #     construction; idempotent: matching values never rewrite).
+    from vesma.config import find_config_file
+
+    resolved_config = find_config_file()
+    config_for_stamp = (
+        resolved_config if resolved_config is not None else layout.canonical_config_path()
+    )
+    report.extend(port_inventory.stamp_ports(surfaces, config_for_stamp))
 
     # 2. Bundled manifests -> components.d (atomic, LY-02: only OUR files).
     components_dir = layout.components_dir()

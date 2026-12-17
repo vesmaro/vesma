@@ -1,0 +1,336 @@
+"""The installer's external-port inventory (ADR-0058 Now-P0a, §1).
+
+``vesma service install`` / ``vesma system install`` stamp ALL externally
+occupiable ports of the target profile — ``api.port``, ``mesh.tcp.port``,
+``mcp.front.port`` — into the profile's config, with a live-occupancy
+probe of every port BEFORE any mutation. A confirmed-busy port refuses
+the whole install LOUDLY (holder named when it identifies itself via the
+instance header), never a silent overwrite of someone else's endpoint:
+the 2026-12-17 port-war class («любой некоординированный порт») must be
+impossible to repeat silently.
+
+Scope decisions pinned here (ADR-0058 §1 + archcom contract 611476b9):
+
+- ``api.port`` — a listening surface of every profile: probed + stamped
+  always;
+- ``mesh.tcp.port`` — the in-core TCP gRPC leg binds ONLY when
+  ``mesh.enabled && mesh.tcp.enabled`` (MeshTCPConfig contract), so it
+  is probed only then; the VALUE is stamped regardless (an explicit
+  inventory line for the day the leg is enabled — the serve-time
+  preflight is the second gate behind it);
+- ``mcp.front.port`` — the front is the profile's declared MCP entry
+  plane (its config section ships with every profile), probed + stamped
+  always. A legal coexistence («front on 8790 while mesh.tcp is off»)
+  stays legal: the check fires only when something actually ANSWERS the
+  probe at install time, and that something is named in the refusal;
+- ``tls-front`` (``vesmaro-tls-front``) is a FOREIGN product's surface —
+  its config does not live in this repo and is not managed by this
+  installer, so it is NOT stamped [предположение confirmed against the
+  repo: no tls-front config surface exists under src/vesma].
+
+The stamp is conservative about the operator's file: values that ALREADY
+match are not rewritten (a byte-identical install leaves the config
+untouched — no comment loss, no backup churn); a real change lands
+atomically with a timestamped ``.bak-ports-<ts>`` backup of the previous
+bytes (the conffile ``.bak-<ts>`` discipline).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import tempfile
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from vesma.service.instance import EndpointBusyError, preflight_api_port
+
+#: The canon port the installer stamps/verifies per surface — the ROLES
+#: are the ADR-0058 §1 inventory; ``config_keys`` is the YAML path in the
+#: profile config the value lands under.
+_API_ROLE = "api"
+_MESH_TCP_ROLE = "mesh.tcp"
+_MCP_FRONT_ROLE = "mcp.front"
+
+
+#: The provenance marker written as the FIRST line of a port stamp the
+#: installer authored FRESH (a merge into an operator-provisioned config
+#: never carries it — mixed authorship must never look installer-owned).
+#: The exact-inverse uninstall (SY-09) removes the conffile only when
+#: this marker AND the exact default inventory shape hold; any operator
+#: edit keeps the file under the loud foreign-content refusal.
+PORT_STAMP_MARKER = (
+    "# vesma:port-stamp v1 (ADR-0058) — installer-authored port inventory; "
+    "operator edits make uninstall keep this file"
+)
+
+
+class PortInventoryError(Exception):
+    """The installer's port inventory refused (fail-loud, ADR-0058 §1).
+
+    Raised on a confirmed-busy port (holder named) and on a config file
+    the stamp cannot safely merge into (non-mapping document, scalar
+    collision on an inventory path). The installer surfaces it as its own
+    typed error — the install NEVER proceeds silently past this.
+    """
+
+
+@dataclasses.dataclass(frozen=True)
+class PortSurface:
+    """One externally occupiable port the installer manages."""
+
+    role: str  # "api" | "mesh.tcp" | "mcp.front"
+    config_keys: tuple[str, ...]  # the YAML path, e.g. ("mcp", "front", "port")
+    port: int
+    host: str  # the configured bind host (probed via :attr:`probe_host`)
+    probe: bool  # False = the surface binds nothing in THIS configuration
+
+    @property
+    def probe_host(self) -> str:
+        """The host a TCP probe actually reaches: wildcard binds are
+        answered on loopback (the canonical deployment — both profiles
+        bind loopback by default)."""
+        host = self.host.strip()
+        if host in ("", "0.0.0.0", "::", "*"):
+            return "127.0.0.1"
+        return host
+
+    @property
+    def config_key(self) -> str:
+        """Dotted config spelling for messages (``mcp.front.port``)."""
+        return ".".join(self.config_keys)
+
+
+def inventory_ports(settings: Any) -> tuple[PortSurface, ...]:
+    """The port surfaces of ONE profile from its resolved settings.
+
+    ``settings`` is duck-typed (``settings.api`` / ``settings.mesh`` /
+    ``settings.mcp.front`` — the :class:`vesma.config.Settings` shape) to
+    keep this module import-light, same discipline as
+    :func:`vesma.service.instance.effective_mesh_socket_path`.
+    """
+    surfaces = [
+        PortSurface(
+            role=_API_ROLE,
+            config_keys=("api", "port"),
+            port=int(settings.api.port),
+            host=str(settings.api.host),
+            probe=True,
+        ),
+        PortSurface(
+            role=_MCP_FRONT_ROLE,
+            config_keys=("mcp", "front", "port"),
+            port=int(settings.mcp.front.port),
+            host="127.0.0.1",  # the front target is loopback-enforced (C2)
+            probe=True,
+        ),
+    ]
+    mesh: Any = settings.mesh
+    tcp: Any = mesh.tcp
+    # The TCP leg binds ONLY when both switches are on (MeshTCPConfig:
+    # "with enabled: false no TCP port is opened at all") — probing a
+    # disabled leg would false-refuse the documented coexistence
+    # («front on 8790, mesh.tcp off»).
+    surfaces.append(
+        PortSurface(
+            role=_MESH_TCP_ROLE,
+            config_keys=("mesh", "tcp", "port"),
+            port=int(tcp.port),
+            host=str(tcp.bind),
+            probe=bool(mesh.enabled) and bool(tcp.enabled),
+        )
+    )
+    return tuple(surfaces)
+
+
+def preflight_inventory(surfaces: tuple[PortSurface, ...], *, timeout_s: float = 1.0) -> None:
+    """Live-occupancy probe of every listening surface; loud refusal on a
+    confirmed-busy port.
+
+    Reuses :func:`vesma.service.instance.preflight_api_port` (the pinned
+    typed gate: TCP connect → ``/health`` identity probe via the instance
+    header) and wraps the refusal with the SURFACE role — the operator
+    must learn WHICH inventory port collided, not just that «a port» did.
+    """
+    for surface in surfaces:
+        if not surface.probe or surface.port <= 0:  # port 0 = ephemeral (tests only)
+            continue
+        try:
+            preflight_api_port(surface.probe_host, surface.port, timeout_s=timeout_s)
+        except EndpointBusyError as exc:
+            raise PortInventoryError(
+                f"{surface.role} port {surface.port} on {surface.probe_host} is already "
+                f"occupied — {exc} The installer refuses a colliding port (ADR-0058 §1): "
+                f"give this profile its own {surface.config_key}, or stop the holder — "
+                "`vesma service status --all` diagnoses who holds what."
+            ) from exc
+
+
+def stamp_ports(
+    surfaces: tuple[PortSurface, ...],
+    config_path: Path,
+    *,
+    mode: int = 0o600,
+    finalize: Callable[[Path], None] | None = None,
+) -> list[str]:
+    """Stamp every inventory port into the profile config (idempotent).
+
+    Only REAL changes rewrite the file: a config already carrying the
+    exact inventory stays byte-identical (no backup churn, no comment
+    loss on re-install). A rewrite lands atomically with a timestamped
+    backup of the previous bytes. ``finalize`` (ownership hook) runs on
+    the written file and the backup — the SYSTEM profile applies the
+    manifest's ``root:vesma`` there so the service account keeps read
+    access. Report lines follow the installer report convention.
+    """
+    lines: list[str] = []
+    existed = config_path.is_file()
+    data: dict[str, Any] = {}
+    old_mode = mode
+    if existed:
+        try:
+            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise PortInventoryError(
+                f"cannot read the profile config for the port stamp ({config_path}): "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise PortInventoryError(
+                f"the profile config ({config_path}) is not a mapping — refusing to "
+                "merge the port inventory into a foreign document shape"
+            )
+        data = dict(raw)
+        try:
+            old_mode = os.stat(config_path).st_mode & 0o777
+        except OSError:
+            old_mode = mode
+
+    changed: list[PortSurface] = []
+    for surface in surfaces:
+        if _set_nested(data, surface.config_keys, surface.port):
+            changed.append(surface)
+    summary = ", ".join(f"{s.role}={s.port}" for s in surfaces)
+
+    if not changed:
+        return [f"ports: inventory already stamped ({summary}) — {config_path}"]
+
+    backup: Path | None = None
+    if existed:
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+        backup = config_path.with_name(f"{config_path.name}.bak-ports-{stamp}")
+        _atomic_write(backup, config_path.read_bytes(), old_mode, finalize)
+
+    # A FRESH stamp is installer-authored (the marker makes it provable
+    # for the exact-inverse uninstall); a MERGE into an existing config
+    # is mixed authorship — no marker, uninstall never auto-removes it.
+    body = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
+    payload = (f"{PORT_STAMP_MARKER}\n{body}" if not existed else body).encode("utf-8")
+    _atomic_write(config_path, payload, mode, finalize)
+    lines.append(
+        f"ports: stamped {summary} -> {config_path} "
+        f"({format(mode, '04o')}; changed: {', '.join(s.role for s in changed)})"
+    )
+    if backup is not None:
+        lines.append(f"note: previous config preserved at {backup}")
+    return lines
+
+
+def is_pure_port_stamp(path: Path) -> bool:
+    """TRUE iff the config is provably installer-authored and untouched:
+    the provenance marker as the first line AND the YAML body equal to
+    the DEFAULT inventory shape, byte-for-byte semantics (any operator
+    value, section or edit → False — the uninstall keeps the file under
+    the loud foreign-content refusal). Fail-closed: an unreadable,
+    unparsable or foreign-shaped file is never "pure"."""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            first_line = handle.readline()
+        if first_line.rstrip("\n") != PORT_STAMP_MARKER:
+            return False
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    from vesma.config import Settings
+
+    return _stamp_shape(inventory_ports(Settings())) == data
+
+
+def _stamp_shape(surfaces: tuple[PortSurface, ...]) -> dict[str, Any]:
+    """The nested YAML mapping a stamp writes (used for the pure-stamp
+    comparison and nothing else)."""
+    shape: dict[str, Any] = {}
+    for surface in surfaces:
+        _set_nested(shape, surface.config_keys, surface.port)
+    return shape
+
+
+def _set_nested(data: dict[str, Any], keys: tuple[str, ...], value: int) -> bool:
+    """Set one dotted config path; ``True`` when the value CHANGED.
+
+    A non-mapping occupied by an intermediate key (``mesh: true`` under
+    the ``mesh.tcp.port`` stamp) is a foreign document shape — refused,
+    never silently replaced.
+    """
+    node = data
+    for key in keys[:-1]:
+        child = node.get(key)
+        if child is None:
+            child = {}
+            node[key] = child
+        elif not isinstance(child, dict):
+            raise PortInventoryError(
+                f"config path '{'.'.join(keys)}' crosses a non-mapping value at "
+                f"'{key}' — refusing to merge the port inventory into a foreign "
+                "document shape"
+            )
+        node = child
+    last = keys[-1]
+    if node.get(last) == value and isinstance(node.get(last), int):
+        return False
+    node[last] = value
+    return True
+
+
+def _atomic_write(
+    target: Path, payload: bytes, mode: int, finalize: Callable[[Path], None] | None
+) -> None:
+    """mkstemp-same-dir → chmod → write → fsync → replace (the install.py
+    atomic discipline); ``finalize`` rides AFTER the replace so ownership
+    applies to the durable artifact."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        os.chmod(tmp, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    if finalize is not None:
+        finalize(target)
+
+
+__all__ = [
+    "PORT_STAMP_MARKER",
+    "PortInventoryError",
+    "PortSurface",
+    "inventory_ports",
+    "is_pure_port_stamp",
+    "preflight_inventory",
+    "stamp_ports",
+]

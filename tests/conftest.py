@@ -439,6 +439,27 @@ def isolated_store_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iter
 
 
 @pytest.fixture(autouse=True)
+def no_host_port_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installer port gates must never depend on the HOST's live ports.
+
+    ADR-0058 Now-P0a gave ``install``/``install_system`` a live-occupancy
+    preflight of the inventory ports (api / mesh.tcp / mcp.front). On a
+    machine where vesma itself (or any other service) already listens on
+    a canon port, the REAL probe would refuse every installer test — the
+    same host-dependence class the ``no_host_systemctl`` fixtures kill
+    for the systemd bus. The autouse stub no-ops the probe for the whole
+    suite; the port-gate pins (tests/test_service_port_inventory.py)
+    re-arm the real implementation (yielded below) or inject a refusing
+    fake through this same seam for their duration.
+    """
+    from vesma.service import port_inventory
+
+    real = port_inventory.preflight_inventory
+    monkeypatch.setattr(port_inventory, "preflight_inventory", lambda surfaces, **_: None)
+    yield real
+
+
+@pytest.fixture(autouse=True)
 def isolate_root_logger():
     """Restore the root logger around every test (full-suite isolation leak).
 

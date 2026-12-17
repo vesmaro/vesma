@@ -77,7 +77,7 @@ from typing import Any, Final
 import yaml
 
 from vesma.config import load_settings
-from vesma.service import fhs, unitgen
+from vesma.service import fhs, port_inventory, unitgen
 from vesma.service import install as user_install
 from vesma.service.manifest import (
     CONFFILE_NEW_SUFFIX,
@@ -895,9 +895,39 @@ def install_system_conffile(source: Path, prefix: Path | None = None) -> SystemC
     )
 
 
+def _resolve_system_port_surfaces(
+    system_config: Path,
+) -> tuple[port_inventory.PortSurface, ...]:
+    """The SYSTEM profile's port inventory, live-checked (ADR-0058 §1).
+
+    Settings resolve from the FHS conffile EXPLICITLY — the path the
+    system unit pins via ``Environment="VESMA_CONFIG=…"`` — never the
+    invoking shell's ``VESMA_CONFIG`` (a root CLI must not read a USER
+    config as the system's port truth). A missing conffile is the
+    legitimate fresh-machine state (defaults); an UNUSABLE one refuses.
+    """
+    try:
+        settings = load_settings(system_config)
+        surfaces = port_inventory.inventory_ports(settings)
+        port_inventory.preflight_inventory(surfaces)
+        return surfaces
+    except port_inventory.PortInventoryError as exc:
+        raise SystemInstallError(str(exc)) from exc
+    except Exception as exc:
+        raise SystemInstallError(
+            f"port inventory: the system config ({system_config}) is unreadable "
+            f"({type(exc).__name__}: {exc}) — refusing to install with guessed "
+            "ports (ADR-0058 §1 fail-loud)"
+        ) from exc
+
+
 def install_system(prefix: Path | None = None) -> SystemInstallResult:
     """Install the system profile. Idempotent (§3.13: a re-run is a
     refresh — byte-identical artifacts are kept, nothing duplicates).
+
+    The external-port inventory (ADR-0058 §1) is live-checked BEFORE the
+    first mutation and stamped into the FHS conffile: a confirmed-busy
+    port refuses the whole install loudly.
 
     Venv materialization is ONLINE by design: ``uv pip install`` pulls
     the same-build wheel pin from PyPI at install time; offline bundling
@@ -913,6 +943,15 @@ def install_system(prefix: Path | None = None) -> SystemInstallResult:
             "note: non-root simulation — ownership is RECORDED in the"
             " install-state but not applied (dest-dir technique)"
         )
+
+    # ADR-0058 Now-P0a (§1): the SYSTEM profile's port inventory — resolved
+    # from the FHS conffile the unit actually runs with
+    # (``Environment="VESMA_CONFIG=/etc/vesma/config.yaml"``), live-checked
+    # BEFORE the first mutation. A confirmed-busy port refuses the install
+    # loudly; the stamp lands after the config root exists (step 2).
+    system_config = fhs.system_config_path(resolved_prefix)
+    surfaces = _resolve_system_port_surfaces(system_config)
+    system_config_entry = manifest.entry("shared_config")
 
     version = _engine_version()
     state_doc: dict[str, Any] = {
@@ -1039,7 +1078,21 @@ def install_system(prefix: Path | None = None) -> SystemInstallResult:
     make_dir("env_dir", fhs.system_env_dir(resolved_prefix))
     report.append(
         f"config: {config_root} is the conffile zone — config.yaml is"
-        " operator-provisioned and is NOT seeded by the installer"
+        " operator-provisioned; the installer stamps ONLY the verified"
+        " external-port inventory (ADR-0058 §1) into it"
+    )
+    # The port stamp (ADR-0058 Now-P0a): conffile-zone discipline — the
+    # manifest's mode + root:vesma ownership so the service account keeps
+    # read access after the rewrite.
+    report.extend(
+        port_inventory.stamp_ports(
+            surfaces,
+            system_config,
+            mode=system_config_entry.mode,
+            finalize=lambda path: ownership.apply_to(
+                path, system_config_entry.owner, system_config_entry.group
+            ),
+        )
     )
 
     # 4. Code plane + toolchain + engine venv revision (SY-07
@@ -1642,6 +1695,13 @@ def uninstall_system(prefix: Path | None = None, *, dry_run: bool = False) -> Sy
         shared_config, doc, prefix=resolved_prefix
     ):
         adoptable.add(str(shared_config))
+    # ADR-0058 Now-P0a: a conffile that is PROVABLY installer-authored
+    # (the port-stamp provenance marker + the exact default inventory
+    # shape) leaves with the tree — the exact inverse of what the
+    # installer created. ANY operator edit (a value, a section, the
+    # marker) keeps the file under the loud foreign-content refusal.
+    pure_stamp = shared_config.is_file() and port_inventory.is_pure_port_stamp(shared_config)
+    foreign_ok = adoptable | ({str(shared_config)} if pure_stamp else set())
 
     # Phase 1 — full validation, zero mutation.
     drift: list[str] = []
@@ -1656,7 +1716,7 @@ def uninstall_system(prefix: Path | None = None, *, dry_run: bool = False) -> Sy
             continue
         try:
             _check_type(artifact, path)
-            _refuse_foreign(artifact, path, recorded_paths, adoptable)
+            _refuse_foreign(artifact, path, recorded_paths, foreign_ok)
         except SystemInstallError as exc:
             drift.append(str(exc))
     if adoptable:
@@ -1704,12 +1764,24 @@ def uninstall_system(prefix: Path | None = None, *, dry_run: bool = False) -> Sy
             " (post-migration edits are operator data, never silently"
             " deleted)"
         )
+    if pure_stamp and not port_inventory.is_pure_port_stamp(shared_config):
+        # The two-phase discipline, symmetric to the adopt sha re-check:
+        # content that stopped being a pure stamp between validate and
+        # mutate is operator data that appeared mid-run — refuse loud.
+        raise SystemInstallError(
+            f"the port-stamp conffile {shared_config} changed between"
+            " validation and removal (the installer-authorship marker or"
+            " inventory shape no longer holds) — refusing (post-install"
+            " edits are operator data, never silently deleted)"
+        )
     lines: list[str] = []
     removed = 0
     if dry_run:
         lines.append("dry-run: would run: systemctl disable --now vesma.service")
         if adoptable and adopt_evidence is not None:
             lines.append(f"dry-run: would unlink (adopted conffile): {shared_config}")
+        if pure_stamp:
+            lines.append(f"dry-run: would unlink (installer-authored port stamp): {shared_config}")
         for artifact in reversed(artifacts):
             path = Path(artifact.path)
             if artifact.preserve or artifact.remove_mode == "skip":
@@ -1740,6 +1812,14 @@ def uninstall_system(prefix: Path | None = None, *, dry_run: bool = False) -> Sy
             " content recoverable from the migration snapshot: "
             f"{adopt_evidence.snapshot_dir or 'not recorded'}, source"
             f" home: {adopt_evidence.source_home or 'not recorded'})"
+        )
+    elif pure_stamp:
+        shared_config.unlink()
+        removed += 1
+        lines.append(
+            f"removed: {shared_config} (installer-authored port stamp —"
+            " the ADR-0058 provenance marker and the exact inventory"
+            " shape verified)"
         )
     for artifact in reversed(artifacts):
         path = Path(artifact.path)

@@ -37,6 +37,8 @@ from typing import Any
 
 from vesma.service import fhs, layout, unitgen
 from vesma.service.install import engine_venv, parse_pin_line, read_lock
+from vesma.service.instance import DEFAULT_INSTANCE_ID, InstanceIdError, read_persisted_instance_id
+from vesma.service.instance_registry import RegistryState, load_registry
 from vesma.service.manifest import CONFFILE_NEW_SUFFIX, ComponentManifest, load_installation
 from vesma.service.system_install import (
     REVISION_ROLES,
@@ -3147,6 +3149,327 @@ def _dr27(
     return Finding("DR-27", title, severity, "; ".join(segments), fix_command)
 
 
+# ── DR-28/DR-29: unit origin + restart discipline (ADR-0058 Now-P0b) ────
+
+#: Units of the vesmaro product family share the ``vesma`` filename
+#: prefix but are a FOREIGN surface (never generator-born, never ours to
+#: advise on — the doctor's «не наша запись ≠ лишняя» invariant).
+_FOREIGN_FAMILY_PREFIX = "vesmaro"
+
+#: The injector unit family (ADR-0052): the ONLY sanctioned
+#: ``Restart=always`` + ``StartLimitIntervalSec=0`` carrier (SEC-04) —
+#: exempt from DR-29 by name OR by its template marker.
+_INJECTOR_UNIT_PREFIX = "vesma-mcp-injector"
+_INJECTOR_TEMPLATE_MARKER = "# vesma:template=user-injector"
+
+
+@dataclasses.dataclass(frozen=True)
+class _UnitRow:
+    """One scanned ``vesma*`` unit (both scopes, deduped by realpath)."""
+
+    path: Path
+    scope: str  # "user" | "system"
+    text: str | None  # None = unreadable/too large (an honest degrade)
+    note: str | None = None
+
+
+def _unit_rows(
+    user_dir: Path | None,
+    system_prefix: Path | None,
+) -> list[_UnitRow]:
+    """The DR-28/DR-29 scan corpus: ``vesma*.service`` from the USER unit
+    dir (what systemd --user reads — a hand-dropped TEMP unit lands
+    there too) and the SYSTEM admin + vendor dirs (DR-23's universe,
+    WITHOUT the platform-unit exclusion: the platform units are exactly
+    the ones that must carry the stamp). The ``vesmaro-*`` foreign
+    family is out of scope. Read-only; symlinks deduped by realpath;
+    a unit too large to parse degrades to a note (DR-23's cap)."""
+    targets: list[tuple[Path, str]] = []
+    if user_dir is not None:
+        targets.append((user_dir, "user"))
+    if system_prefix is not None:
+        admin_dir, vendor_dir = _dr23_unit_dirs(system_prefix)
+        targets.append((admin_dir, "system"))
+        targets.append((vendor_dir, "system"))
+    rows: list[_UnitRow] = []
+    seen: set[Path] = set()
+    for directory, scope in targets:
+        if not directory.is_dir():
+            continue
+        for candidate in sorted(directory.glob("vesma*.service")):
+            if candidate.name.startswith(_FOREIGN_FAMILY_PREFIX):
+                continue
+            resolved = Path(os.path.realpath(candidate))
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            try:
+                if candidate.stat().st_size > _DR23_MAX_UNIT_BYTES:
+                    rows.append(
+                        _UnitRow(
+                            path=candidate,
+                            scope=scope,
+                            text=None,
+                            note="unit skipped: too large to parse",
+                        )
+                    )
+                    continue
+                rows.append(
+                    _UnitRow(
+                        path=candidate,
+                        scope=scope,
+                        text=candidate.read_text(encoding="utf-8", errors="replace"),
+                    )
+                )
+            except OSError:
+                rows.append(_UnitRow(path=candidate, scope=scope, text=None, note="unreadable"))
+    return rows
+
+
+def _render_unit_findings(
+    check_id: str,
+    title: str,
+    rows: list[_UnitRow],
+    flagged: list[tuple[Path, str, str]],
+    warn_reason: str,
+    fix_hint: str,
+) -> Finding:
+    """The shared DR-28/DR-29 verdict shape: WARN with the flagged unit
+    list + the recreate hint; OK with the checked count otherwise;
+    unreadable units stay honest notes, never silent."""
+    notes = [f"{row.path} [{row.scope}] ({row.note})" for row in rows if row.note]
+    segments: list[str] = []
+    severity = Severity.OK
+    fix_command: str | None = None
+    if flagged:
+        severity = Severity.WARN
+        segments.append(
+            f"{len(flagged)} unit(s): "
+            + "; ".join(f"{path} [{scope}] — {reason}" for path, scope, reason in flagged)
+            + f". {warn_reason}"
+        )
+        scopes = {scope for _, scope, _ in flagged}
+        if scopes == {"system"}:
+            fix_command = "vesma system install"
+        elif scopes == {"user"}:
+            fix_command = "vesma service install"
+        else:
+            fix_command = (
+                f"{fix_hint} (user: `vesma service install`; system: `vesma system install`)"
+            )
+    checked = sum(1 for row in rows if row.text is not None)
+    segments.append(f"vesma units checked: {checked} (user+system scopes)")
+    if notes:
+        segments.append("; ".join(notes))
+    return Finding(check_id, title, severity, "; ".join(segments), fix_command)
+
+
+def _dr28(
+    user_dir: Path | None = None,
+    system_prefix: Path | None = None,
+) -> Finding:
+    """Unit origin discipline (ADR-0058 Now-P0b, §2): every ``vesma*``
+    unit in BOTH scopes must carry the ``vesma:generator=`` stamp — the
+    only sanctioned birth path is the installer through :mod:`unitgen`.
+    A stampless unit (the 2026-12-17 manual TEMP ``vesma-core.service``
+    class) is invisible to the generator's contract: no StartLimit, no
+    hardening, no regeneration — WARN + the recreate hint. Read-only
+    text scan; ``systemctl`` is never invoked."""
+    title = "unit origin (vesma:generator= stamp)"
+    rows = _unit_rows(
+        user_dir if user_dir is not None else _default_user_unit_dir(),
+        system_prefix if system_prefix is not None else fhs.default_prefix(),
+    )
+    stamp = unitgen.GENERATOR_STAMP_PREFIX
+    flagged = [
+        (row.path, row.scope, "no vesma:generator= stamp — born outside the installer")
+        for row in rows
+        if row.text is not None
+        and not any(line.startswith(stamp) for line in row.text.splitlines())
+    ]
+    return _render_unit_findings(
+        "DR-28",
+        title,
+        rows,
+        flagged,
+        warn_reason=(
+            "Recreate it via the installer (hand edits to generated units"
+            " are overwritten by design)."
+        ),
+        fix_hint="recreate via the installer",
+    )
+
+
+def _is_injector_class(path: Path, text: str) -> bool:
+    """The SEC-04 exemption: by unit name OR by the template marker the
+    generator writes into injector units (heuristic pinned by tests)."""
+    return path.name.startswith(_INJECTOR_UNIT_PREFIX) or _INJECTOR_TEMPLATE_MARKER in text
+
+
+def _dr29(
+    user_dir: Path | None = None,
+    system_prefix: Path | None = None,
+) -> Finding:
+    """Manual restart policy on core-class units (ADR-0058 Now-P0b, §2):
+    ``Restart=always`` + ``StartLimitIntervalSec=0`` on a NON-injector
+    ``vesma*`` unit is the manual-birth signature — generator units carry
+    ``Restart=on-failure`` + ``StartLimit 300/5`` (unitgen), and the
+    injector family is the ONLY sanctioned ``always``+``0`` carrier
+    (SEC-04, exempt by name/marker). A never-give-up core unit crash-
+    loops forever on a busy endpoint (the 2026-12-17 incident shape) —
+    WARN + the recreate hint. Active directives only (commented lines
+    are not policy); read-only."""
+    title = "manual restart policy on core-class units"
+    rows = _unit_rows(
+        user_dir if user_dir is not None else _default_user_unit_dir(),
+        system_prefix if system_prefix is not None else fhs.default_prefix(),
+    )
+    flagged: list[tuple[Path, str, str]] = []
+    for row in rows:
+        if row.text is None:
+            continue
+        active, _commented = unitgen.parse_unit(row.text)
+        if active.get("Restart") != "always":
+            continue
+        if active.get("StartLimitIntervalSec") != "0":
+            continue
+        if _is_injector_class(row.path, row.text):
+            continue
+        flagged.append(
+            (
+                row.path,
+                row.scope,
+                "Restart=always + StartLimitIntervalSec=0 on a core-class unit "
+                "(generator units carry Restart=on-failure + StartLimit 300/5)",
+            )
+        )
+    return _render_unit_findings(
+        "DR-29",
+        title,
+        rows,
+        flagged,
+        warn_reason=(
+            "Recreate it via the installer; the injector's always+0 is the"
+            " sanctioned SEC-04 form and is not flagged."
+        ),
+        fix_hint="recreate via the installer",
+    )
+
+
+def _default_user_unit_dir() -> Path:
+    """``$XDG_CONFIG_HOME/systemd/user`` — where systemd --user reads
+    units (the installed unit's dir; layout §3.2-a.1)."""
+    return layout.installed_unit_path().parent
+
+
+# ── DR-30: instance-id duplicates across discoverable homes ───────────
+
+
+def _dr30(
+    *,
+    registry_reader: Callable[[], RegistryState] | None = None,
+    settings_loader: Callable[[], Any] | None = None,
+    system_root: Path | None = None,
+) -> Finding:
+    """Instance-id uniqueness across discoverable homes (ADR-0058 Now-P0b
+    + §4): the same instance id claimed by TWO homes is the duplicate-
+    identity class the 2026-12-17 incident minted (``e1fb52f1fefe``) —
+    registry rows, hello frames and journal attribution split. Sources,
+    strictly read-only: the instance registry (advisory; a corrupt file
+    degrades to a note, never a crash) + the ``instance-id`` files of the
+    discoverable homes (the current context's user store home + the FHS
+    system root). ``default`` (the reserved shared identity) and absent
+    ids are not duplicates by design. Blocker-class WARN naming both
+    homes; the fix is the unconditional migrate-store re-mint (§4).
+
+    Discoverability is honest about its context: homes under OTHER
+    accounts are not scanned (the doctor reads what its own context can
+    see) — a root run sees the FHS root, a user run sees its own home.
+    """
+    title = "instance-id uniqueness across discoverable homes"
+    claims: dict[str, set[str]] = {}
+    notes: list[str] = []
+
+    reader = registry_reader if registry_reader is not None else load_registry
+    try:
+        state = reader()
+    except Exception as exc:  # advisory source — a failure is a note
+        state = RegistryState(entries=())
+        notes.append(f"instance registry unreadable ({type(exc).__name__}: {exc})")
+    if state.problem is not None:
+        notes.append(state.problem)
+    for entry in state.entries:
+        if entry.instance_id:
+            claims.setdefault(entry.instance_id, set()).add(os.path.realpath(entry.home))
+
+    homes: list[Path] = []
+    loader = settings_loader if settings_loader is not None else _dr30_default_user_home
+    try:
+        homes.append(Path(loader().vesma.data_dir))
+    except Exception as exc:
+        notes.append(f"user store home not discoverable ({type(exc).__name__}: {exc})")
+    try:
+        homes.append(system_root if system_root is not None else fhs.system_data_root())
+    except Exception as exc:
+        notes.append(f"system store home not discoverable ({type(exc).__name__}: {exc})")
+    for home in homes:
+        if not home.is_dir():
+            continue  # absent home = nothing ever minted there (a status, not a finding)
+        try:
+            instance_id = read_persisted_instance_id(home)
+        except InstanceIdError as exc:
+            notes.append(f"{home}: instance-id file invalid ({exc})")
+            continue
+        except OSError as exc:
+            notes.append(f"{home}: instance-id file unreadable ({type(exc).__name__})")
+            continue
+        if instance_id:
+            claims.setdefault(instance_id, set()).add(os.path.realpath(home))
+
+    duplicates = sorted(
+        (
+            (instance_id, homes_set)
+            for instance_id, homes_set in claims.items()
+            if instance_id != DEFAULT_INSTANCE_ID and len(homes_set) > 1
+        ),
+        key=lambda item: item[0],
+    )
+    segments: list[str] = []
+    severity = Severity.OK
+    fix_command: str | None = None
+    if duplicates:
+        severity = Severity.WARN
+        fix_command = "vesma migrate-store"
+        for instance_id, homes_set in duplicates:
+            segments.append(
+                f"BLOCKER class (ADR-0058 §4): instance-id {instance_id} is claimed by "
+                f"{len(homes_set)} homes: {', '.join(sorted(homes_set))} — registry rows, "
+                "hello frames and journal attribution are split; re-identify one home "
+                "via migrate-store (the unconditional instance-id re-mint)"
+            )
+    else:
+        segments.append(
+            f"{len(claims)} distinct instance id(s) over "
+            f"{sum(len(homes_set) for homes_set in claims.values())} home claim(s); "
+            "no duplicates"
+        )
+    if notes:
+        segments.append("; ".join(notes))
+    return Finding("DR-30", title, severity, "; ".join(segments), fix_command)
+
+
+def _dr30_default_user_home() -> Any:
+    """The current context's user store home, resolved WRITE-FREE:
+    ``Settings()`` + ``resolve_paths()`` is pure path math (no config-file
+    load, no layout migration) — the same lenient resolution the registry
+    user-profile writer uses."""
+    from vesma.config import Settings
+
+    settings = Settings()
+    settings.resolve_paths()
+    return settings
+
+
 # ── Runner ────────────────────────────────────────────────────────────
 
 
@@ -3164,7 +3487,10 @@ def run_service_checks() -> list[Finding]:
     (artifacts outside the platform — ArchCom 2026-10-29, 1c2b8d64),
     DR-24 (degraded-mode spool + machine state — ADR-0051, wave W4),
     DR-25 (MCP plane namespace health — ADR-0050 §4/§5, wave W3),
-    DR-26 (MCP token injector, seamless harness access — ADR-0052).
+    DR-26 (MCP token injector, seamless harness access — ADR-0052),
+    DR-28 (unit origin discipline, ADR-0058 Now-P0b §2), DR-29 (manual
+    restart policy on core-class units, ADR-0058 Now-P0b §2), DR-30
+    (instance-id duplicates across discoverable homes, ADR-0058 §4).
     """
     installation: dict[str, ComponentManifest] | None = None
     try:
@@ -3210,6 +3536,9 @@ def run_service_checks() -> list[Finding]:
         ("DR-25", "MCP plane namespace health", _dr25),
         ("DR-26", "MCP token injector (seamless harness access)", _dr26),
         ("DR-27", "graph visibility of registered roots", _dr27),
+        ("DR-28", "unit origin discipline (vesma:generator= stamp)", _dr28),
+        ("DR-29", "manual restart policy on core-class units", _dr29),
+        ("DR-30", "instance-id duplicates across discoverable homes", _dr30),
     ]
     findings: list[Finding] = []
     for check_id, title, check in checks:

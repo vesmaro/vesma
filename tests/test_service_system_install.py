@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from vesma.service import doctor_checks, fhs, unitgen
 from vesma.service import system_install as si
@@ -390,7 +391,15 @@ class TestSy03SystemTreeRights:
         install_system()
         assert not (sim / "run/vesma").exists()  # RuntimeDirectory=, not the installer
         assert not (sim / "var/log/vesma").exists()  # opt-in only (§3.9)
-        assert not (sim / "etc/vesma/config.yaml").exists()  # operator-provisioned
+        # ADR-0058 Now-P0a: the conffile stays operator-provisioned — the
+        # installer seeds ONLY the verified external-port inventory into
+        # it (no operator sections appear).
+        stamped = yaml.safe_load((sim / "etc/vesma/config.yaml").read_text(encoding="utf-8"))
+        assert stamped == {
+            "api": {"port": 8787},
+            "mcp": {"front": {"port": 8790}},
+            "mesh": {"tcp": {"port": 8790}},
+        }
 
     def test_state_records_manifest_owners(self, sim: Path, seams: Seam) -> None:
         install_system()
