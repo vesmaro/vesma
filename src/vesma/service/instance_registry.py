@@ -61,7 +61,12 @@ REGISTRY_FILE_NAME = "instances.json"
 
 @dataclasses.dataclass(frozen=True)
 class InstanceEntry:
-    """One installed instance row (JSON-shaped, wave-0 field set)."""
+    """One installed instance row (JSON-shaped, wave-0 field set).
+
+    ``ports`` (ADR-0058 Now-P0c): the installer-stamped external-port
+    inventory, so claim-vs-claim port conflicts are detectable across
+    profiles. Absent in wave-0 rows — parsed as ``()``.
+    """
 
     profile: str  # "user" | "system"
     home: str  # absolute store-home path
@@ -69,6 +74,7 @@ class InstanceEntry:
     unit: str | None  # the systemd unit file name, when known
     instance_id: str | None  # wave 1 mints it; None at wave 0
     updated_at: str  # ISO-8601
+    ports: tuple[int, ...] = ()  # ADR-0058: the stamped port inventory
 
 
 def to_json_mapping(entry: InstanceEntry) -> dict[str, object]:
@@ -89,6 +95,13 @@ def from_json_mapping(raw: object) -> InstanceEntry | None:
     unit = raw.get("unit")
     instance_id = raw.get("instance_id")
     updated_at = raw.get("updated_at")
+    ports_raw = raw.get("ports")
+    ports: list[int] = []
+    if isinstance(ports_raw, (list, tuple)):
+        for port in ports_raw:
+            if type(port) is not int or not 0 < port <= 65535 or port in ports:
+                continue
+            ports.append(port)
     return InstanceEntry(
         profile=profile,
         home=home,
@@ -96,6 +109,7 @@ def from_json_mapping(raw: object) -> InstanceEntry | None:
         unit=unit if isinstance(unit, str) else None,
         instance_id=instance_id if isinstance(instance_id, str) else None,
         updated_at=updated_at if isinstance(updated_at, str) else "",
+        ports=tuple(sorted(ports)),
     )
 
 
@@ -201,12 +215,14 @@ def _write_rows(rows: list[dict[str, object]]) -> str | None:
     return None
 
 
-def record_user_profile_instance(unit_name: str) -> str | None:
+def record_user_profile_instance(unit_name: str, ports: tuple[int, ...] = ()) -> str | None:
     """Writer for the USER profile installs: resolves the current
     settings leniently (defaults, no config-file demand), mints/loads the
     instance id (ADR-0049 Lock 3, wave 1 — the wave-0 ``None`` placeholder
     is filled from here on) and upserts the row. Advisory — callers print
-    the problem, never raise."""
+    the problem, never raise. ``ports`` (ADR-0058 Now-P0c): the installer
+    publishes the stamped external-port inventory into the row so
+    claim-vs-claim port conflicts are detectable across profiles."""
     from vesma.config import Settings
     from vesma.service.instance import (
         InstanceError,
@@ -223,7 +239,7 @@ def record_user_profile_instance(unit_name: str) -> str | None:
         )
     except (InstanceError, OSError) as exc:
         # Advisory: an unmintable identity still installs — the row
-        # carries instance_id=None and the problem line explains it.
+        # carries instance_id=(None, ports) and the problem line explains it.
         instance_id, mint_problem = None, f"user instance-id mint failed: {exc}"
     problem = record_instance(
         InstanceEntry(
@@ -233,6 +249,7 @@ def record_user_profile_instance(unit_name: str) -> str | None:
             unit=unit_name,
             instance_id=instance_id,
             updated_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            ports=tuple(sorted(set(ports))),
         )
     )
     if mint_problem is not None:
@@ -275,10 +292,11 @@ def _mint_system_instance_id(system_home: Path) -> tuple[str | None, str | None]
     return instance_id, note
 
 
-def record_system_profile_instance(unit_name: str) -> str | None:
+def record_system_profile_instance(unit_name: str, ports: tuple[int, ...] = ()) -> str | None:
     """Writer for the SYSTEM profile installs (the FHS data root is the
     home); wave 1 fills ``instance_id`` (ADR-0049 Lock 3). Advisory —
-    callers print the problem, never raise."""
+    callers print the problem, never raise. ``ports`` (ADR-0058 Now-P0c):
+    the stamped external-port inventory rides into the row (claim view)."""
     from vesma.service import fhs
 
     system_home = fhs.system_data_root()
@@ -291,6 +309,7 @@ def record_system_profile_instance(unit_name: str) -> str | None:
             unit=unit_name,
             instance_id=instance_id,
             updated_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            ports=tuple(sorted(set(ports))),
         )
     )
     if mint_note is not None:

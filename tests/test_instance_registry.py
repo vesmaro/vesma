@@ -31,6 +31,7 @@ from vesma.service.instance_registry import (
     find_conflicts,
     forget_instance,
     forget_profile_instance,
+    from_json_mapping,
     iter_claims,
     load_claims,
     load_registry,
@@ -38,6 +39,7 @@ from vesma.service.instance_registry import (
     record_system_profile_instance,
     record_user_profile_instance,
     registry_path,
+    to_json_mapping,
 )
 
 
@@ -547,3 +549,46 @@ class TestProbeJudge:
         fresh = load_claims()
         assert [r.instance_id for r in fresh.claims] == ["aaa111"]
         assert fresh.stale_claims == ()
+
+
+# ── ADR-0058 integration: installer-published ports ride the claim ──────────
+
+
+def test_wave0_row_ports_roundtrip() -> None:
+    """The wave-0 writer's row carries the installer's port inventory and
+    round-trips through JSON; the claim view inherits it (Now-P0c)."""
+    entry = InstanceEntry(
+        profile="user",
+        home="/tmp/vesma-h",
+        endpoint="http://127.0.0.1:8787",
+        unit="vesma.service",
+        instance_id="abc123def456",
+        updated_at="2026-12-17T00:00:00+00:00",
+        ports=(8787, 8790, 8792),
+    )
+    raw = to_json_mapping(entry)
+    assert list(raw["ports"]) == [8787, 8790, 8792]  # json.dumps renders the array
+    raw = json.loads(json.dumps(raw))  # the honest wire round-trip
+    assert from_json_mapping(raw) == entry
+
+
+def test_wave0_row_ports_absent_parses_empty() -> None:
+    """A pre-ADR-0058 row WITHOUT the ports key parses ports=() (additive
+    schema: old rows stay readable, the claim view degrades honestly)."""
+    raw = {
+        "profile": "system",
+        "home": "/var/lib/vesma",
+        "endpoint": None,
+        "unit": "vesma.service",
+        "instance_id": "abc123def456",
+        "updated_at": "2026-12-17T00:00:00+00:00",
+    }
+    parsed = from_json_mapping(raw)
+    assert parsed is not None
+    assert parsed.ports == ()
+    # garbage ports entries are dropped, not fatal
+    raw2 = dict(raw)
+    raw2["ports"] = [8787, "x", 0, 99999, 8787, 8790]
+    parsed2 = from_json_mapping(raw2)
+    assert parsed2 is not None
+    assert parsed2.ports == (8787, 8790)

@@ -233,6 +233,7 @@ class SystemInstallResult:
     unit_path: Path
     engine_venv: Path
     revisions: tuple[Path, ...]
+    ports: tuple[int, ...] = ()  # the stamped external-port inventory (ADR-0058 Now-P0a)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1289,6 +1290,7 @@ def install_system(prefix: Path | None = None) -> SystemInstallResult:
         unit_path=unit_path,
         engine_venv=engine_symlink,
         revisions=tuple(revisions),
+        ports=tuple(sorted({surface.port for surface in surfaces})),
     )
 
 

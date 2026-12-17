@@ -122,6 +122,7 @@ class InstallResult:
     downgraded: tuple[str, ...]
     daemon_reload: str  # "ok" or "skipped: <reason>"
     binaries: tuple[Path, ...] = ()  # materialized binary child slots (wave Q)
+    ports: tuple[int, ...] = ()  # the stamped external-port inventory (ADR-0058 Now-P0a)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -864,6 +865,7 @@ def install() -> InstallResult:
         downgraded=downgraded,
         daemon_reload=reload_status,
         binaries=tuple(binaries),
+        ports=tuple(sorted({surface.port for surface in surfaces})),
     )
 
 

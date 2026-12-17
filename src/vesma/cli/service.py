@@ -164,8 +164,9 @@ def service_install(
         console.print(style, Text(line))
     console.print(f"[green]Service installed ({result.unit_path}).[/green]")
     # ADR-0049 wave 0: the registry is ADVISORY — a write problem is a
-    # reported line, never an install failure.
-    problem = record_user_profile_instance(result.unit_path.name)
+    # reported line, never an install failure. ADR-0058 Now-P0c: the row
+    # carries the stamped port inventory (claim-vs-claim port conflicts).
+    problem = record_user_profile_instance(result.unit_path.name, ports=result.ports)
     if problem is not None:
         console.print("[yellow]⚠[/yellow]", Text(problem))
 
