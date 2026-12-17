@@ -273,6 +273,27 @@ class TestStatusAllDeep:
         # 9102 is claimed (aaa111) — its holder is not a deep-sweep finding
         assert out.count("live endpoint outside the registry") == 1
 
+    def test_deep_survives_a_malformed_yaml_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Quality QF-1 (cascade round 3, pinned round 4): a hand-edited
+        config.yaml that no longer PARSES (malformed YAML text) must
+        degrade --deep to the honest «config unreadable» n/a line — a
+        diagnostic command never dies on the operator's broken file."""
+        config = tmp_path / "broken.yaml"
+        config.write_text("api: {port: [unclosed\n  bad indent: ]{\n", encoding="utf-8")
+        monkeypatch.setenv("VESMA_CONFIG", str(config))
+        _units(monkeypatch, [])
+        _listen(monkeypatch, set())
+        result = _run("--all", "--deep")
+        assert result.exit_code == 0, _flat(result.output)
+        out = _flat(result.output)
+        assert "deep sweep: n/a" in out
+        assert "config unreadable" in out
+        # the honest degradation, not a traceback panel
+        assert "Traceback" not in out
+        assert "live endpoint outside the registry" not in out
+
     def test_without_deep_flag_the_sweep_does_not_run(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

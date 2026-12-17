@@ -1107,6 +1107,19 @@ class TestForgetHomeRows:
         assert forget_home_rows(home="/srv/store/") is None
         assert load_claims().claims == ()
 
+    def test_data_dir_spelling_matches_too(self, _hermetic_system_registry: Path) -> None:
+        """Fix round 4 (Security F-W4-SEC-1): rows recorded under the
+        canonical ``<home>/data`` spelling retire when the caller hands
+        the retirement the plain home — a shape disagreement between the
+        writer and the mover (the flat pre-2.1 source class) must not
+        leave stale rows behind. The never-raises advisory contract is
+        untouched (no real paths are consulted)."""
+        claim(_claim(scope="user", home="/srv/store/data", instance_id="oldone1"))
+        assert record_instance(_entry(profile="user", home="/srv/store/data")) is None
+        assert forget_home_rows(home="/srv/store") is None
+        assert load_claims().claims == ()
+        assert load_registry().entries == ()
+
     def test_no_row_is_the_normal_case(self, _hermetic_system_registry: Path) -> None:
         assert forget_home_rows(home="/never/recorded") is None
 

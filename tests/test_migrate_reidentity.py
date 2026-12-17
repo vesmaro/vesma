@@ -523,12 +523,102 @@ def test_apply_drops_the_source_rows_and_keeps_the_destination_current(
     assert state.problems == ()
 
 
+def test_flat_source_rows_are_retired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _hermetic_system_registry: Path
+) -> None:
+    """Fix round 4 (Security F-W4-SEC-1): a FLAT pre-2.1 source keeps its
+    db at the home root — ``_resolve_layout`` yields ``data_dir == home``
+    — and its registry rows record home == the home root. Round 3 aimed
+    the retirement at ``plan.source_home / "data"``: a path that does not
+    exist for a flat source, so the flat rows silently survived the move
+    (each kept the OLD identity — false «foreign instance-id» noise).
+    The retirement must target the SHAPE-AWARE ``layout.data_dir``, and
+    the flat-form row key must be dropped."""
+    from vesma.service import instance_registry
+    from vesma.service.instance_registry import (
+        InstanceClaim,
+        InstanceEntry,
+        claim,
+        load_claims,
+        record_instance,
+    )
+
+    home = make_source_home(tmp_path)
+    flat_data_root = home  # data_dir == home for the flat pre-2.1 layout
+    target = tmp_path / "new-home"
+
+    def fake_registry_path() -> Path:
+        return tmp_path / "state" / "vesma" / "instances.json"
+
+    monkeypatch.setattr(instance_registry, "registry_path", fake_registry_path)
+    monkeypatch.setattr("vesma.service.instance_registry.user_registry_path", fake_registry_path)
+    # flat-form rows: recorded against the home ROOT, before the move
+    claim(
+        InstanceClaim(
+            instance_id=SOURCE_ID,
+            profile="user",
+            home=str(flat_data_root),
+            ports=(8787, 8790),
+            unit="vesma.service",
+            scope="user",
+            updated_at="2026-12-18T00:00:00+00:00",
+        )
+    )
+    assert (
+        record_instance(
+            InstanceEntry(
+                profile="user",
+                home=str(flat_data_root),
+                endpoint=None,
+                unit="vesma.service",
+                instance_id=SOURCE_ID,
+                updated_at="2026-12-18T00:00:00+00:00",
+            )
+        )
+        is None
+    )
+
+    # flatten the source to the pre-2.1 layout: db AND id file at the root
+    (home / "data" / "mnemos.db").rename(home / "mnemos.db")
+    (home / "data" / ID_FILE_NAME).rename(home / ID_FILE_NAME)
+    (home / "data").rmdir()
+
+    result = _apply_user(home, target)
+    assert result.exit_code == 0, _output(result)
+    dest_id = (target / "data" / ID_FILE_NAME).read_text(encoding="utf-8").strip()
+    assert dest_id != SOURCE_ID
+
+    # the flat-form source rows are GONE (claim + wave-0) — the round-3
+    # defect left BOTH behind (the retirement path <home>/data does not
+    # exist for a flat source, so forget_home_rows matched nothing)
+    state = load_claims()
+    surviving_source_claims = [row for row in state.claims if row.home == str(flat_data_root)]
+    assert surviving_source_claims == [], (
+        f"{len(surviving_source_claims)} flat-form claim row(s) survived the move — "
+        "the retirement must target the shape-aware layout.data_dir "
+        "(fix round 4, Security F-W4-SEC-1)"
+    )
+    surviving_source_entries = [
+        entry
+        for entry in instance_registry.load_registry().entries
+        if entry.home == str(flat_data_root)
+    ]
+    assert surviving_source_entries == [], (
+        f"{len(surviving_source_entries)} flat-form wave-0 row(s) survived the move — "
+        "the retirement must target the shape-aware layout.data_dir "
+        "(fix round 4, Security F-W4-SEC-1)"
+    )
+
+
 def test_system_target_retires_the_source_registry_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """QF-4 (cascade wave 3): the SYSTEM migration leg wires the source
     retirement — rows recorded for the source home (user registry +
-    claims) do not survive the move as foreign-instance noise."""
+    claims) do not survive the move as foreign-instance noise. Fix
+    round 4 (QF-4 repair): the claim fixture records the PRODUCTION row
+    key (``<home>/data``) — the plain-home spelling never occurs in
+    production claims and made the claim assert vacuous."""
     state = tmp_path / "state"
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
     monkeypatch.setattr(
@@ -556,7 +646,7 @@ def test_system_target_retires_the_source_registry_rows(
         ir_mod.InstanceClaim(
             instance_id=SOURCE_ID,
             profile="user",
-            home=str(home),
+            home=str(home / "data"),  # the production row key (<home>/data)
             ports=(8787, 8790),
             unit="vesma-core.service",
             scope="user",
@@ -569,7 +659,14 @@ def test_system_target_retires_the_source_registry_rows(
     report = sm.run_migration(plan)
     assert report.instance_id_rebind is not None
     # the source rows are RETIRED (deletion-not-refresh: the source keeps
-    # its old id file by design — the row would lie about the identity)
+    # its old id file by design — the row would lie about the identity).
+    # The user wave-0 registry is what load_registry reads here; the
+    # system-scope registry file is the hermetic-seam stub (empty in this
+    # scenario — its retirement leg is covered by the stub's own tests).
     assert ir_mod.load_registry().entries == ()
-    assert all(claim.home != str(home / "data") for claim in ir_mod.iter_claims())
-    assert ir_mod.load_registry().entries == ()  # both scopes clean
+    source_claims = [c for c in ir_mod.iter_claims() if c.home == str(home / "data")]
+    assert source_claims == [], (
+        f"{len(source_claims)} claim row(s) survived the move keyed on the "
+        "source data home — a retired row keeps the OLD identity and reads "
+        "as a foreign holder (fix round 4, QF-4)"
+    )
