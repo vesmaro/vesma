@@ -1107,9 +1107,20 @@ def probe_claim(
     )
 
 
-def find_conflicts(ports: Iterable[int], *, scope: str) -> list[Conflict]:
+def find_conflicts(
+    ports: Iterable[int],
+    *,
+    scope: str,
+    state: ClaimsState | None = None,
+) -> list[Conflict]:
     """The claim-collision judge (ADR-0058 §3): every recorded claim
     whose ports intersect ``ports``, with live-probe evidence attached.
+
+    ``state`` (fix round 2, Quality F-5): a pre-loaded merged claims read
+    — a caller that already read the registries (the installer judge
+    needs the problems channel anyway) passes it here so ONE read serves
+    both the problems and the conflicts; ``None`` (the default) reads
+    fresh, preserving the standalone behavior.
 
     Verdicts, per intersection:
 
@@ -1135,10 +1146,10 @@ def find_conflicts(ports: Iterable[int], *, scope: str) -> list[Conflict]:
             f"unknown conflict scope {scope!r} — expected one of {list(CLAIM_SCOPES)}"
         )
     wanted = {int(p) for p in ports}
-    state = load_claims()
-    stale_keys = {(row.scope, row.home) for row in state.stale_claims}
+    merged = load_claims() if state is None else state
+    stale_keys = {(row.scope, row.home) for row in merged.stale_claims}
     conflicts: list[Conflict] = []
-    for candidate in (*state.claims, *state.stale_claims):
+    for candidate in (*merged.claims, *merged.stale_claims):
         if not any(p in wanted for p in candidate.ports):
             continue
         evidence = probe_claim(candidate)
@@ -1258,15 +1269,21 @@ def judge_install_ports(
       judge is the live probe); problems never block an install alone.
     """
     wanted = {int(p) for p in ports}
+    # ONE registry read serves both the problems channel and the judge
+    # (fix round 2, Quality F-5); the pre-loaded state rides into
+    # find_conflicts so the merged view is read exactly once.
     state = load_claims()
-    conflicts = find_conflicts(wanted, scope=scope)
+    conflicts = find_conflicts(wanted, scope=scope, state=state)
+    from vesma.service.instance import is_self_holder
+
     refusals: list[str] = []
     problems = list(state.problems)
     for conflict in conflicts:
         holder = conflict.live_holder_id
         if holder is None:
             continue
-        if own_instance_id is not None and holder == own_instance_id:
+        # the ONE self-holder rule — shared with the live preflight
+        if own_instance_id is not None and is_self_holder(holder, own_instance_id):
             if scope == "system" and not system_registry_confirms(own_instance_id):
                 # Security F-2 (fix round 2): a SYSTEM-scope self-skip is
                 # corroborated by the root-written registry — a same-uid

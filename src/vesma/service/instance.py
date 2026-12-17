@@ -326,6 +326,22 @@ def preflight_api_port(host: str, port: int, *, timeout_s: float = 1.0) -> None:
     )
 
 
+def is_self_holder(holder_id: str | None, own_instance_id: str | None) -> bool:
+    """The idempotent re-install rule, ONE primitive for both consumers
+    (the live port preflight and the claim judge, ADR-0058 §3): a live
+    port holder is THIS profile's own instance iff it ANSWERED the
+    identity probe with the target home's persisted id.
+
+    A ``None`` on either side is never self: an unidentified holder is a
+    collision, and an install without a persisted id never skips. The
+    skip/refusal TEXTS stay with the callers (the preflight names
+    surfaces, the judge names claims) — the DECISION lives here so the
+    rule cannot drift between the two gates. Scope-specific hardening
+    (the SYSTEM leg's registry corroboration) layers ON TOP of this
+    primitive, it does not replace it."""
+    return holder_id is not None and own_instance_id is not None and holder_id == own_instance_id
+
+
 def identify_http_holder(host: str, port: int, *, timeout_s: float = 2.0) -> str | None:
     """The holder's instance id via ``GET /health`` + the instance
     header, or ``None`` when the holder does not identify itself
@@ -407,6 +423,7 @@ __all__ = [
     "ensure_instance_id",
     "id_file_path",
     "identify_http_holder",
+    "is_self_holder",
     "preflight_api_port",
     "re_mint_instance_id",
     "read_persisted_instance_id",

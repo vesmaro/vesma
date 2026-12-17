@@ -781,28 +781,32 @@ def _daemon_reload() -> str:
     return "ok"
 
 
-def _resolve_port_surfaces() -> tuple[tuple[port_inventory.PortSurface, ...], Any, list[str]]:
+def _resolve_port_surfaces() -> tuple[
+    tuple[port_inventory.PortSurface, ...], Any, list[str], str | None
+]:
     """The profile's port inventory, live-checked (ADR-0058 Now-P0a §1).
 
     Loads the profile settings the way ``serve`` would, inventories the
     externally occupiable ports and probes each listening surface. Any
     refusal or unusable config becomes :class:`InstallError` — the
     installer never guesses ports and never proceeds past a confirmed
-    collision. Returns ``(surfaces, settings, gate_lines)`` — the
-    settings ride along because the claim judge (§3) and the stamp target
-    need the SAME resolution the probe just verified; ``gate_lines``
-    carry the preflight's self-re-install skips (the idempotent
-    re-install gate, §3).
+    collision. Returns ``(surfaces, settings, gate_lines, own_instance_id)``
+    — the settings ride along because the claim judge (§3) and the stamp
+    target need the SAME resolution the probe just verified;
+    ``gate_lines`` carry the preflight's self-re-install skips (the
+    idempotent re-install gate, §3); ``own_instance_id`` is the target
+    home's persisted id read EXACTLY ONCE here (fix round 2, Quality
+    F-5) — the caller passes the same value to the claim judge instead
+    of re-reading the id file.
     """
     try:
         from vesma.config import load_settings
 
         settings = load_settings()
         surfaces = port_inventory.inventory_ports(settings)
-        gate_lines = port_inventory.preflight_inventory(
-            surfaces, own_instance_id=_persisted_home_id(settings)
-        )
-        return surfaces, settings, list(gate_lines or ())
+        own_instance_id = _persisted_home_id(settings)
+        gate_lines = port_inventory.preflight_inventory(surfaces, own_instance_id=own_instance_id)
+        return surfaces, settings, list(gate_lines or ()), own_instance_id
     except port_inventory.PortInventoryError as exc:
         raise InstallError(str(exc)) from exc
     except Exception as exc:
@@ -888,7 +892,7 @@ def install() -> InstallResult:
     #     port-war class never repeats silently). The inventory is then
     #     stamped into the profile config right after the canonical dirs
     #     exist (step 1).
-    surfaces, settings, gate_lines = _resolve_port_surfaces()
+    surfaces, settings, gate_lines, own_instance_id = _resolve_port_surfaces()
     report.extend(gate_lines)
 
     # 0c. The claim-registry judge (ADR-0058 §3, fix wave): the recorded
@@ -896,10 +900,11 @@ def install() -> InstallResult:
     #     a confirmed live holder refuses the install loudly (holder
     #     named); registry read problems ride the refusal/report (a
     #     half-read registry is never silently judged). Runs while the
-    #     live probe is the judge and the file is advisory only.
+    #     live probe is the judge and the file is advisory only. The
+    #     persisted id arrives from the single read above (F-5).
     ports = tuple(sorted({surface.port for surface in surfaces}))
     refusals, registry_problems = instance_registry.judge_install_ports(
-        ports, scope="user", own_instance_id=_persisted_home_id(settings)
+        ports, scope="user", own_instance_id=own_instance_id
     )
     if refusals:
         raise InstallError("; ".join((*refusals, *registry_problems)).rstrip("; "))

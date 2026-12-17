@@ -183,7 +183,7 @@ def preflight_inventory(
     Returns the self-skip report lines (empty on a quiet world);
     callers treat a ``None`` return from test seams as no lines.
     """
-    from vesma.service.instance import identify_http_holder
+    from vesma.service.instance import identify_http_holder, is_self_holder
 
     skipped: list[str] = []
     for surface in surfaces:
@@ -194,7 +194,9 @@ def preflight_inventory(
         except EndpointBusyError as exc:
             if own_instance_id is not None:
                 holder = identify_http_holder(surface.probe_host, surface.port)
-                if holder == own_instance_id:
+                # the ONE self-holder rule (fix round 2, Quality F-5) —
+                # the decision primitive is shared with the claim judge
+                if is_self_holder(holder, own_instance_id):
                     if confirm_scope == "system":
                         from vesma.service.instance_registry import system_registry_confirms
 
