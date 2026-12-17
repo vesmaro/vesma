@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **CLI save receipts carry the store identity** (incident 2026-12-17: a wrong-store write — harness shells anchor `VESMA_CONFIG` at a fallback store while the served store lives elsewhere — was invisible in an id-only receipt, the "confabulated receipts" class) (`src/vesma/cli/main.py` `_print_saved` now prints `→ store <db_path>` on every CLI save surface — add / ingest url / ingest file; additive text only; tests `tests/test_save_receipt_store_identity.py`).
+
+### Added
+
+- **Doctor check «Store DB files» — the DB-filename split-brain guard** (incident 2026-12-17: a legacy `mnemos.db` and a 6.x `vesma.db` in one data dir made `serve` and the CLI open different files while each face reported healthy stats) (`src/vesma/cli/doctor.py` `_check_store_db_files` — WARN when both files hold a memories table, WARN with a rename hint when a legacy-named DB sits alone, PASS for a single `vesma.db`, WARN when none exists; registered in `_SETTINGS_CHECKS`; strictly read-only; tests `tests/test_doctor_store_db_files.py`, 4 pins).
+
 ## [6.23.0] — 2026-12-17
 
 ### Added

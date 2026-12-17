@@ -135,6 +135,66 @@ def _check_data_dir(settings: Any) -> CheckResult:
     return CheckResult("Data dir", CheckStatus.PASS, f"{data_dir} (writable, {size_str})")
 
 
+def _check_store_db_files(settings: Any) -> CheckResult:
+    """No DB-filename split-brain: one memories DB per data dir.
+
+    Incident 2026-12-17: with a legacy-named ``mnemos.db`` and a 6.x
+    ``vesma.db`` in the same data dir, ``serve`` opened one file while CLI
+    tools created/answered from the other — writes landed in one store
+    while reads answered from the other, and each face reported healthy
+    stats. Fail loudly while the condition holds.
+    """
+    data_dir = settings.vesma.data_dir
+    current = data_dir / "vesma.db"
+    legacy = data_dir / "mnemos.db"
+
+    def _memories_count(path: Any) -> int | None:
+        if not path.exists():
+            return None
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+            try:
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+                    ).fetchone()
+                    is None
+                ):
+                    return None
+                return int(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return None
+
+    cur_rows = _memories_count(current)
+    leg_rows = _memories_count(legacy)
+
+    if cur_rows is not None and leg_rows is not None:
+        return CheckResult(
+            "Store DB files",
+            CheckStatus.WARN,
+            f"split-brain risk: both {current.name} ({cur_rows} memories) and {legacy.name} "
+            f"({leg_rows} memories) exist in {data_dir} — serve and CLI tools may open "
+            "different files; unify on vesma.db and rename the legacy file aside",
+        )
+    if leg_rows is not None:
+        return CheckResult(
+            "Store DB files",
+            CheckStatus.WARN,
+            f"{legacy.name} ({leg_rows} memories) uses the 6.0-era filename — the CLI "
+            f"defaults to {current.name} and may create a parallel store; rename it to "
+            "vesma.db so every face opens the same file",
+        )
+    if cur_rows is None:
+        return CheckResult(
+            "Store DB files",
+            CheckStatus.WARN,
+            f"no memories DB found at {data_dir} (expected {current.name})",
+        )
+    return CheckResult("Store DB files", CheckStatus.PASS, f"{current.name} ({cur_rows} memories)")
+
+
 def _check_vault(settings: Any) -> CheckResult:
     """Vault path exists, is writable, and count markdown files."""
     vault = settings.vesma.vault_path
@@ -1236,6 +1296,7 @@ def _host_venv_from_box_note() -> str | None:
 # Settings-dependent checks (take the resolved settings object).
 _SETTINGS_CHECKS = (
     _check_data_dir,
+    _check_store_db_files,
     _check_vault,
     _check_sqlite,
     _check_vector_store,
