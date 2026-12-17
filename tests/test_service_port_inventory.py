@@ -153,6 +153,16 @@ class TestInventoryComposition:
         assert surface.probe_host == "127.0.0.1"
         assert surface.config_key == "api.port"
 
+    def test_default_inventory_is_exactly_three_roles_no_tls_front(self) -> None:
+        """QA pin (fix round 2): the DEFAULT inventory carries exactly the
+        three vesma-owned roles — api, mesh.tcp, mcp.front. The foreign
+        ``tls-front`` surface (``vesmaro-tls-front`` — another product's
+        port) is NEVER part of the inventory: the installer stamps THREE
+        ports (ADR-0058 §1 amendment)."""
+        roles = [s.role for s in pi.inventory_ports(_Settings())]
+        assert sorted(roles) == ["api", "mcp.front", "mesh.tcp"]
+        assert "tls-front" not in roles
+
 
 # ── the live probe (real sockets) ─────────────────────────────────────
 
