@@ -1142,8 +1142,9 @@ class TestForgetHomeRows:
         caller must not retire or alter a row recorded under the plain
         home spelling. The hermetic registry holds exactly that one row,
         so exact equality pins the survivor count and its identity
-        fields (the fixtures' ports/unit/updated_at ride along verbatim
-        by the keep-rows-verbatim contract)."""
+        fields (the keep-filter preserves survivor rows as their
+        original dicts, never rewriting them; the fixtures' remaining
+        fields — endpoint, ports, unit, updated_at — are unasserted)."""
         claim(_claim(scope="user", home="/srv/store", instance_id="plain001"))
         assert record_instance(_entry(profile="user", home="/srv/store")) is None
         assert forget_home_rows(home="/srv/store/data") is None
@@ -1390,3 +1391,18 @@ class TestClaimProbeOverlap:
         # identity-starved listener rides alongside the never-dialed port
         assert sorted(probe.unprobed_ports) == [8787, 8790]
         assert set(probe.listening_ports) & set(probe.unprobed_ports) == {8787}
+
+
+class TestForgetHomeRowsSystemScope:
+    """Design (cascade round 9): the SYSTEM-scope entries side of
+    ``forget_home_rows`` was never exercised — a refactor breaking the
+    entries filter for the system document would leave false wave-0 rows
+    behind after a move (the recurring «foreign instance-id» class)."""
+
+    def test_system_profile_row_is_retired_by_home(self, _hermetic_system_registry: Path) -> None:
+        assert record_instance(_entry(profile="system", home="/srv/system-store")) is None
+        assert forget_home_rows(home="/srv/system-store") is None
+        # read through the fixture's own path (the by-value import would
+        # bypass the hermetic monkeypatch)
+        doc = json.loads(_hermetic_system_registry.read_text(encoding="utf-8"))
+        assert doc.get("instances") == []
