@@ -163,6 +163,12 @@ from vesma.schema_stamp import (
 )
 from vesma.service import fhs
 from vesma.service.home_lock import WriterLockBusyError, writer_lock
+from vesma.service.instance import (
+    ID_FILE_NAME,
+    InstanceIdError,
+    re_mint_instance_id,
+    read_persisted_instance_id,
+)
 
 __all__ = [
     "CANONICAL_DB_NAME",
@@ -182,6 +188,7 @@ __all__ = [
     "AlreadyMigratedError",
     "ConfigMigrationError",
     "DiscoveryRefusedError",
+    "IdentityRebind",
     "InstallStateDriftError",
     "InsufficientSpaceError",
     "InvalidSourceError",
@@ -1261,7 +1268,8 @@ def _materialize_target(
     staging: Path,
     *,
     progress: Callable[[str], None] | None = None,
-) -> dict[str, int]:
+    source_instance_id: str | None = None,
+) -> dict[str, Any]:
     """Build the 6.0 target from the verified snapshot; re-slag in place.
 
     C14 fast path: when the plan carries ZERO rewrite counters (a 6.0
@@ -1298,6 +1306,13 @@ def _materialize_target(
     for item in _snapshot_data_files(
         src_data, main_db_name, flat_layout=src_data == snapshot.layout.home
     ):
+        if item.name == ID_FILE_NAME:
+            # ADR-0058 §4 (incident 2026-12-17): the source's instance-id
+            # NEVER rides into the destination — a copied id is a
+            # split-brain hazard (identity = (home, endpoint) per
+            # ADR-0049). The destination is minted fresh below; the
+            # snapshot keeps the source's own id for rollback fidelity.
+            continue
         target = dst_data / item.name
         if item.is_file():
             if _is_sqlite(item):
@@ -1368,7 +1383,22 @@ def _materialize_target(
         finally:
             conn.close()
 
-    # Write the idempotence marker (paths + numbers only).
+    # ADR-0058 §4: unconditional destination re-identity (no opt-out —
+    # the archcom verdict). The staging data dir carries NO copied id
+    # (the exclusion above); the destination is minted fresh either way
+    # and — defense in depth — a stale id that ever leaks into staging
+    # would be REPLACED here (the re-mint's return value surfaces as
+    # destination_prior).
+    destination_prior, fresh_id = re_mint_instance_id(dst_data)
+    rebind = IdentityRebind(
+        old=source_instance_id,
+        new=fresh_id,
+        destination_prior=destination_prior or None,
+    )
+
+    # Write the idempotence marker (paths + numbers only) + the rebind
+    # provenance (ADR-0058 §4: old→new rides the migrate journal
+    # artifact; instance ids are non-secret identifiers).
     marker_doc = {
         "migrated_at": datetime.now(UTC).isoformat(),
         "records": row_count,
@@ -1377,6 +1407,7 @@ def _materialize_target(
         "trust_markers_kept": trust_markers_kept,
         "fast_path": fast_path,
         "tool": "vesma migrate-store",
+        "instance_id": {"old": rebind.old, "new": rebind.new},
     }
     _marker_file(dst_data).write_text(
         json.dumps(marker_doc, indent=2, sort_keys=True), encoding="utf-8"
@@ -1389,6 +1420,7 @@ def _materialize_target(
         "duplicates_removed": duplicates_removed,
         "trust_markers_kept": trust_markers_kept,
         "fast_path": int(fast_path),
+        "instance_id_rebind": rebind,
     }
 
 
@@ -1997,6 +2029,15 @@ def _sha256_parity_problems(snapshot_root: Path, staging_root: Path) -> list[str
     }
     problems: list[str] = []
     for rel in sorted(set(snap_files) | set(stag_files)):
+        if rel == Path(ID_FILE_NAME):
+            # ADR-0058 §4: the instance-id is DELIBERATELY one-sided —
+            # the snapshot keeps the source's own id (the rollback
+            # artifact must restore the source identity), staging never
+            # carries it and holds a FRESH mint instead. Equal bytes on
+            # both sides cannot happen (the mint always re-mints), and a
+            # leaked copied id would still surface through the re-mint's
+            # destination_prior provenance.
+            continue
         src = snap_files.get(rel)
         dst = stag_files.get(rel)
         if src is None:
@@ -2396,12 +2437,19 @@ def _plan_publish_entries(
     """The publish map: staging ``data/*`` flattens ONTO the data root
     (store home == data root), ``vault/`` keeps its name, the config goes
     to its own plane (cross-filesystem by design). ``overwrite_ok`` marks
-    the C3 disposition where the target conffile exists but is EMPTY (the
-    ratified "empty file gets the write" case)."""
+    the two SANCTIONED replacement cases: the C3 disposition where the
+    target conffile exists but is EMPTY (the ratified "empty file gets
+    the write" case), and the fresh instance-id replacing the
+    destination's own prior id (ADR-0058 §4 — a booted-but-empty system
+    profile carries one; its value is recorded in the rebind provenance
+    before the overwrite)."""
     entries: list[_PublishEntry] = []
     staged_data = staging / "data"
     for child in sorted(staged_data.iterdir()):
-        entries.append(_PublishEntry(child, data_root / child.name, cross_fs=False))
+        overwrite = child.name == ID_FILE_NAME
+        entries.append(
+            _PublishEntry(child, data_root / child.name, cross_fs=False, overwrite_ok=overwrite)
+        )
     if (staging / "vault").is_dir():
         entries.append(_PublishEntry(staging / "vault", data_root / "vault", cross_fs=False))
     overwrite_config = (
@@ -2857,6 +2905,12 @@ def _planned_files_for(layout: _StoreLayout, target_home: Path, target: str) -> 
     for path in _snapshot_data_files(
         layout.data_dir, layout.db_path.name, flat_layout=layout.data_dir == layout.home
     ):
+        if path.name == ID_FILE_NAME:
+            # ADR-0058 §4: identity is NEVER carried — the destination is
+            # minted fresh on apply (re-identity is unconditional, no
+            # opt-out). Skipped HERE so the plan listing stays equal to
+            # the publish map (cascade P2-2).
+            continue
         if path.is_file():
             planned.append(
                 PlannedFile(
@@ -2890,6 +2944,28 @@ def _planned_files_for(layout: _StoreLayout, target_home: Path, target: str) -> 
 
 
 @dataclass(frozen=True)
+class IdentityRebind:
+    """ADR-0058 §4 provenance of the unconditional destination re-mint.
+
+    ``old`` — the SOURCE home's instance id: what the incident class
+    duplicated into the destination and what the ``aud`` claims of
+    already-issued agent tokens point at; ``None`` when the source
+    carried no id (a 5.x store) or the file was damaged (a loud warning
+    rides the report instead). ``new`` — the destination's freshly
+    minted id (every apply mints AGAIN — deliberately not idempotent).
+    ``destination_prior`` — an id found at the DESTINATION side despite
+    the identity handover: the system data root's own prior id (a
+    booted-but-empty system profile legitimately carries one) or a leak
+    into the staging tree (defense-in-depth telemetry; ``None`` = none —
+    the normal case for a fresh user target).
+    """
+
+    old: str | None
+    new: str
+    destination_prior: str | None = None
+
+
+@dataclass(frozen=True)
 class MigrationReport:
     """Final report: paths and numbers only (privacy contract)."""
 
@@ -2918,6 +2994,9 @@ class MigrationReport:
     ownership_applied: bool = False
     remaining_cargo: tuple[str, ...] = ()
     rollback_notes: tuple[str, ...] = ()
+    # ADR-0058 §4: old→new provenance of the unconditional re-mint
+    # (None on a report constructed outside the mover's apply legs).
+    instance_id_rebind: IdentityRebind | None = None
 
 
 def _cleanup_staging(staging: Path) -> None:
@@ -3165,10 +3244,49 @@ def run_migration(
         raise HomeWriterLockBusyError(str(exc)) from exc
 
 
+def _source_instance_id_for_provenance(layout: _StoreLayout, warnings: list[str]) -> str | None:
+    """The source home's instance id for the ADR-0058 §4 rebind provenance.
+
+    Best-effort BY DESIGN: an absent file returns ``None`` (a 5.x source
+    predates instance identity); a DAMAGED file returns ``None`` plus a
+    loud warning — the read exists only to report what the already-issued
+    tokens' ``aud`` pointed at, never as a trust input: the destination
+    gets a fresh identity either way, so a damaged source id must not
+    block the operator's data move.
+    """
+    try:
+        return read_persisted_instance_id(layout.data_dir)
+    except InstanceIdError:
+        warnings.append(
+            "the source instance-id file is present but damaged — rebind "
+            "provenance 'old' is unavailable (the destination still gets "
+            "a freshly minted identity; ADR-0058 §4)"
+        )
+        return None
+
+
+def _destination_prior_id_for_provenance(data_root: Path, warnings: list[str]) -> str | None:
+    """The destination data root's own prior instance id, if any (ADR-0058
+    §4 provenance of the sanctioned publish-time overwrite). Best-effort
+    with the same doctrine as the source-side read: absent → ``None``; a
+    DAMAGED file → ``None`` plus a loud warning (the overwrite is
+    unconditional either way — only the attribution is lost)."""
+    try:
+        return read_persisted_instance_id(data_root)
+    except InstanceIdError:
+        warnings.append(
+            "the destination's prior instance-id file is damaged — its "
+            "value is unavailable for the rebind provenance (the fresh "
+            "identity still replaces it; ADR-0058 §4)"
+        )
+        return None
+
+
 def _run_user_migration(plan: MigrationPlan) -> MigrationReport:
     """The B3 5.x → 6.0 namespace move (explicit ``--to`` path)."""
     warnings = list(plan.quiesce_warnings)
     layout = _resolve_layout(plan.source_home)
+    source_instance_id = _source_instance_id_for_provenance(layout, warnings)
 
     # Re-run the quiesce gate WITH WAL sampling right before the copy.
     fatal, extra_warnings = quiesce_problems(
@@ -3197,7 +3315,9 @@ def _run_user_migration(plan: MigrationPlan) -> MigrationReport:
 
     config_plan: ConfigPlan | None = None
     try:
-        applied = _materialize_target(snapshot, plan.staging_dir)
+        applied = _materialize_target(
+            snapshot, plan.staging_dir, source_instance_id=source_instance_id
+        )
         target_db = plan.staging_dir / "data" / CANONICAL_DB_NAME
         moved_dbs = _moved_sqlite_dbs(plan.staging_dir / "data")
         stamped = _stamp_staged_databases(plan.staging_dir / "data")
@@ -3257,6 +3377,7 @@ def _run_user_migration(plan: MigrationPlan) -> MigrationReport:
         verification=verification,
         warnings=tuple(warnings),
         fast_path=bool(applied.get("fast_path", False)),
+        instance_id_rebind=applied["instance_id_rebind"],
     )
 
 
@@ -3279,6 +3400,7 @@ def _run_system_migration(
 
     warnings = list(plan.quiesce_warnings)
     layout = _resolve_layout(plan.source_home)
+    source_instance_id = _source_instance_id_for_provenance(layout, warnings)
     # C6, unconditional for the system run: every source open is read-only
     # (even owner-equivalent — a RW open would checkpoint-and-remove a WAL,
     # and the source must stay byte-identical). The foreign-source check
@@ -3335,7 +3457,9 @@ def _run_system_migration(
 
     # Phase 2 — staging build from the verified snapshot.
     emit("[system migrate] 2/7 staging build")
-    applied = _materialize_target(snapshot, plan.staging_dir, progress=progress)
+    applied = _materialize_target(
+        snapshot, plan.staging_dir, progress=progress, source_instance_id=source_instance_id
+    )
     emit(
         f"[system migrate] staging: {applied['records']} records, "
         f"fast_path={bool(applied['fast_path'])}"
@@ -3437,6 +3561,17 @@ def _run_system_migration(
             + ", ".join(present)
             + " — refusing to publish over it (C1/C5)"
         )
+    # ADR-0058 §4: the destination's OWN prior id (a booted-but-empty
+    # system profile carries one) is replaced by the fresh mint at
+    # publish (the sanctioned overwrite); its value lands in the rebind
+    # provenance BEFORE the overwrite. A damaged prior file degrades to
+    # a warning — the overwrite is unconditional either way, only the
+    # attribution is lost.
+    destination_prior = _destination_prior_id_for_provenance(data_root, warnings)
+    if destination_prior is not None:
+        applied["instance_id_rebind"] = replace(
+            applied["instance_id_rebind"], destination_prior=destination_prior
+        )
     published: list[_PublishEntry] = []
     try:
         _fsync_tree(plan.staging_dir)
@@ -3520,6 +3655,7 @@ def _run_system_migration(
         config_final_path=config_final,
         ownership_applied=ownership_applied,
         remaining_cargo=plan.remaining_cargo,
+        instance_id_rebind=applied["instance_id_rebind"],
     )
 
 

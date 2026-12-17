@@ -129,6 +129,8 @@ def _plan_payload(plan: MigrationPlan) -> dict[str, Any]:
         "vault_present": plan.vault_present,
         "config_present": plan.config_present,
         "fast_path": plan.fast_path,
+        # ADR-0058 §4: identity is never carried — apply mints fresh.
+        "instance_id_remint_planned": True,
         "source_wal_bytes": plan.wal_bytes,
         "quiesce_warnings": list(plan.quiesce_warnings),
         "planned_files": [
@@ -173,6 +175,16 @@ def _report_payload(report: MigrationReport) -> dict[str, Any]:
         "verification": report.verification,
         "warnings": list(report.warnings),
     }
+    # ADR-0058 §4: the rebind provenance (old may be None — a 5.x source
+    # or a damaged source id file; destination_prior non-None means the
+    # destination carried its own prior id — the sanctioned system-profile
+    # replacement — or a staging leak the re-mint caught).
+    if report.instance_id_rebind is not None:
+        payload["instance_id"] = {
+            "old": report.instance_id_rebind.old,
+            "new": report.instance_id_rebind.new,
+            "destination_prior": report.instance_id_rebind.destination_prior,
+        }
     if report.config is not None:
         payload["config"] = {
             "source_config": (
@@ -231,6 +243,11 @@ def _print_plan(plan: MigrationPlan) -> None:
         )
     console.print(f"    vault present: {plan.vault_present}")
     console.print(f"    config present: {plan.config_present}")
+    console.print(
+        "    instance identity: the destination is minted FRESH on --apply "
+        "(ADR-0058 §4 — the source's instance-id is never carried; agent "
+        "tokens bound to the old id rotate after apply)"
+    )
     if plan.target == SYSTEM_TARGET:
         if plan.remaining_cargo:
             console.print("  [bold]NOT carried (the mover moves the store only)[/bold]")
@@ -284,6 +301,28 @@ def _print_report(report: MigrationReport) -> None:
     console.print(f"  target:   {report.target_home}")
     console.print(f"  snapshot: {report.snapshot_dir} (rollback artifact)")
     console.print(f"  records:  {report.records}")
+    rebind = report.instance_id_rebind
+    if rebind is not None:
+        if rebind.old:
+            # ADR-0058 §4: the price of the re-mint is announced in stdout
+            # (aud-bound agent tokens invalidate until the rotator runs).
+            console.print(
+                f"  [yellow]instance identity re-minted: {rebind.old} → {rebind.new}; "
+                f"tokens with aud={rebind.old} invalidated — run the token rotator "
+                "/ vesma integration update[/yellow]"
+            )
+        else:
+            console.print(
+                f"  instance identity minted fresh: {rebind.new} "
+                "(the source home carried no instance-id)"
+            )
+        if rebind.destination_prior:
+            console.print(
+                f"  [yellow]warning: the destination carried a prior instance-id "
+                f"({rebind.destination_prior}) — replaced by the re-mint "
+                "(the system profile's own prior identity; ADR-0058 §4)"
+                "[/yellow]"
+            )
     console.print(f"  mnemos:<subtype> -> vesma:<subtype>:  {report.tag_subtypes_rewritten}")
     console.print(f"  project:mnemos -> project:vesma:      {report.project_slug_rewritten}")
     console.print(f"  duplicate tags removed:               {report.duplicates_removed}")

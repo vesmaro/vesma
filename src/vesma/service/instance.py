@@ -189,6 +189,42 @@ def _minted_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def re_mint_instance_id(data_dir: Path) -> tuple[str, str]:
+    """Migration re-identity (ADR-0058 §4): replace the home's id with a
+    fresh mint; return ``(old, new)``.
+
+    A copied instance-id is a split-brain hazard: identity per ADR-0049
+    is the pair (store home, endpoint), so a store home reached by a
+    mover is a NEW instance and must never inherit the source's id
+    (incident 2026-12-17: ``migrate-store`` duplicated the PROD id
+    ``e1fb52f1fefe`` into the system data root — false attribution plus
+    cross-instance confusion of ``aud``-bound agent tokens). Unconditional
+    by archcom verdict — deliberately no opt-out.
+
+    Mechanics: read the prior id (a DAMAGED prior file raises
+    :class:`InstanceIdError` — the operator stays in charge of deleting
+    an identity that cannot be attributed), unlink the old file, then
+    re-create it exclusively through :func:`_persist_instance_id` (0600,
+    private dir; the file owner is the effective writer — a root-run
+    system-target migration hands ownership to the manifest role owner
+    through its C4 ownership pass). The replace is unlink-then-create,
+    not rename-atomic, on purpose: a crash inside the window leaves the
+    home WITHOUT an identity — the safe side of the failure (the first
+    boot mints fresh via :func:`ensure_instance_id`), where a stale
+    copied id would be the unsafe side.
+
+    Returns ``(old, new)``; ``old == ""`` when the home carried no prior
+    id (the normal case after the mover's copy-tree exclusion). The
+    repeated call always mints AGAIN — re-identity is deliberately not
+    idempotent (a pinned contract: no memoized identity anywhere).
+    """
+    prior = read_persisted_instance_id(data_dir)
+    if prior is not None:
+        id_file_path(data_dir).unlink()
+    fresh = _persist_instance_id(data_dir, _minted_id())
+    return (prior or "", fresh)
+
+
 def current_instance_id(data_dir: Path) -> str:
     """READ-ONLY identity for response surfaces (the API header).
 
@@ -356,6 +392,7 @@ __all__ = [
     "ensure_instance_id",
     "id_file_path",
     "preflight_api_port",
+    "re_mint_instance_id",
     "read_persisted_instance_id",
     "resolve_requested_instance_id",
     "runtime_instance_dir",

@@ -378,13 +378,17 @@ def test_flat_layout_home_root_non_data_never_becomes_data(
     )
     assert result.exit_code == 0, result.output
 
-    # Plan == fact: planned data targets are EXACTLY what landed (marker aside).
+    # Plan == fact: planned data targets are EXACTLY what landed, aside
+    # from the mover-written marker and the FRESHLY MINTED instance-id
+    # (ADR-0058 §4: identity is never a planned carry; the mint is a
+    # deliberate destination-side extra).
     actual_data = {
         p.relative_to(target).as_posix()
         for p in (target / "data").iterdir()
-        if p.name != ".migrate-store-applied.json"
+        if p.name not in (".migrate-store-applied.json", "instance-id")
     }
     assert planned_data == actual_data
+    assert (target / "data" / "instance-id").is_file()
 
     # No dup anywhere: stale config.yaml, vault, logs, cache are not data.
     assert not (target / "data" / "config.yaml").exists()
@@ -736,7 +740,7 @@ def test_unexpected_crash_mid_apply_cleans_staging(
     """A non-typed exception mid-apply still leaves no staging residue."""
     import vesma.store_migration as sm
 
-    def exploding(snapshot: Any, staging: Path) -> dict[str, int]:
+    def exploding(snapshot: Any, staging: Path, **kwargs: Any) -> dict[str, Any]:
         staging.mkdir(parents=True)
         (staging / "data").mkdir()
         (staging / "data" / "half-written.db").write_bytes(b"partial")
@@ -764,7 +768,7 @@ def test_base_exception_mid_apply_cleans_staging(
     (e.g. KeyboardInterrupt) must not leave staging behind either."""
     import vesma.store_migration as sm
 
-    def interrupted(snapshot: Any, staging: Path) -> dict[str, int]:
+    def interrupted(snapshot: Any, staging: Path, **kwargs: Any) -> dict[str, Any]:
         staging.mkdir(parents=True)
         raise KeyboardInterrupt
 
@@ -1272,8 +1276,8 @@ def test_verification_failure_exit_6_cleans_up(
 
     real_materialize = sm._materialize_target
 
-    def tampering(snapshot: Any, staging: Path) -> dict[str, int]:
-        counters = real_materialize(snapshot, staging)
+    def tampering(snapshot: Any, staging: Path, **kwargs: Any) -> dict[str, Any]:
+        counters = real_materialize(snapshot, staging, **kwargs)
         conn = sqlite3.connect(str(staging / "data" / "vesma.db"))
         try:
             conn.execute("UPDATE memories SET content = content || ' tampered'")
