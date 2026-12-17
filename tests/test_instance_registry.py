@@ -1142,11 +1142,13 @@ class TestForgetHomeRows:
         caller must not retire or alter a row recorded under the plain
         home spelling. The hermetic registry holds exactly that one row,
         so exact equality pins the survivor count, its identity fields
-        AND the profile (cascade round 10, Design/QA/Docs: a flipped
-        profile must not pass silently) — the keep-filter preserves
-        survivor rows as their original dicts, never rewriting them; the
-        fixtures' remaining fields — endpoint, ports, unit, updated_at —
-        are unasserted)."""
+        AND the profile — cascade round 10, Design/QA/Docs: a flipped
+        profile must not pass silently; cascade round 11, Security/
+        Quality: profile-scope TRANSPOSITIONS are pinned separately on
+        the parser (test_claim_profile_scope_distinct_fields). The
+        keep-filter preserves survivor rows as their original dicts,
+        never rewriting them; the fixtures' remaining fields — endpoint,
+        ports, unit, updated_at — are unasserted."""
         claim(_claim(scope="user", home="/srv/store", instance_id="plain001"))
         assert record_instance(_entry(profile="user", home="/srv/store")) is None
         assert forget_home_rows(home="/srv/store/data") is None
@@ -1408,3 +1410,27 @@ class TestForgetHomeRowsSystemScope:
         # bypass the hermetic monkeypatch)
         doc = json.loads(_hermetic_system_registry.read_text(encoding="utf-8"))
         assert doc.get("instances") == []
+
+
+class TestClaimProfileScopeDistinctFields:
+    """Security/Quality (cascade round 11): ``profile`` and ``scope`` are
+    distinct fields ON PURPOSE (src:513-515 — they coincide for vesma's
+    own flows). The survivor pins above cannot see a profile↔scope
+    TRANSPOSITION (the fixtures always build profile=scope), so the
+    parser contract is pinned directly on ``_claim_from_json``."""
+
+    def test_parser_keeps_profile_and_scope_distinct(self) -> None:
+        from vesma.service.instance_registry import _claim_from_json
+
+        raw = {
+            "instance_id": "dstn111",
+            "profile": "user",
+            "home": "/srv/store",
+            "ports": [8787],
+            "unit": "vesma.service",
+            "scope": "system",
+            "updated_at": "2026-12-18T00:00:00+00:00",
+        }
+        parsed = _claim_from_json(raw)
+        assert parsed is not None
+        assert (parsed.profile, parsed.scope) == ("user", "system")
