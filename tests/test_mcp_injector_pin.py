@@ -21,6 +21,13 @@ on every upstream answer — an identity change mid-session (id swapped or
 header gone) kills the injector loudly before any foreign byte reaches
 the client, while opt-out mode stays unchanged.
 
+Fix round 2 (cascade F-1) moves the first check BEFORE the credential:
+every fresh upstream connection is gated by a credential-free /health
+probe (mismatch / absent / unverifiable = the same loud deaths), and the
+credentialed request rides the verified socket. The byte-level pins live
+in tests/test_mcp_injector_probe_gate.py; the match test below mirrors
+the no-credential pin onto the mid-flight gate probe.
+
 Drift pins alongside: the probe is the injector's OWN outbound request
 (never through the client path-allowlist, never carrying Authorization);
 without a pin a down plane still serves (opt-out must not change proxy
@@ -272,10 +279,13 @@ def test_pin_match_one_info_line_and_serves(pin_upstream: _UpstreamState, tmp_pa
     assert "pinned to instance pin-target-aaaa" in stderr
     assert stderr.count("pinned to instance") == 1  # exactly one INFO line
     assert rc == 0  # SIGTERM graceful stop
-    # the startup probe reached the upstream exactly once, unauthenticated
-    (probe,) = pin_upstream.health_requests
-    assert (probe.method, probe.path) == ("GET", PIN_PROBE_PATH)
-    assert "authorization" not in probe.header_names
+    # the startup probe AND the forward's connection gate both reached the
+    # upstream unauthenticated — F-1 fix round: the credentialed request
+    # rides the connection only after its credential-free probe verified it
+    startup_probe, gate_probe = pin_upstream.health_requests
+    for probe in (startup_probe, gate_probe):
+        assert (probe.method, probe.path) == ("GET", PIN_PROBE_PATH)
+        assert "authorization" not in probe.header_names
 
 
 # ── outcome 2: mismatch ───────────────────────────────────────────────────
