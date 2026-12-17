@@ -27,8 +27,9 @@ def _hermetic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         lambda prefix=None: tmp_path / "system-state" / "instances.json",
         raising=False,
     )
-    # Settings()-derived config sources must not leak the operator's real
-    # config file into the --deep sweep (defaults + explicit env only).
+    # The --deep sweep resolves its ports through load_settings() (fix
+    # round 2): with HOME faked and VESMA_CONFIG deleted, no operator
+    # config file leaks into the sweep (defaults + explicit env only).
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("VESMA_CONFIG", raising=False)
     # The 7-column table must not crop its cells at the CliRunner's
@@ -243,6 +244,35 @@ class TestStatusAllDeep:
         assert "9102" in _flat(result.output)
         assert "hidden1" in _flat(result.output)
 
+    def test_deep_resolves_ports_through_the_config_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Quality F-1 (fix round 2): --deep promises config-declared
+        ports, so the sweep must resolve through load_settings() — the
+        config FILE participates (the loader the installer judges with) —
+        not bare Settings() (env + defaults only). An operator's
+        non-default api.port in config.yaml is exactly the blind spot
+        --deep exists to close: a holder on that port must be found."""
+        config = tmp_path / "operator.yaml"
+        config.write_text(
+            "api: {port: 8999}\nmesh: {tcp: {port: 9102}}\nmcp: {front: {port: 9103}}\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("VESMA_CONFIG", str(config))
+        for var in ("VESMA_API__PORT", "VESMA_MESH__TCP__PORT", "VESMA_MCP__FRONT__PORT"):
+            monkeypatch.delenv(var, raising=False)
+        claim(_claim(instance_id="aaa111", ports=(9102,)))
+        _listen(monkeypatch, {8999})  # a holder sits on the CONFIG-declared api port
+        _holder(monkeypatch, "cfgport1")
+        _units(monkeypatch, [])
+        result = _run("--all", "--deep")
+        assert result.exit_code == 0
+        out = _flat(result.output)
+        assert "live endpoint outside the registry" in out
+        assert "8999" in out and "cfgport1" in out
+        # 9102 is claimed (aaa111) — its holder is not a deep-sweep finding
+        assert out.count("live endpoint outside the registry") == 1
+
     def test_without_deep_flag_the_sweep_does_not_run(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -347,6 +377,82 @@ class TestStatusAllProbeBudget:
         out = _flat(result.output)
         assert "unprobed (budget exhausted" in out
         assert "silent (stale claim)" not in out
+
+
+class TestStatusAllBudgetKeepsProvenVerdicts:
+    """Fix round 2 (cascade design finding): a partial probe budget never
+    masks a verdict the judge has ALREADY proven — a row whose holder is
+    named (own or FOREIGN) renders its verdict with the unprobed remainder
+    riding additively, and the foreign row keeps its findings line. The
+    mixed evidence shape (live_holder_id + unprobed_ports on ONE row) is
+    injected through the probe_claim seam: probe_claim's own spend order
+    (the TCP phase completes before the identity phase, and a spent budget
+    never revives) cannot produce it natively today — the pins guard the
+    RENDERER for any evidence shape, now and after the judge evolves."""
+
+    def _mixed_probe_claim(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        target_id: str,
+        *,
+        holder_id: str,
+        listening: tuple[int, ...],
+        unprobed: tuple[int, ...],
+    ) -> None:
+        from vesma.service import instance_registry as reg
+
+        real = reg.probe_claim
+
+        def mixed(claim_row: Any, *, host: str = reg.PROBE_HOST, budget: Any = None) -> Any:
+            if claim_row.instance_id == target_id:
+                return reg.ClaimProbe(
+                    claim=claim_row,
+                    live_holder_id=holder_id,
+                    listening_ports=listening,
+                    unprobed_ports=unprobed,
+                )
+            return real(claim_row, host=host, budget=budget)
+
+        monkeypatch.setattr(reg, "probe_claim", mixed)
+
+    def test_foreign_verdict_survives_partial_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        claim(_claim(instance_id="aaa111", ports=(9301, 9302)))
+        self._mixed_probe_claim(
+            monkeypatch,
+            "aaa111",
+            holder_id="foreign777",
+            listening=(9301,),
+            unprobed=(9302,),
+        )
+        _units(monkeypatch, [])
+        result = _run("--all")
+        assert result.exit_code == 0
+        out = _flat(result.output)
+        assert "FOREIGN holder (foreign777)" in out  # the verdict, not masked
+        assert "; unprobed (budget exhausted: 9302)" in out  # remainder rides additively
+        assert "endpoint holds a foreign instance-id" in out  # findings keep the row
+        assert "foreign777" in out
+        assert "probe budget exhausted, 1 endpoints unprobed: 9302" in out
+
+    def test_own_holder_verdict_survives_partial_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        claim(_claim(instance_id="aaa111", ports=(9301, 9302)))
+        self._mixed_probe_claim(
+            monkeypatch,
+            "aaa111",
+            holder_id="aaa111",
+            listening=(9301,),
+            unprobed=(9302,),
+        )
+        _units(monkeypatch, [])
+        result = _run("--all")
+        assert result.exit_code == 0
+        out = _flat(result.output)
+        assert "live (aaa111); unprobed (budget exhausted: 9302)" in out
+        assert "endpoint holds a foreign instance-id" not in out
+        assert "registry claim without a live endpoint" not in out
+        assert "probe budget exhausted, 1 endpoints unprobed: 9302" in out
 
 
 class TestDeepSweepStaleBlindSpot:

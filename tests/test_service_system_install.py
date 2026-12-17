@@ -1538,3 +1538,127 @@ class TestSystemPreflightConfirmationWiring:
         assert gate_lines == []
         assert recorded["own_instance_id"] == "sysown1"
         assert recorded["confirm_scope"] == "system"
+
+
+# ── ADR-0058 §3 QA pins (fix round 2): the SYSTEM judge + claim leg ───
+
+
+class TestSystemJudgeAndClaimPins:
+    """The SYSTEM installer's judge + claim are load-bearing (ADR-0058
+    §3, fix wave): before this class existed, deleting either leg broke
+    NO test. Two pins:
+
+    (a) a foreign LIVE holder — a REAL loopback HTTP ``/health`` answering
+        a foreign ``X-Vesma-Instance-Id`` (the user-leg busy_instance
+        pattern), judge re-armed from the suite-wide autouse stub —
+        refuses ``install_system`` loudly, naming the holder id, BEFORE
+        the first tree mutation;
+    (b) a completed install leaves a claim row in the SYSTEM registry
+        carrying the FULL stamped port inventory.
+    """
+
+    @pytest.fixture
+    def real_judge(self, no_claim_judge_probes: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+        """Re-arm the REAL find_conflicts for judge pins (the suite-wide
+        autouse stub answers no-conflicts for installer wiring tests)."""
+        from vesma.service import instance_registry as reg
+
+        monkeypatch.setattr(reg, "find_conflicts", no_claim_judge_probes)
+        return no_claim_judge_probes
+
+    @pytest.fixture
+    def real_holder(self) -> Any:
+        """A REAL loopback HTTP server answering /health with a foreign
+        instance id — the judge's identity probe must attribute it
+        end-to-end (no fake seams on this path)."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from vesma.service.instance import INSTANCE_HEADER
+
+        holder_id = "sysforeign1"
+
+        class _Health(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path != "/health":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header(INSTANCE_HEADER, holder_id)
+                self.end_headers()
+                self.wfile.write(b'{"status": "ok"}')
+
+            def log_message(self, *args: Any) -> None:  # silence the test log
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), _Health)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield int(server.server_address[1]), holder_id
+        server.shutdown()
+        server.server_close()
+
+    @staticmethod
+    def _foreign_claim(port: int) -> Any:
+        """A USER-scope claim already holding ``port`` — the judge
+        searches BOTH scopes (the 2026-12-17 incident was cross-scope)."""
+        from vesma.service.instance_registry import InstanceClaim, claim
+
+        claim(
+            InstanceClaim(
+                instance_id="victim9",
+                profile="user",
+                home="/opt/other-profile",
+                ports=(port,),
+                unit="vesma-other.service",
+                scope="user",
+                updated_at="2026-12-17T00:00:00+00:00",
+            )
+        )
+
+    def test_foreign_live_holder_refuses_system_install(
+        self,
+        sim: Path,
+        seams: Seam,
+        real_judge: Any,
+        real_holder: Any,
+    ) -> None:
+        port, holder_id = real_holder
+        # The system inventory resolves from the FHS conffile: pre-stamp a
+        # FREE dynamic api port so the foreign claim's port intersects it
+        # (canon ports stay untouched — a dev box may run vesma on them).
+        config = sim / "etc/vesma/config.yaml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(f"api: {{port: {port}}}\n", encoding="utf-8")
+        self._foreign_claim(port)
+        with pytest.raises(SystemInstallError) as excinfo:
+            install_system()
+        message = str(excinfo.value)
+        assert holder_id in message  # the holder is NAMED
+        assert "refusing to install" in message
+        assert "status --all" in message  # the diagnosis advice
+        # the refusal lands BEFORE the first tree mutation
+        assert not (sim / "var/lib/vesma/install-state.yaml").exists()
+        assert not (sim / "usr/local/lib/sysusers.d").exists()
+
+    def test_install_records_system_claim_with_full_inventory(self, sim: Path, seams: Seam) -> None:
+        from vesma.service import instance_registry as reg
+
+        result = install_system()
+        assert any(
+            line.startswith("claim: recorded in the system registry") for line in result.lines
+        )
+        assert reg.system_registry_path().is_file()  # the SYSTEM registry, under sim
+        state = reg.load_claims()
+        rows = [row for row in state.claims if row.scope == "system"]
+        assert len(rows) == 1
+        row = rows[0]
+        assert row.profile == "system"
+        assert row.unit == "vesma.service"
+        assert row.home == str(sim / "var/lib/vesma")
+        assert row.instance_id != ""  # minted/reused through the canonical mint
+        # the FULL stamped inventory — every surface lands in the claim:
+        assert row.ports == (8787, 8790)
+        assert tuple(sorted(set(result.ports))) == row.ports
