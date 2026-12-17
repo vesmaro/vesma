@@ -234,6 +234,14 @@ ALLOW=(
   '_MNEMOS_RE'                               # W5 audit tool (card f8b10b20): legacy-name matcher id
   "LIKE 'mcp__mnemos__%'"                    # W5 audit SQL: legacy-prefixed tool_name rows
   '"tool":"mcp__%mnemos%'                    # W5 audit SQL: legacy tool spelling inside row data
+  # ADR-0058 Now-P0a/P0b foreign-surface carve-out (TL sign-off 2026-12-17):
+  # the foreign product family (org=vesmaro stays as publisher; product=vesma)
+  # is a live coordinate — recognizing ``vesmaro-*`` units as FOREIGN is the
+  # DR-28/29/30 feature (cf. the DR23 dual-recognition window above).
+  'vesmaro-tls-front'         # foreign tls-front surface name (P0a port-inventory docstring)
+  '_FOREIGN_FAMILY_PREFIX'    # doctor functional constant naming the foreign family (P0b)
+  'vesmaro product family'    # doctor DR-28/29 docstring naming the foreign family (P0b)
+  '``vesmaro-*`` foreign'     # doctor scan-corpus docstring naming foreign units (P0b)
 )
 
 # Rename-ledger docs (sweep 2026-10-30): their ENTIRE content is an
