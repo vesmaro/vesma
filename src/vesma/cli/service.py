@@ -459,7 +459,7 @@ def _deep_sweep_lines(claims: tuple[InstanceClaim, ...]) -> list[str]:
         # seams, and these must route through it (no stale import bindings).
         if not registry.port_listening(registry.PROBE_HOST, port):
             continue
-        holder = instance_mod._identify_http_holder(registry.PROBE_HOST, port)
+        holder = instance_mod.identify_http_holder(registry.PROBE_HOST, port)
         who = f"answers as {holder}" if holder else "does not identify itself"
         lines.append(f"live endpoint outside the registry: port {port} {who}")
     return lines

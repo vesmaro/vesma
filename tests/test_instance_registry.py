@@ -270,9 +270,11 @@ def _listen(monkeypatch: pytest.MonkeyPatch, ports: set[int]) -> None:
 
 
 def _holder(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
+    # The judge dials the PUBLIC identity primitive (fix wave): the seam
+    # moved off the private name when it stopped being cross-module.
     monkeypatch.setattr(
-        "vesma.service.instance._identify_http_holder",
-        lambda host, port: value,
+        "vesma.service.instance.identify_http_holder",
+        lambda host, port, **_: value,
     )
 
 

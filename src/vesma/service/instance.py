@@ -326,14 +326,22 @@ def preflight_api_port(host: str, port: int, *, timeout_s: float = 1.0) -> None:
     )
 
 
-def _identify_http_holder(host: str, port: int) -> str | None:
-    """The holder's instance id via ``/health`` + the instance header, or
-    ``None`` when the holder does not identify itself (best-effort
-    attribution — the refusal itself never depends on the probe)."""
+def identify_http_holder(host: str, port: int, *, timeout_s: float = 2.0) -> str | None:
+    """The holder's instance id via ``GET /health`` + the instance
+    header, or ``None`` when the holder does not identify itself
+    (best-effort attribution — refusal logic never depends on the probe).
+
+    The PUBLIC identity-probe primitive of this module: the claim judge
+    (:mod:`vesma.service.instance_registry`) and the ``status --all``
+    deep sweep call THIS, not the private name. The default 2.0 s budget
+    sits under the ADR-0058 §6 3 s probe ceiling; ``timeout_s`` lets a
+    caller tune it honestly (a shorter budget trades identification for
+    latency, never correctness).
+    """
     url = f"http://{host}:{port}/health"
     try:
         with urllib.request.urlopen(  # nosec B310 - loopback identity probe of the configured bind address
-            url, timeout=2.0
+            url, timeout=timeout_s
         ) as response:
             raw: object | None = response.headers.get(INSTANCE_HEADER)
     except (urllib.error.URLError, OSError, ValueError):
@@ -341,6 +349,13 @@ def _identify_http_holder(host: str, port: int) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     return raw.strip()
+
+
+def _identify_http_holder(host: str, port: int) -> str | None:
+    """The private two-arg form (the preflight's intra-module caller and
+    the historical test seam) — a thin delegate to
+    :func:`identify_http_holder` with the default budget."""
+    return identify_http_holder(host, port)
 
 
 def effective_mesh_socket_path(settings: Any) -> str:
@@ -391,6 +406,7 @@ __all__ = [
     "effective_mesh_socket_path",
     "ensure_instance_id",
     "id_file_path",
+    "identify_http_holder",
     "preflight_api_port",
     "re_mint_instance_id",
     "read_persisted_instance_id",

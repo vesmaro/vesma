@@ -737,17 +737,17 @@ class ClaimProbe:
 def probe_claim(claim_row: InstanceClaim, *, host: str = PROBE_HOST) -> ClaimProbe:
     """The live-probe judge for one claim (ADR-0058 §3): TCP-connect
     each claimed port, then ``GET /health`` → ``X-Vesma-Instance-Id`` —
-    reusing ``vesma.service.instance._identify_http_holder``, the very
-    probe serve-side preflight uses (its 2.0 s timeout sits under the
-    ADR-0058 §6 3 s ceiling). The first identifying port wins;
-    unidentified listeners are evidence, never identification."""
+    reusing ``vesma.service.instance.identify_http_holder`` (the PUBLIC
+    identity primitive; its 2.0 s timeout sits under the ADR-0058 §6 3 s
+    ceiling). The first identifying port wins; unidentified listeners
+    are evidence, never identification."""
     listening = tuple(p for p in claim_row.ports if port_listening(host, p))
     holder: str | None = None
     if listening:
         from vesma.service import instance as instance_mod
 
         for port in listening:
-            holder = instance_mod._identify_http_holder(host, port)
+            holder = instance_mod.identify_http_holder(host, port)
             if holder is not None:
                 break
     return ClaimProbe(claim=claim_row, live_holder_id=holder, listening_ports=listening)
