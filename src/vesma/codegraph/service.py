@@ -44,6 +44,7 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol
 
+from vesma.codegraph import file_palette as file_palette_mod
 from vesma.codegraph import incremental as incremental_mod
 from vesma.codegraph import repo_map as repo_map_mod
 from vesma.codegraph import tool_palette as tool_palette_mod
@@ -244,6 +245,19 @@ def _root_reachability(root: str) -> tuple[str, str]:
             "read may still be invisible to this context",
         )
     return "error", f"path component {path!r} cannot be stat'ed (errno {err})"
+
+
+#: W1 (ArchCom 2026-12-14 tools-audit contract): every unreadable-root
+#: refusal ENDS with the operator's one-command escape — the grant opens
+#: the traversal chain for the service user. The ``<root>`` spelling
+#: keeps the full path in the RAISED message (the tool layer and the
+#: CLI render it); audit rows stay basename-clean because
+#: :func:`_refusal_reason` collapses every absolute-path spelling —
+#: the hint's path spelling included — before the reason rides the
+#: ``graph_audit`` table.
+def grant_hint(root: str) -> str:
+    """The refusal suffix pointing at the grant command for one root."""
+    return f"run `vesma graph grant {root}`"
 
 
 def _refusal_reason(exc: Exception, *roots: str | None) -> str:
@@ -527,7 +541,7 @@ class CodeGraphService:
             if state == "unreadable":
                 raise GraphConfinementError(
                     f"project {project.name!r} registered root {root!r} is not readable "
-                    f"from the server context ({detail})"
+                    f"from the server context ({detail}) — {grant_hint(root)}"
                 )
             raise GraphConfinementError(
                 f"project {project.name!r} registered root {root!r} is not a usable "
@@ -609,7 +623,8 @@ class CodeGraphService:
                 raise GraphConfinementError(
                     f"{what} root {root!r} is not readable from the server context: "
                     f"{detail} — the graph indexes inside an isolated service "
-                    "(register only roots this process can actually read)"
+                    "(register only roots this process can actually read) — "
+                    f"{grant_hint(root)}"
                 )
             if state == "ok":
                 raise GraphConfinementError(f"{what} root {root!r} exists but is not a directory")
@@ -863,7 +878,7 @@ class CodeGraphService:
                     f"project {project.name!r} old root {old[0]!r} is not readable from "
                     f"the server context ({old_detail}) — repoint refuses: ghosthood "
                     "cannot be verified, and a repoint purges the existing index; "
-                    "verify the tree on the host, then retry"
+                    f"verify the tree on the host, then retry — {grant_hint(old[0])}"
                 )
             if old and old_state == "error":
                 raise GraphConfinementError(
@@ -965,6 +980,38 @@ class CodeGraphService:
             )
             raise
         payload = self._index_payload(result)
+        # W1 (ArchCom 2026-12-14): a REAL run that indexed ZERO files is
+        # the unreadable-root symptom — the walker saw nothing, published
+        # an empty graph and every consumer silently saw no symbols. The
+        # no-change statuses are excluded (``fresh`` always counts the
+        # unchanged files, ``in-progress`` reports no counts at all), so
+        # ordinary runs are untouched; the auto path (watch poll /
+        # first-index) rides this same method. LOG-ONLY by contract:
+        # the payload and the audit row stay byte-identical — this is
+        # observability, not a new response field.
+        if result.files_indexed == 0 and result.status not in (
+            incremental_mod.STATUS_FRESH,
+            incremental_mod.STATUS_IN_PROGRESS,
+        ):
+            if result.parse_errors:
+                logger.warning(
+                    "codegraph: index of %s (%s) completed with 0 files and %d parse "
+                    "error(s) — the tree WAS reached but nothing parsed; inspect "
+                    "`vesma graph status %s` before re-indexing",
+                    registered.graph_key,
+                    registered.root,
+                    len(result.parse_errors),
+                    registered.graph_key,
+                )
+            else:
+                logger.warning(
+                    "codegraph: index of %s (%s) completed with 0 files — nothing was "
+                    "visible to the walker, likely a permissions/confinement wall "
+                    "around the root; %s",
+                    registered.graph_key,
+                    registered.root,
+                    grant_hint(registered.root),
+                )
         # Issue #449: the allowlist un-poison is EXPLICIT — every
         # non-empty removal gets its own audit row (reason
         # ``allowlist-unpoison``) on every path that reaches here,
@@ -986,20 +1033,21 @@ class CodeGraphService:
         if no_change:
             payload["staleness"] = None  # nothing changed; no fake freshness
             return payload
+        details: dict[str, Any] = {
+            "nodes": result.nodes,
+            "edges": result.edges,
+            "files": result.files_indexed,
+            "poisoned": len(result.poisoned),
+            "parse_errors": len(result.parse_errors),
+            "incremental": result.incremental,
+        }
         self._audit.record(
             registered.graph_key,
             "index" if pre_files == 0 else "reindex",
             actor,
             session=sess,
             reason=reason,
-            details={
-                "nodes": result.nodes,
-                "edges": result.edges,
-                "files": result.files_indexed,
-                "poisoned": len(result.poisoned),
-                "parse_errors": len(result.parse_errors),
-                "incremental": result.incremental,
-            },
+            details=details,
         )
         # A successful publish lifts the auto-path suspension (PG-0.5
         # fix-slice): manual runs and the watch poll both ride this
@@ -1166,19 +1214,25 @@ class CodeGraphService:
     # ── tool 1b: tool_palette_section (assemble injection) ─────────────────
 
     def tool_palette_section(self, project_id: str, *, budget_tokens: int) -> dict[str, Any] | None:
-        """The graph-tool-palette section (card 9b7f2772, wave N4): the
-        project's cached tool set — CLI commands, MCP tools, Make
-        targets, scripts, REST-route count — in a HARD token sub-budget,
-        for injection into ``assemble_context``.
+        """The project tool-palette section (card 9b7f2772, wave N4;
+        file source card 4a80aa51, wave W7): the project's tool set in
+        a HARD token sub-budget, for injection into
+        ``assemble_context``.
+
+        Source precedence (W7): a ``docs/project/palette.md`` in the
+        registered root REPLACES the graph-derived body — same flag,
+        same sub-budget, same PG6 gate. Any file absence, unreadability,
+        oversize or zero-row parse degrades to the graph-derived body
+        below (never to an empty section); a PG6 finding on the file
+        body drops the whole section (fail-closed, same as the graph
+        body — no fallback around the scan).
 
         Same headroom discipline as :meth:`repo_map_section` (ADR-0030
         §B.3): the section rides OUTSIDE the memory budget blocks; any
-        failure degrades to absence (guest-contract). Index-driven: the
-        manifest/MCP slices enter the graph at INDEX time (the manifest
-        node source + the surface source), the section reads the store
-        only — never project files at assemble time (the service-user
-        permission wall would silently shrink the palette; the index
-        fails honestly instead).
+        failure degrades to absence (guest-contract). The graph-derived
+        fallback stays index-driven: the manifest/MCP slices enter the
+        graph at INDEX time (the manifest node source + the surface
+        source), the fallback reads the store only.
         """
         try:
             if not self._config.enabled or not self._config.tool_palette:
@@ -1188,6 +1242,23 @@ class CodeGraphService:
             except GraphToolError:
                 return None
             key = registered.graph_key
+            # W7 file precedence: the file section does not ride the
+            # index (its freshness axis is its own content hash — the
+            # file sits outside the indexed surface), so it needs no
+            # index to render.
+            file_section = self._file_palette_section(
+                registered.root, key, budget_tokens=budget_tokens
+            )
+            if file_section is not None:
+                scan = detect_dangers(file_section["text"])
+                if scan.findings or scan.error:
+                    logger.warning(
+                        "codegraph: file-palette section REFUSED (PG6 scan): error=%r findings=%d",
+                        scan.error,
+                        len(scan.findings),
+                    )
+                    return None
+                return file_section
             if self._store.count_files(key) == 0:
                 return None
             epoch = read_project_graph_epoch(self._main, key)
@@ -1217,11 +1288,65 @@ class CodeGraphService:
                 "text": text,
                 "counts": counts,
                 "epoch": epoch,
+                "source": "graph",
                 "tokens_estimated": len(text.encode("utf-8")) // repo_map_mod.BYTES_PER_TOKEN,
                 "budget_tokens": budget_tokens,
             }
         except Exception:
             logger.debug("codegraph: tool_palette_section skipped (service error)", exc_info=True)
+            return None
+
+    # ── tool 1b (W7 file source): _file_palette_section ─────────────────────
+
+    def _file_palette_section(
+        self, root: str, key: str, *, budget_tokens: int
+    ) -> dict[str, Any] | None:
+        """Render the palette section from ``docs/project/palette.md``
+        in the registered root (card 4a80aa51, wave W7) — the pure
+        parse/fit/render slice; the CALLER owns the PG6 scan.
+
+        Returns ``None`` (→ the graph-derived fallback) on: file
+        absent, unreadable (the service-user permission wall), over the
+        read cap, non-UTF-8 beyond replacement, or a zero-row parse.
+        Never raises — a broken palette file must not break the
+        assembly.
+        """
+        try:
+            path = Path(root).joinpath(*file_palette_mod.PALETTE_REL_PATH.split("/"))
+            raw = path.read_bytes()
+            if len(raw) > file_palette_mod.MAX_PALETTE_BYTES:
+                logger.debug(
+                    "codegraph: file-palette over the read cap (%d bytes) — "
+                    "falling back to the graph-derived body",
+                    len(raw),
+                )
+                return None
+            entries = file_palette_mod.parse_palette_file(raw.decode("utf-8", errors="replace"))
+            if not entries:
+                return None  # empty/malformed registry — graph fallback
+            lines = file_palette_mod.file_palette_lines(entries)
+            fitted = file_palette_mod.fit_lines(
+                lines, budget_tokens=max(budget_tokens - _TOOL_PALETTE_WRAPPER_TOKENS, 1)
+            )
+            text = file_palette_mod.assemble_file_section(
+                key, fitted, rows=len(entries), digest=file_palette_mod.file_digest(raw)
+            )
+            return {
+                "text": text,
+                "counts": {"palette": len(entries)},
+                "epoch": None,  # the file does not ride the graph epoch
+                "source": "file",
+                "tokens_estimated": len(text.encode("utf-8")) // file_palette_mod.BYTES_PER_TOKEN,
+                "budget_tokens": budget_tokens,
+            }
+        except OSError:
+            logger.debug(
+                "codegraph: file-palette unreadable — falling back to the graph-derived body",
+                exc_info=True,
+            )
+            return None
+        except Exception:
+            logger.debug("codegraph: file-palette skipped (render error)", exc_info=True)
             return None
 
     # ── tool 2: project_graph_status ────────────────────────────────────────
@@ -2202,6 +2327,7 @@ class CodeGraphService:
             ]
             root_state = "unregistered"
             root_missing = False
+            root_hint: str | None = None
             if registered_paths:
                 if os.path.isdir(registered_paths[0]):
                     root_state = "ok"
@@ -2209,20 +2335,27 @@ class CodeGraphService:
                     state, _detail = _root_reachability(registered_paths[0])
                     root_state = state if state != "ok" else "not-a-directory"
                     root_missing = root_state == "missing"
-            rows.append(
-                {
-                    "project": project.name,
-                    "registered": True,
-                    "has_root": bool(registered_paths),
-                    "root_state": root_state,
-                    "root_missing": root_missing,
-                    "nodes": entry["nodes"] if entry else 0,
-                    "edges": entry["edges"] if entry else 0,
-                    "files": entry["files"] if entry else 0,
-                    "poisoned": entry["poisoned"] if entry else 0,
-                    "last_indexed_at": entry["last_indexed_at"] if entry else None,
-                }
-            )
+                    # W1: an alive-but-unreadable root carries the grant
+                    # hint on the row itself (additive key — absent on
+                    # every other state, so healthy payloads are
+                    # byte-identical).
+                    if root_state == "unreadable":
+                        root_hint = grant_hint(registered_paths[0])
+            row: dict[str, Any] = {
+                "project": project.name,
+                "registered": True,
+                "has_root": bool(registered_paths),
+                "root_state": root_state,
+                "root_missing": root_missing,
+                "nodes": entry["nodes"] if entry else 0,
+                "edges": entry["edges"] if entry else 0,
+                "files": entry["files"] if entry else 0,
+                "poisoned": entry["poisoned"] if entry else 0,
+                "last_indexed_at": entry["last_indexed_at"] if entry else None,
+            }
+            if root_hint is not None:
+                row["root_hint"] = root_hint
+            rows.append(row)
         for name, entry in sorted(indexed.items()):  # indexed orphan (project deregistered)
             rows.append(
                 {
@@ -2317,7 +2450,7 @@ class CodeGraphService:
                     f"project {key!r} root {root!r} is not readable from the server "
                     f"context ({detail}) — deregistration refused: ghosthood cannot "
                     "be verified against a tree the server cannot see; make the "
-                    "root readable (or verify on the host), then retry"
+                    f"root readable (or verify on the host), then retry — {grant_hint(root)}"
                 )
             else:
                 self._audit.record(

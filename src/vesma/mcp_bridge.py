@@ -20,12 +20,17 @@ Discipline (the mcp_front contract, carried over):
 * **Tools-only forwarding** — vesma's MCP surface is tools; the bridge
   forwards ``tools/list`` + ``tools/call`` and relies on the SDK session for
   the protocol bookkeeping (initialize handshake, session id, SSE framing).
-* **Loud upstream death** — before serving, one plain GET probes the plane
-  (liveness + the instance-identity header); on any startup failure the
-  bridge dies with a structured stderr diagnostic and exit code 3 instead
-  of the harness's opaque «Connection closed» (the 2026-12-17 port-war
-  incident pin: a second deployment had taken the canonical endpoint and
-  every initialize died silently).
+* **Loud upstream death** — before serving, one plain JSON-Accept GET probes
+  the plane (liveness + the instance-identity header); on any startup
+  failure the bridge dies with a structured stderr diagnostic and exit
+  code 3 instead of the harness's opaque «Connection closed» (the
+  2026-12-17 port-war incident pin: a second deployment had taken the
+  canonical endpoint and every initialize died silently).
+* **Fail-fast on transport loss** — every forwarded call runs under a respawn
+  watchdog (``VESMA_BRIDGE_TOOL_TIMEOUT_S``, default 600 s): a watchdog fire
+  or a transport-family exception kills the process loudly so the harness
+  respawns a fresh bridge — a dead transport must never leave the harness
+  hanging (the 2026-12-16 injector-drop incident).
 
 The mcp SDK is imported lazily inside the entry points (ADR-0023 isolation
 guard — the suite runs against conftest stubs, and every other transport
@@ -44,10 +49,10 @@ import contextlib
 import logging
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Protocol, TypeVar
 from urllib.parse import urlparse
 
 import httpx2
@@ -70,6 +75,20 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 #: House envFile default (the ``~/.secrets/*.env`` pattern; 0600).
 TOKEN_FILE_DEFAULT = "~/.secrets/vesma-zcode.env"  # nosec B105 - a default PATH to a token file, not a credential value
+
+#: Watchdog seconds per forwarded call (the 2026-12-16 hang incident pin).
+TOOL_CALL_TIMEOUT_S_DEFAULT = 600.0
+
+#: The watchdog knob: per-forwarded-call timeout, overridable for tests.
+TOOL_CALL_TIMEOUT_ENV = "VESMA_BRIDGE_TOOL_TIMEOUT_S"
+
+_ResultT = TypeVar("_ResultT")
+
+#: The probe's per-request budget. The MCP streamable GET is ALLOWED to be a
+#: long-lived SSE listen stream — a compliant server answers a JSON-Accept GET
+#: at once; anything still hanging past this budget is alive-but-streaming and
+#: simply yields no probe evidence (never a gate, see probe_upstream).
+_PROBE_TIMEOUT_S = 5.0
 
 
 def resolve_upstream() -> str:
@@ -136,13 +155,6 @@ class UpstreamEvidence(NamedTuple):
     instance_id: str | None
 
 
-#: The probe's per-request budget. The MCP streamable GET is ALLOWED to be a
-#: long-lived SSE listen stream — a compliant server answers a JSON-Accept GET
-#: at once; anything still hanging past this budget is alive-but-streaming and
-#: simply yields no probe evidence (never a gate, see probe_upstream).
-_PROBE_TIMEOUT_S = 5.0
-
-
 async def probe_upstream(client: _ProbeClient, upstream: str) -> UpstreamEvidence | None:
     """One plain JSON-Accept GET against the upstream — evidence only.
 
@@ -201,6 +213,95 @@ def _die_loud(upstream: str, evidence: UpstreamEvidence | None, detail: str) -> 
     raise SystemExit(3)
 
 
+def resolve_tool_call_timeout() -> float:
+    """Watchdog seconds from ``VESMA_BRIDGE_TOOL_TIMEOUT_S`` (default 600).
+
+    A garbage value warns and falls back to the default: a misconfigured
+    knob must not turn into a respawn loop.
+    """
+    raw = (os.environ.get(TOOL_CALL_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return TOOL_CALL_TIMEOUT_S_DEFAULT
+    try:
+        timeout = float(raw)
+    except ValueError:
+        logger.warning(
+            "%s=%r is not a number — using the default %.0fs",
+            TOOL_CALL_TIMEOUT_ENV,
+            raw,
+            TOOL_CALL_TIMEOUT_S_DEFAULT,
+        )
+        return TOOL_CALL_TIMEOUT_S_DEFAULT
+    if timeout <= 0:
+        logger.warning(
+            "%s=%r must be positive — using the default %.0fs",
+            TOOL_CALL_TIMEOUT_ENV,
+            raw,
+            TOOL_CALL_TIMEOUT_S_DEFAULT,
+        )
+        return TOOL_CALL_TIMEOUT_S_DEFAULT
+    return timeout
+
+
+def _is_transport_loss(exc: BaseException) -> bool:
+    """Transport-level failure vs a protocol-level answer.
+
+    McpError means the upstream ANSWERED (the transport is alive) — that
+    class must not kill the bridge. Transport death surfaces as the
+    httpx/anyio/OSError/EOF families; the watchdog fire surfaces as
+    TimeoutError (an OSError subclass — matched on purpose: a read timeout
+    is a transport verdict, not a tool verdict). anyio is imported lazily
+    (the ADR-0023 isolation guard keeps the real SDK stack out of the
+    import-time surface).
+    """
+    if isinstance(exc, (OSError, EOFError, ConnectionError, TimeoutError)):
+        return True
+    if isinstance(exc, httpx2.HTTPError):
+        return True
+    with contextlib.suppress(ImportError):
+        import anyio
+
+        if isinstance(
+            exc, (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream)
+        ):
+            return True
+    return False
+
+
+def _die_for_respawn(reason: str, exc: BaseException | None = None) -> NoReturn:
+    """Loud, deliberate process death after a transport verdict.
+
+    After a lost transport the single ClientSession is not reusable, and a
+    bridge that stays alive is the eternal-hang class (the 2026-12-16
+    incident). ``os._exit`` on purpose: deterministic and immediate, no
+    async unwinding to wedge; the harness sees the stdio EOF and respawns
+    a fresh bridge on its next MCP call (the respawn mechanism was proven
+    live during the same incident).
+    """
+    detail = f": {exc!r}" if exc is not None else ""
+    message = f"[vesma-mcp-bridge] FATAL {reason} — exiting for harness respawn{detail}"
+    # The print, not the logger: the errlog capture is guaranteed, the
+    # logging config is not — one deterministic FATAL line per death.
+    print(message, file=sys.stderr, flush=True)
+    os._exit(3)
+
+
+async def _forward_with_watchdog(awaitable: Awaitable[_ResultT], label: str) -> _ResultT:
+    """One forwarded MCP call under the respawn watchdog.
+
+    No forwarded call may outlive the watchdog, and a lost transport must
+    kill the process loudly — either way the harness regains control and
+    respawns (the 2026-12-16 incident pin: the CLOSE-WAIT silent hang).
+    """
+    timeout = resolve_tool_call_timeout()
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+    except Exception as exc:
+        if not _is_transport_loss(exc):
+            raise
+        _die_for_respawn(f"{label} failed on the transport", exc)
+
+
 async def _amain(
     upstream: str,
     *,
@@ -244,7 +345,7 @@ async def _amain(
         raise
     except KeyboardInterrupt:
         raise
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001 — the loud-death boundary itself (anyio wraps failures in ExceptionGroup)
         _die_loud(upstream, evidence, f"{type(exc).__name__}: {exc}")
     finally:
         await client.aclose()
@@ -259,11 +360,13 @@ async def _serve_bridge(
     from mcp.server import Server
 
     async def _on_list_tools(_ctx: Any, _params: Any) -> Any:
-        return await session.list_tools()
+        return await _forward_with_watchdog(session.list_tools(), "tools/list")
 
     async def _on_call_tool(_ctx: Any, params: Any) -> Any:
         arguments = dict(params.arguments) if params.arguments else {}
-        return await session.call_tool(params.name, arguments)
+        return await _forward_with_watchdog(
+            session.call_tool(params.name, arguments), f"tools/call:{params.name}"
+        )
 
     server = Server(
         "vesma-mcp-bridge",

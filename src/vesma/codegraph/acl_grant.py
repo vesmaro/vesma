@@ -23,6 +23,7 @@ plan names."""
 
 from __future__ import annotations
 
+import errno
 import getpass
 import json
 import logging
@@ -138,6 +139,57 @@ def plan_grant(root: str, service_uid: int) -> GrantPlan:
         entries.append(AclEntry(path=current, spec=f"u:{service_uid}:--x"))
     entries.append(AclEntry(path=real, spec=f"u:{service_uid}:r-x"))
     return GrantPlan(service_uid=service_uid, entries=tuple(entries))
+
+
+def expected_entries(root: str, service_uid: int) -> list[AclEntry]:
+    """The ACL entries the service user's traversal of ``root`` REQUIRES
+    (W1 zone re-verify, ArchCom 2026-12-14 tools-audit contract): the
+    components of the realpath are walked from the filesystem root and
+    the first one without world-execute is the traversal wall — from it
+    down, every ancestor needs ``u:<uid>:--x`` and the root itself
+    ``u:<uid>:r-x`` (exactly the shape :func:`plan_grant` lays for the
+    canonical private-home case).
+
+    This is the READ-ONLY variant of :func:`plan_grant` for the SERVICE
+    context: no ownership gate (the service computes the plan for roots
+    it may not own — or not even traverse) and no ``setfacl`` anywhere —
+    the caller only compares the returned list against the live ACLs.
+    A root whose every component is world-traversable yields an empty
+    plan: nothing was ever required, so nothing can drift. A missing or
+    stat-unverifiable root raises :class:`GrantError` (the caller — the
+    startup re-verify loop — logs it and moves on; ghosthood is
+    reported by the list/status surfaces, not here)."""
+    if not isinstance(root, str) or not root.strip():
+        raise GrantError("root is required and must be a non-empty string")
+    if not os.path.isabs(root.strip()):
+        raise GrantError("root must be an absolute path")
+    real = os.path.realpath(os.path.expanduser(root.strip()))
+    if not os.path.isdir(real):
+        raise GrantError(f"root does not exist on disk: {root!r}")
+    parts = [p for p in real.split(os.sep) if p]
+    entries: list[AclEntry] = []
+    current = "/"
+    walled = False
+    for index, part in enumerate(parts):
+        current = os.path.join(current, part)
+        spec = f"u:{service_uid}:{'r-x' if index == len(parts) - 1 else '--x'}"
+        if walled:
+            entries.append(AclEntry(path=current, spec=spec))
+            continue
+        try:
+            mode = os.stat(current).st_mode
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                # The parent blocks traversal — this component is at-or-
+                # below the wall: it needs an entry whatever its own mode.
+                walled = True
+                entries.append(AclEntry(path=current, spec=spec))
+                continue
+            raise GrantError(f"root cannot be verified: {current!r} (errno {exc.errno})") from exc
+        if not mode & 0o001:  # no world-execute — the wall itself
+            walled = True
+            entries.append(AclEntry(path=current, spec=spec))
+    return entries
 
 
 def in_container() -> bool:
@@ -358,6 +410,97 @@ def list_grants(service_user: str = "vesma") -> GrantsReport:
     for zone in sorted(set(_load_zones().get(uid, ()))):
         zone_rows.append(_live_state(_zone_key(zone), f"u:{uid}:r-x"))
     return {"uid": uid, "home": home_row, "zones": zone_rows}
+
+
+#: Sidecar ``graph_meta`` key PREFIX of the LAST startup zone re-verify
+#: verdict (W1, ArchCom 2026-12-14): the API service writes ONE stamp
+#: per registered project per lifespan cycle, idempotently — an ISO
+#: timestamp when the project's granted zone drifted, ``"0"`` when it
+#: re-verified clean. The concrete per-project key is
+#: :func:`vesma.storage.code_graph_store.zone_drift_key` (the same
+#: length-prefixed, colon-safe discipline as the poisoned/last-indexed
+#: keys); ``vesma doctor``'s graph visibility check (DR-27) surfaces a
+#: non-``"0"`` value as a WARN pointing at ``vesma graph grant``. The
+#: stamp is SERVICE-WRITTEN ONLY — the CLI never writes it; both
+#: processes READ it (the sidecar DB is shared).
+ZONE_DRIFT_META_KEY = "zone_drift"
+
+
+def granted_zone_roots(service_user: str = "vesma") -> list[str]:
+    """The granted zone roots for the service user, READ-ONLY from the
+    grant journal (no ``getfacl``, no ``setfacl`` — the state files
+    only). The public seam over :func:`_load_zones` for the startup
+    re-verify and the doctor's graph visibility check: both need to
+    know WHICH zones were granted without re-deriving the journal
+    layout (canonical + legacy distrobox copies, merged on read)."""
+    try:
+        uid = resolve_service_uid(service_user=service_user)
+    except GrantError:
+        # A host without the service user cannot carry grants for it: the
+        # grant plan is built FOR that uid, so no journal entry can exist.
+        # The read path answers [] honestly — the doctor (DR-27) and the
+        # startup re-verify harden: they degrade to "no zones known"
+        # instead of breaking on hosts where the system profile is not
+        # installed (grant time stays loud through plan_grant's own resolve).
+        return []
+    return list(_load_zones().get(uid, ()))
+
+
+def zone_drift_rows(
+    root: str, service_uid: int, *, service_user: str = "vesma"
+) -> list[dict[str, str]]:
+    """The expected traversal entries for ``root`` verified against the
+    LIVE ACLs (read-only ``getfacl`` through the same host transport
+    everywhere else in this module uses). One row per expected entry:
+    ``granted`` when the exact triad is present, ``MISSING``/``drifted``
+    when the entry is absent or its perms changed (the operator's
+    ``chmod``/ACL wipe the journal cannot see), ``unknown`` when
+    ``getfacl`` itself failed (no evidence — never reported as drift).
+
+    Read-only by contract: NO ``setfacl`` call on any path — the
+    service never mutates ACLs, it can only ask the operator to
+    re-run the grant."""
+    rows: list[dict[str, str]] = []
+    for entry in expected_entries(root, service_uid):
+        try:
+            proc = subprocess.run(  # nosec B603 - fixed-argv host transport, args built from operator CLI input
+                _host_argv(["getfacl", "-p", entry.path]),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("codegraph: getfacl probe failed for %s: %s", entry.path, exc)
+            rows.append(
+                {"path": entry.path, "spec": entry.spec, "state": "unknown (getfacl failed)"}
+            )
+            continue
+        combined = (proc.stderr or "") + (proc.stdout or "")
+        if "No such file or directory" in combined:
+            rows.append({"path": entry.path, "spec": entry.spec, "state": "MISSING (path gone)"})
+            continue
+        if proc.returncode != 0:
+            rows.append(
+                {"path": entry.path, "spec": entry.spec, "state": "unknown (getfacl failed)"}
+            )
+            continue
+        perm = next(
+            (
+                line.split(":")[2]
+                for line in proc.stdout.splitlines()
+                if line.startswith(f"user:{service_uid}:")
+                or line.startswith(f"user:{service_user}:")
+            ),
+            None,
+        )
+        if perm is None:
+            rows.append({"path": entry.path, "spec": entry.spec, "state": "MISSING (ACL absent)"})
+        elif perm == entry.spec.split(":")[2]:
+            rows.append({"path": entry.path, "spec": entry.spec, "state": "granted"})
+        else:
+            rows.append({"path": entry.path, "spec": entry.spec, "state": f"drifted (perm {perm})"})
+    return rows
 
 
 def grant_zones(

@@ -402,8 +402,13 @@ def mutation_cacheable(verb: str, args: dict[str, Any]) -> bool:
       zombie duplicate metric rows;
     * ``vesma_filter`` — a deterministic projection (the same short
       staleness window as the read verbs);
-    * ``vesma_workflow`` — ONLY pure reads (``get``/``history``); a
-      ``set`` transitions state and acquires locks: never cached;
+    * ``vesma_workflow`` — NEVER, any action. A ``set`` transitions live
+      state, and ``get``/``history`` read that SAME live state: a cached
+      read served after a later transition would report the stale
+      pre-transition status/lock (the set/get readback divergence, card
+      86ad907a — the cache and the store read as two different sources
+      of truth). Workflow reads are cheap point SELECTs; they always
+      dispatch fresh;
     * ``vesma_tags`` — ONLY with an EXPLICIT truthy ``dry_run`` (a
       pure preview); omitted/false = a real write: never cached;
     * ``vesma_add`` / ``vesma_save_context`` — each call creates a new
@@ -414,7 +419,7 @@ def mutation_cacheable(verb: str, args: dict[str, Any]) -> bool:
     if verb in ("vesma_compress", "vesma_usage_report", "vesma_filter"):
         return True
     if verb == "vesma_workflow":
-        return args.get("action") in ("get", "history")
+        return False
     if verb == "vesma_tags":
         return args.get("dry_run") is True
     return False

@@ -223,6 +223,17 @@ ALLOW=(
   'VESMARO_BOARD_TOKEN'
   'VESMARO_UI_TOKEN'
   'VESMARO_ALLOWED_MEMORY_HOSTS'
+  # Wave landing 2026-12-16 (TL sign-off: sess_w1w5-heir3, owner word
+  # «принимается все — делай»): legacy-name READ tokens landed by the
+  # archcom 149def1f wave stack — recognizing legacy spellings is the
+  # feature (stored-format read window / historical-telemetry audit),
+  # never a live-surface write.
+  '``mnemos_retrieve`` was removed in 6.0'  # ccr.py rename-provenance comment (stored-format history)
+  '(?P<tool>vesma_retrieve|mnemos_retrieve)' # ccr stored-marker dual-accept regex (read window; cf. 'vesma|mnemos')
+  'имена `mnemos`/`vesmaro`) ушли'           # ci-cd runbook rename-history note (6.0 sweep)
+  '_MNEMOS_RE'                               # W5 audit tool (card f8b10b20): legacy-name matcher id
+  "LIKE 'mcp__mnemos__%'"                    # W5 audit SQL: legacy-prefixed tool_name rows
+  '"tool":"mcp__%mnemos%'                    # W5 audit SQL: legacy tool spelling inside row data
 )
 
 # Rename-ledger docs (sweep 2026-10-30): their ENTIRE content is an

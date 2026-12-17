@@ -284,6 +284,32 @@ def enforce_agent_arg(
     return agent
 
 
+def lax_identity_agent_arg(
+    agent: str | None, identity: McpIdentity | None
+) -> tuple[str | None, str | None]:
+    """Resolve a foreign owner argument to the token identity — lax, W2.
+
+    The read/attribution-surface twin of :func:`enforce_agent_arg` (archcom
+    149def1f, "strict on writes, lax on reads/attribution"): on surfaces
+    whose ``agent`` argument is issuer/provenance context rather than a
+    fresh ownership mint, a mismatched argument no longer refuses — the
+    request identity wins and the declared value rides alongside as
+    evidence / role attribution. Strict surfaces keep
+    :func:`enforce_agent_arg` (add/update/import tag mints, compress /
+    context_rewrite / hooks owner args); the session→agent binding check
+    is a separate class and stays a refusal. ``identity=None`` (local
+    call) passes the argument through untouched — the pre-W2 contract.
+
+    Returns ``(effective_agent, declared_agent)``: ``declared_agent`` is
+    the caller's value ONLY on a substitution (foreign declared name under
+    an identity), else ``None`` — so callers can attach evidence and
+    audit without re-deriving the comparison.
+    """
+    if identity is None or agent is None or agent == identity.agent_id:
+        return agent, None
+    return identity.agent_id, agent
+
+
 def resolve_identity_agent(agent: str | None, identity: McpIdentity | None) -> str | None:
     """Default an absent owner argument to the request identity.
 
@@ -408,6 +434,7 @@ __all__ = [
     "enforce_agent_arg",
     "enforce_agent_tags",
     "enforce_bulk_rename_prefixes",
+    "lax_identity_agent_arg",
     "record_owner",
     "reset_request_identity",
     "resolve_identity_agent",

@@ -64,7 +64,17 @@ class TestVendoredCanonSchemas:
     @pytest.mark.parametrize("name", list(RECORD_SCHEMAS))
     def test_agent_tag_is_server_minted(self, name: str) -> None:
         """The two-layer convention (ADR-0050 addendum): the agent: tag is
-        minted by the server from the token — the caller never authors it."""
+        minted by the server from the token — the caller never authors it.
+
+        NOTE (W2, archcom 149def1f): the pack canon texts (block, skills,
+        prompts) were re-dicted to "author YOUR OWN agent:<slug>" — the
+        server actually VALIDATES a client-authored tag and never mints
+        one (tools audit D-1). These VENDORED canon schemas keep the old
+        wording because they are byte-pinned to
+        ``SCHEMAS_SOURCE_PIN`` (vesma-canon@canon-v1.0.1, SHA-256) — a
+        local edit breaks the deploy fail-closed. The doctrine flip here
+        needs a canon re-vendor under a new canon tag (a release-wave
+        act), tracked in the W2 report as out-of-scope."""
         desc = _tags_description(_load(name))
         assert "minted by the server from the token" in desc
         assert "do NOT author it yourself" in desc
@@ -134,15 +144,23 @@ class TestPackAgentIndependence:
                 )
 
     def test_curator_teaches_two_layer_tag_contract(self) -> None:
-        """The curator executes the ACTUAL contract: agent: tags are minted
-        by the server from the token; the role travels via the specialist
-        parameter — never authored by the caller."""
+        """The curator executes the ACTUAL contract (the D-1 inversion
+        fixed, tools-audit bf04e174): agent: tags on write surfaces are
+        AUTHORED by the caller (own token slug — the server validates and
+        does NOT mint on vesma_add); checkpoints are the one server-minted
+        exception (the save boundary); the role travels via the
+        specialist parameter — never authored into the identity tag."""
         text = (AGENTS_DIR / "vesma-curator.md").read_text(encoding="utf-8")
-        assert "minted by the SERVER from the caller's token" in text
+        assert "AUTHORED BY" in text
+        assert "YOUR OWN slug" in text
+        assert "does NOT mint the tag on `vesma_add`" in text
         assert 'specialist="vesma-curator"' in text
-        # The anti-pattern that teaches self-authoring identity tags must
-        # never return (it would break every write with a namespace
-        # violation under ADR-0050 enforcement).
+        # The D-1 inversion («the server mints it — never author») must
+        # never return: it broke every add with the missing-agent-tag
+        # refusal class (43 live refusals, audit 2026-12-14) under
+        # ADR-0050 enforcement.
+        assert "minted by the SERVER" not in text
+        assert "never author an `agent:` tag yourself" not in text
         assert "agent:vesma" not in text
 
     def test_processor_is_read_only(self) -> None:

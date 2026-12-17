@@ -37,9 +37,7 @@ import time
 from pathlib import Path
 
 LEDGER_DIR_ENV = "VESMA_COMPACTION_PROBE_LEDGER_DIR"
-_LEDGER_FALLBACK = os.path.join(
-    os.environ.get("XDG_RUNTIME_DIR") or "/dev/shm", "vesma-compaction"
-)
+_LEDGER_FALLBACK = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/dev/shm", "vesma-compaction")
 LEDGER_NAME = "probe.jsonl"
 
 

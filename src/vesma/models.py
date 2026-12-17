@@ -219,8 +219,18 @@ CHECKPOINT_FIELDS: tuple[str, ...] = (
 # ``canon`` member strips TYPE-CONDITIONALLY (see the canon block
 # below — cascade review SEC P2-2): checkpoint-type and malformed
 # values strip, client task/decision/report envelopes persist.
+# W2 (archcom 149def1f): ``checkpoint_agent_declared`` joins the class in
+# the same wave that minted it — the declared-agent audit rider of the
+# lax substitution path is server-minted like its siblings (a forged
+# declared stamp must not fabricate attribution history).
 CHECKPOINT_STAMP_KEYS: frozenset[str] = frozenset(
-    {"checkpoint_agent", "checkpoint_session", "checkpoint_dedup_key", "canon"}
+    {
+        "checkpoint_agent",
+        "checkpoint_session",
+        "checkpoint_dedup_key",
+        "checkpoint_agent_declared",
+        "canon",
+    }
 )
 
 # vesma #432 (P3) — server-minted refine-lane retry bookkeeping. Its

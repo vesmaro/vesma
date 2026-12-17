@@ -57,6 +57,7 @@ from vesma.mcp_namespace import (
     enforce_agent_arg,
     enforce_agent_tags,
     enforce_bulk_rename_prefixes,
+    lax_identity_agent_arg,
     record_owner,
     resolve_identity_agent,
 )
@@ -2594,6 +2595,25 @@ def _sanitize_detail(text: str) -> str:
     return cleaned[:600]
 
 
+#: W2 hint-gating (archcom 149def1f, the audit's dead-hint class): the
+#: specialist-attribution hint rides ONLY the surfaces whose inputSchema
+#: actually declares a ``specialist`` parameter — on every other surface
+#: the tip sends the caller into a schema that cannot accept it. A static
+#: frozenset (cheap, sync-readable from the render site) pinned against the
+#: LIVE manifest by tests/test_w2_lax_attribution.py::TestHintGating — the
+#: set must stay exactly equal to the schema-derived set, so a future
+#: schema change that adds/removes ``specialist`` fails the pin until this
+#: constant is updated in the same wave.
+_SPECIALIST_PARAM_SURFACES: frozenset[str] = frozenset(
+    {
+        "vesma_add",
+        "vesma_save_context",
+        "vesma_ingest_url",
+        "vesma_ingest_document",
+    }
+)
+
+
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     """Time one MCP tool call, record it as a verb, attach the heartbeat.
 
@@ -2745,16 +2765,22 @@ async def _call_tool_dispatch(name: str, arguments: dict[str, Any]) -> list[Text
         # agent:<slug> tag or a foreign owner argument) is the canonical
         # "harness hardcoded its specialist role into the identity tag"
         # mistake since the specialist-attribution addendum, so the
-        # render carries the fixing hint as its second sentence. The
-        # row-ownership refusals (assert_rows_owned /
-        # enforce_bulk_rename_prefixes — base class) stay hintless: a
-        # foreign-ROW mutation has no specialist-shaped fix.
+        # render carried the fixing hint as its second sentence.
+        # W2 hint-gating (archcom 149def1f): the hint now rides ONLY the
+        # surfaces whose inputSchema declares ``specialist`` (_SPECIALIST_
+        # PARAM_SURFACES, manifest-pinned) — on every other surface the
+        # tip named a parameter the schema cannot accept (the audit's
+        # dead-hint class). The row-ownership refusals (assert_rows_owned
+        # / enforce_bulk_rename_prefixes — base class) stay hintless as
+        # before: a foreign-ROW mutation has no specialist-shaped fix;
+        # vesma_import additionally downgrades to the base class on
+        # purpose (a bulk RESTORE cannot be fixed per-row).
         # Cascade wave-4: typed violations carry the reject-LOUD remediation
         # (the sanctioned namespace, the specialist hint) — _sanitize_detail
         # (600 cap, path redaction) keeps it whole; _sanitize_echo's 120
         # cap truncates the message before the sanctioned namespace.
         text = f"❌ Namespace violation (ADR-0050):\n{_sanitize_detail(str(exc))}"
-        if isinstance(exc, AgentNamespaceViolationError):
+        if isinstance(exc, AgentNamespaceViolationError) and name in _SPECIALIST_PARAM_SURFACES:
             text = (
                 f"{text}\n"
                 "Hint: to record yourself as the executor (a role), pass the "
@@ -3553,17 +3579,47 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
     # ── vesma_save_context ─────────────────────────────────────────────────
     if name == "vesma_save_context":
         project = args.get("project") or _detect_project()
-        # W3 (ADR-0050 §4): the checkpoint channel's owner argument is the
-        # identity channel — on /mcp an explicit agent must BE the request
-        # identity (a foreign claim is a loud typed refusal), and an
-        # omitted one defaults to the identity (never the legacy "user":
-        # under isolation that would orphan the harness's checkpoints into
-        # a namespace it cannot read back). Off-plane (identity=None) the
-        # argument passes through untouched — pre-W3 behavior.
-        checkpoint_agent = enforce_agent_arg(
-            args.get("agent"), identity, surface="vesma_save_context"
-        )
+        # W3 (ADR-0050 §4), loosened by W2 (archcom 149def1f, "strict on
+        # writes, lax on reads/attribution"): the checkpoint channel's
+        # owner argument used to be a loud-typed refusal on a foreign
+        # claim (the audit's 209-refusal class — a harness passing its
+        # specialist role as agent=). Lax now: on a mismatch the checkpoint
+        # is attributed to the REQUEST IDENTITY (ownership never widens —
+        # the declared value can only travel the specialist: attribution
+        # path below, never become the agent: owner), and BOTH names ride
+        # the audit trail (the save boundary mints the
+        # checkpoint_agent_declared stamp). An omitted argument still
+        # defaults to the identity (never the legacy "user" — under
+        # isolation that would orphan the harness's checkpoints into a
+        # namespace it cannot read back). Off-plane (identity=None) the
+        # argument passes through untouched — pre-W2 behavior. The
+        # session→agent binding check is a SEPARATE class and stays a
+        # refusal (SessionAgentMismatchError, unchanged below).
+        sc_declared = args.get("agent")
+        if sc_declared is not None and not isinstance(sc_declared, str):
+            return {"error": "agent must be a string when provided"}
+        checkpoint_agent, sc_declared_role = lax_identity_agent_arg(sc_declared, identity)
         checkpoint_agent = resolve_identity_agent(checkpoint_agent, identity)
+        # Specialist attribution (ADR-0050 addendum + W2): the explicit
+        # specialist parameter wins; on an identity substitution with no
+        # explicit one, the DECLARED name is the role the harness meant —
+        # route it through the same save-boundary mint. The mint is
+        # validated first here so an invalid declared slug degrades to a
+        # logged skip (this is a lax surface: a junk declared value must
+        # not re-create the refusal class), never a hard error.
+        sc_specialist = args.get("specialist")
+        if sc_declared_role is not None and sc_specialist is None:
+            try:
+                mint_specialist_tag(sc_declared_role)
+                sc_specialist = sc_declared_role
+            except ValueError as exc:
+                logger.warning(
+                    "vesma_save_context: declared agent %r is not a valid "
+                    "specialist slug (%s) — attribution skipped, checkpoint "
+                    "still saved under the token identity",
+                    sc_declared_role,
+                    exc,
+                )
         fields = {f: args.get(f) for f in CHECKPOINT_FIELDS}
         # canon v1.0.0: ``language`` is the per-call override of the
         # configured checkpoint body language (None → config default).
@@ -3582,7 +3638,16 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
             # save boundary validates the bare slug and mints the
             # specialist:<slug> tag next to the task tag. Attribution
             # only — the checkpoint's ownership stays agent:<slug>.
-            specialist=args.get("specialist"),
+            # W2: an explicit specialist parameter wins; on a lax
+            # identity substitution the declared name arrives here
+            # pre-validated (the mint check above logged-and-skipped the
+            # invalid ones).
+            specialist=sc_specialist,
+            # W2 audit trail (archcom 149def1f): BOTH names survive —
+            # the declared value (None when no substitution happened)
+            # rides its own server-minted stamp next to
+            # checkpoint_agent (the token identity).
+            declared_agent=sc_declared_role,
             # cascade QA P3-4 twin parity: REST /context/save stamps
             # SESSION_CONTEXT; the MCP twin now does the same (was the
             # NOTE default). Dedup is unaffected (hash = fields + agent
@@ -4184,9 +4249,19 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
         asm_agent = args.get("agent")
         if asm_agent is not None and not isinstance(asm_agent, str):
             return {"error": "agent must be a string when provided"}
-        # F-3 (cascade review, wave W3): same identity gate as the other
-        # agent-argument surfaces (the assemble provenance/issuer context).
-        asm_agent = enforce_agent_arg(asm_agent, identity, surface="vesma_assemble_context")
+        # F-3 (cascade review, wave W3) loosened by W2 (archcom 149def1f,
+        # "strict on writes, lax on reads/attribution"): the assemble agent
+        # argument is ISSUER CONTEXT (it feeds the strict-mode CCR marker
+        # expansion gate, ccr.validate_markers), not a fresh ownership
+        # mint — a harness hardcoding its specialist role here used to be
+        # refused (the audit's 209-refusal class). Lax: the request
+        # identity wins and the declared value rides the result as
+        # evidence. The CCR issuer gate inside the pipeline validates
+        # against the EFFECTIVE identity, so the "who issued" semantics
+        # never weakens. Strict surfaces (add/update/import tag mints,
+        # compress/context_rewrite/hooks owner args) keep the loud
+        # enforce_agent_arg refusal.
+        asm_agent, asm_declared = lax_identity_agent_arg(asm_agent, identity)
         try:
             asm_result = mgr.assemble_context(
                 session=asm_session,
@@ -4198,6 +4273,24 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
                 async_handle=args.get("async_handle"),
                 agent=asm_agent,
             )
+            # W2 evidence (archcom 149def1f): an identity substitution is
+            # observable, never silent — one additive stats key, same
+            # discipline as stats.repo_map / stats.tool_palette (the key
+            # rides ONLY on the substitution path; no substitution keeps
+            # the result shape byte-identical). asm_declared != None
+            # implies identity is not None (the lax helper only
+            # substitutes under an identity).
+            if asm_declared is not None and identity is not None:
+                asm_stats: dict[str, Any] = asm_result.setdefault("stats", {})
+                asm_stats["identity_substitution"] = {
+                    "declared": asm_declared,
+                    "used": identity.agent_id,
+                }
+                logger.info(
+                    "vesma_assemble_context: identity substitution declared=%r used=%r",
+                    asm_declared,
+                    identity.agent_id,
+                )
             # Vitals collection boundary (ADR-0026 phase A): record AFTER
             # the result exists — the pipeline itself stays write-free.
             # Non-fatal by contract; a no-op when the plane is disabled.

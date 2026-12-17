@@ -1,4 +1,4 @@
-.PHONY: help install bootstrap check-venv test lint lint-shell format typecheck security ci-floor coverage clean verify doctor security-reminder update-deps build-dist build-image push-image check-version pypi-publish bench-s1 bench-s1-record bench-s4 bench-s4-record bench-s2-smoke bench-s2-nightly bench-s3 bench-s3-record bench-report
+.PHONY: help install bootstrap check-venv test lint lint-shell format typecheck security ci-floor coverage clean verify doctor security-reminder update-deps build-dist build-image push-image check-version pypi-publish audit-tools audit-tools-verdict bench-s1 bench-s1-record bench-s4 bench-s4-record bench-s2-smoke bench-s2-nightly bench-s3 bench-s3-record bench-report
 
 # Read version from pyproject.toml — keeps local build targets in sync with the package version.
 VERSION := $(shell grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
@@ -30,7 +30,8 @@ help:
 	@echo "  make bench-s4-record - Write the S4 baseline (first record / re-baseline)"
 	@echo "  make bench-s2-smoke - Run the S2 timing smoke (informational, never blocks)"
 	@echo "  make bench-s2-nightly - Full S2 nightly: R repeats + S1 gate with S1m required (ADR-0020 §5)"
-	@echo "  make bench-report - Regenerate the one-page owner report (benchmarks/reports/latest.md)"
+	@echo "  make audit-tools - Run the tools-effectiveness audit, window 21d (ADR-0056): metrics.json to tmp, summary to stdout"
+	@echo "  make audit-tools-verdict - Audit in gate mode (exit 1 on threshold breach; wire into CI only after R13)"
 	@echo "  make bench-s3   - Run the S3 session stand (BF-3, nightly contour)"
 	@echo "  make bench-s3-record - Write the S3 baseline (first record / re-baseline)"
 	@echo "  make verify     - Run all checks (lint + typecheck + security + test + bench-s1 + doctor)"
@@ -100,6 +101,27 @@ coverage:
 
 check-version:
 	@$(VENV)/python scripts/check_version.py
+
+# ── Tools-effectiveness audit (ADR-0056; archcom 149def1f W5) ────────────────
+# Read-only; window 21 days, UTC. Run artifacts stay in tmp (ADR-0056 §5) —
+# only the quarterly archive lands in docs/project/audit/. The verdict leg is
+# NOT wired into CI yet: it needs telemetry R13 first (read-after-write trace
+# and project/agent columns in assemble_metrics); today several verdict
+# thresholds would read blind zones. Override the window-end to reproduce the
+# stored baseline: make audit-tools AUDIT_WINDOW_END=2026-12-14
+AUDIT_TMP ?= /tmp/vesma-audit
+AUDIT_WINDOW_END ?=
+
+audit-tools:
+	mkdir -p $(AUDIT_TMP)
+	$(VENV)/python scripts/audit/tools_effectiveness_audit.py --window 21 \
+		$(if $(AUDIT_WINDOW_END),--window-end $(AUDIT_WINDOW_END),) \
+		--json $(AUDIT_TMP)/metrics.json
+
+audit-tools-verdict:
+	$(VENV)/python scripts/audit/tools_effectiveness_audit.py --window 21 \
+		$(if $(AUDIT_WINDOW_END),--window-end $(AUDIT_WINDOW_END),) \
+		--verdict
 
 # ── Benchmark stands (ADR-0020) ──────────────────────────────────────────────
 # S1 stays in the local merge gate (deterministic corridors + invariants

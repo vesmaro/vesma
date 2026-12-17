@@ -139,6 +139,43 @@ class TestSurfaceDefaults:
         assert surface_allows("gen/x.py")  # gen is not in the built-in denylist
 
 
+class TestGitDirExclusion:
+    """W1 Sec contract (ArchCom 2026-12-14 checklist (в)): a granted
+    root OPENS the tree to the service user — ``.git`` becomes readable
+    with it, and ``.git`` holds history blobs and credential-adjacent
+    state. The exclusion is BUILT-IN (``DENY_DIRS``, file_surface.py)
+    and must hold at the surface AND at index time, and must survive a
+    wholesale ``exclude_globs`` replacement (the knob never lifts the
+    built-in denylist)."""
+
+    def _git_root(self, tmp_path: Path) -> Path:
+        root = tmp_path / "repo"
+        (root / "pkg").mkdir(parents=True)
+        (root / "pkg" / "m.py").write_text("def f():\n    pass\n", encoding="utf-8")
+        gitdir = root / ".git" / "objects" / "ab"
+        gitdir.mkdir(parents=True)
+        (gitdir / "c0ffee.py").write_text("def smuggled():\n    pass\n", encoding="utf-8")
+        (root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        return root
+
+    def test_git_dir_never_enters_surface(self, tmp_path: Path) -> None:
+        rels = {sf.rel_path for sf in FileSurface(self._git_root(tmp_path)).collect()}
+        assert rels == {"pkg/m.py"}
+
+    def test_git_dir_exclusion_survives_knob_replacement(self, tmp_path: Path) -> None:
+        cfg = CodeGraphConfig(exclude_globs=["gen"])
+        rels = {
+            sf.rel_path for sf in FileSurface(self._git_root(tmp_path), cfg.exclude_globs).collect()
+        }
+        assert rels == {"pkg/m.py"}
+
+    def test_git_dir_is_never_indexed(self, store: CodeGraphStore, tmp_path: Path) -> None:
+        result = index_project("proj", self._git_root(tmp_path), store, _FakeMainStore())
+        assert result.status == "ok"
+        file_paths = {rec.path for rec in store.get_file_records("proj")}
+        assert not any(p.startswith(".git/") for p in file_paths)
+
+
 class TestExcludeKnob:
     def test_default_config_carries_default_globs(self) -> None:
         cfg = CodeGraphConfig()

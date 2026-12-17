@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext, suppress
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -170,6 +170,127 @@ def _check_non_loopback_auth(api_cfg: ApiConfig) -> None:
         raise SystemExit(1)
 
 
+#: W1 (ArchCom 2026-12-14 tools-audit contract): the audit actor of the
+#: startup zone re-verify — there is no agent on this path (the PG7
+#: binding is the tool layer's; the audit writer only demands a
+#: non-empty named actor).
+_SERVICE_STARTUP_ACTOR = "service-startup"
+
+
+def _reverify_graph_zones(mgr: MemoryManager) -> None:
+    """Read-only zone re-verify at service startup (W1, ArchCom
+    2026-12-14): the GRANTED zones (the grant journal, read via
+    :func:`acl_grant.granted_zone_roots`) are compared against the LIVE
+    ACLs (:func:`acl_grant.zone_drift_rows` — read-only ``getfacl``,
+    the expected plan computed in THIS process, no ownership gate).
+    Every verified zone root is resolved to its registered project
+    (realpath match against the registration's first path) and the
+    verdict is stamped into THAT project's sidecar ``graph_meta``
+    (:func:`code_graph_store.zone_drift_key`) — an ISO timestamp when
+    the zone drifted, ``"0"`` when it re-verified clean — written ONCE
+    per lifespan cycle, idempotently, so the next ``vesma doctor``
+    (DR-27) surfaces a non-``"0"`` stamp as a WARN pointing at
+    ``vesma graph grant <root>``. A granted root with no registered
+    project is a log line only (nothing to stamp onto); a clean
+    re-verify OVERWRITES the stamp with ``"0"`` (the operator's
+    re-grant plus a restart closes the finding).
+
+    HARD contract rules: not a single ``setfacl`` call from the service
+    (the files are the operator's — the service can only ask for a
+    re-grant); exceptions NEVER break startup — ``GrantError``/OSError
+    on any zone logs and moves to the next zone, the whole loop is
+    guarded; a failed ``getfacl`` probe ("unknown") is NO evidence and
+    is never reported as drift (honest zero: unavailable ≠ drifted).
+    A disabled ``code_graph`` flag (default) is a silent no-op."""
+    from vesma.codegraph import acl_grant
+    from vesma.codegraph.service import get_graph_service
+    from vesma.storage.code_graph_store import zone_drift_key
+
+    if not mgr.settings.code_graph.enabled:
+        return
+    try:
+        uid = acl_grant.resolve_service_uid()
+        zones = acl_grant.granted_zone_roots()
+        if not zones:
+            return
+        service = get_graph_service(mgr)
+        # One registry read; zone roots resolve to projects on the
+        # REALPATH (the journal stores realpathed keys, the registry
+        # stores the operator's spelling — the spellings may drift).
+        registered: dict[str, str] = {}
+        for project in mgr.sqlite.list_projects():
+            paths = [p for p in (project.paths or []) if isinstance(p, str) and p.strip()]
+            if paths and os.path.isabs(paths[0]):
+                # The FIRST registered path is the index root (PG2).
+                registered[os.path.realpath(paths[0])] = project.name
+        verdicts: dict[str, bool] = {}  # project name → drifted?
+        for root in zones:
+            try:
+                rows = acl_grant.zone_drift_rows(root, uid)
+            except (acl_grant.GrantError, OSError) as exc:
+                # Missing/unverifiable root — ghosthood and unreadability
+                # are reported by the list/status surfaces, not here.
+                logger.warning(
+                    "codegraph: zone re-verify skipped root %s: %s",
+                    os.path.basename(root) or root,
+                    exc,
+                )
+                continue
+            # A failed getfacl probe is NO evidence — "unknown" is never
+            # reported as drift (honest zero: unavailable ≠ drifted).
+            bad = [
+                r for r in rows if r["state"] != "granted" and not r["state"].startswith("unknown")
+            ]
+            name = registered.get(os.path.realpath(root))
+            if name is None:
+                if bad:
+                    logger.warning(
+                        "codegraph: zone drift for UNREGISTERED root %s: %s — "
+                        "re-run `vesma graph grant <zone>`",
+                        os.path.basename(root) or root,
+                        "; ".join(
+                            f"{os.path.basename(r['path']) or r['path']}: {r['state']}" for r in bad
+                        ),
+                    )
+                continue
+            verdicts[name] = bool(bad)
+            if not bad:
+                continue
+            logger.warning(
+                "codegraph: zone drift for project %s (root %s): %s — "
+                "re-run `vesma graph grant <zone>`",
+                name,
+                os.path.basename(root) or root,
+                "; ".join(f"{os.path.basename(r['path']) or r['path']}: {r['state']}" for r in bad),
+            )
+            service.audit.record(
+                name,
+                "graph-read",
+                _SERVICE_STARTUP_ACTOR,
+                reason="zone-drift",
+                details={
+                    # Basenames only: the audit trail leaves the process.
+                    "root": os.path.basename(root) or root,
+                    "entries": [
+                        {
+                            "path": os.path.basename(r["path"]) or r["path"],
+                            "spec": r["spec"],
+                            "state": r["state"],
+                        }
+                        for r in bad
+                    ],
+                },
+            )
+        for name, drifted in verdicts.items():
+            # ONE stamp per project per lifespan cycle (idempotent).
+            service.store.set_meta(
+                zone_drift_key(name),
+                datetime.now(UTC).isoformat() if drifted else "0",
+            )
+    except Exception as exc:  # never break startup on a diagnostics leg
+        logger.warning("codegraph: zone re-verify failed (startup continues): %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     mgr = get_manager()  # warm up (also runs the DDL on the shared db file)
@@ -215,6 +336,12 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
     scanner = get_scanner(mgr)
     scanner.start()
+
+    # W1 (ArchCom 2026-12-14): read-only re-verify of every registered
+    # graph zone against the live ACLs — once per lifespan cycle, BEFORE
+    # the app serves. Never raises (all-guarded), never mutates ACLs; a
+    # drifted zone is logged loudly and stamped for `vesma doctor`.
+    _reverify_graph_zones(mgr)
 
     # S2 phase 2 — background federation metadata poller (ADR-0021
     # Q10.2 poll-first, default-off). asyncio task on the serve loop:

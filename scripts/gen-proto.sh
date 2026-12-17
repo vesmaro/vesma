@@ -54,8 +54,16 @@ fi
 RUNTIME_PY="${RUNTIME_PY:-${PYTHON:-.venv/bin/python}}"
 if [ -n "${RUNTIME_PY:-}" ] || [ -n "${PYTHON:-}" ]; then
   # Cascade D5-3/Q5-5: a DECLARED runtime must exist — silent degradation
-  # to PATH python re-opens the wave-A foreign-venv class.
-  [ -x "${RUNTIME_PY}" ] || { echo "gen-proto: declared runtime not executable: ${RUNTIME_PY}" >&2; exit 2; }
+  # to PATH python re-opens the wave-A foreign-venv class. A declared
+  # BARE name is a PATH command (the CI container leg declares
+  # PYTHON=python): `test -x` cannot see it — it stats ./name — so bare
+  # names resolve through `command -v`; slash-paths stay literal. The
+  # fail-loud contract is "the declared runtime must RESOLVE", still no
+  # fallback to a different runtime.
+  case "${RUNTIME_PY}" in
+    */*) [ -x "${RUNTIME_PY}" ] || { echo "gen-proto: declared runtime not executable: ${RUNTIME_PY}" >&2; exit 2; } ;;
+    *) command -v -- "${RUNTIME_PY}" >/dev/null 2>&1 || { echo "gen-proto: declared runtime not executable: ${RUNTIME_PY}" >&2; exit 2; } ;;
+  esac
 fi
 # (No PATH-python fallback: a declared-but-missing runtime exits above;
 # without any declaration the repo venv anchors, per the header.)

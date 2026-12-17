@@ -239,8 +239,16 @@ def _save_file_ingest(
     return mgr.add(data, project=project, agent=agent)
 
 
-def _print_saved(memory: Memory) -> None:
-    console.print(f"[green]✓[/green] Saved: {memory.auto_title()} ({memory.id})")
+def _print_saved(memory: Memory, mgr: MemoryManager) -> None:
+    # Incident 2026-12-17: harness shells anchor VESMA_CONFIG at a fallback
+    # store while the served store lives elsewhere — an id-only receipt let
+    # sessions believe writes landed in the real store (the
+    # "confabulated receipts" class). Every save receipt now names the
+    # concrete store file so a wrong-store write is visible at a glance.
+    console.print(
+        f"[green]✓[/green] Saved: {memory.auto_title()} ({memory.id})"
+        f" → store {mgr.settings.db_path}"
+    )
 
 
 def _validate_cli_tags(tag_list: list[str], *, strict: bool) -> list[str]:
@@ -457,7 +465,7 @@ def add(
         data = MemoryCreate(content=stdin_text, title=title, tags=tag_list, source=source)
         memory = mgr.add(data)
 
-    _print_saved(memory)
+    _print_saved(memory, mgr)
 
 
 # ── ingest (CLI-architecture rework W3) ───────────────────────────────────────
@@ -506,7 +514,7 @@ def ingest_url(
     )
     mgr = get_manager(config)
     memory = _save_url_ingest(mgr, url, tag_list)
-    _print_saved(memory)
+    _print_saved(memory, mgr)
 
 
 @_ingest_app.command(name="file")
@@ -559,7 +567,7 @@ def ingest_file(
         return
     mgr = get_manager(config)
     memory = _save_file_ingest(mgr, text=text, title=title, tag_list=tag_list, source=source)
-    _print_saved(memory)
+    _print_saved(memory, mgr)
 
 
 # ── search ─────────────────────────────────────────────────────────────────────
@@ -1095,6 +1103,18 @@ def tags_rename(
             help="Rename invalid subtypes to <to_prefix>legacy instead of skipping.",
         ),
     ] = False,
+    free_subtypes: Annotated[
+        bool,
+        typer.Option(
+            "--free-subtypes",
+            help=(
+                "Treat matched tags as free-namespace slugs (task:/board: shape)"
+                " instead of vesma:<subtype> categories — e.g. the W3 board"
+                " rename: --from task: --to board: --subtypes queue"
+                " --free-subtypes."
+            ),
+        ),
+    ] = False,
     config: str = ConfigOption,
 ) -> None:
     """Bulk rename tags matching ``--from <prefix>`` → ``--to <prefix>``.
@@ -1115,6 +1135,7 @@ def tags_rename(
         project=project,
         agent=agent,
         invalid_subtypes_to_legacy=invalid_to_legacy,
+        free_subtypes=free_subtypes,
     )
 
     table = Table(title="Tags rename report", show_header=True, header_style="bold")

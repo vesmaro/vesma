@@ -27,15 +27,20 @@ on it.
 | Tag | Format | Cardinality | Purpose |
 |-----|--------|-------------|---------|
 | `project:<slug>` | `[a-z0-9][a-z0-9\-_]*` | **exactly 1** | Binds entry to a codebase / initiative |
-| `agent:<slug>` | `[a-z0-9][a-z0-9\-_]*` | **exactly 1** | The harness identity — **minted by the server from the token; do NOT author it yourself** (a client-authored foreign `agent:` tag is rejected loudly since W3). DEPRECATED pattern: self-authoring "the authoring agent tag" — migrate to the `specialist` parameter below. |
-| `vesma:<subtype>` | see table below | **at least 1** | Cognitive category (legacy `vesma:<subtype>` accepted on input) |
+| `agent:<slug>` | `[a-z0-9][a-z0-9\-_]*` | **exactly 1** | The harness identity — **author YOUR OWN slug** (the slug your token authenticates as). In strict mode a write without it is rejected; a FOREIGN one (e.g. a role like `agent:tech-lead`) is rejected loudly (ADR-0050 enforcement). The deprecated pattern — encoding your role into this tag — migrates to the `specialist` parameter below. |
+| `vesma:<subtype>` | see table below | **at least 1** | Cognitive category (the legacy `mnemos:<subtype>` spelling is accepted as an input alias) |
 
 Two-layer identity (server 6.11+, ADR-0050 addendum): the `agent:` tag
-carries WHOSE harness wrote the record (token-enforced), the optional
-`specialist` parameter carries the executor ROLE behind the write
-(e.g. `specialist="tech-lead"` in `vesma_add`) — pure attribution, the
-server mints the `specialist:<slug>` tag itself. Never encode your
-role into the `agent:` tag.
+carries WHOSE harness wrote the record (the authored value is validated
+against the token identity), the optional `specialist` parameter carries
+the executor ROLE behind the write (e.g. `specialist="tech-lead"` in
+`vesma_add`) — pure attribution, the server mints the
+`specialist:<slug>` tag itself. Never encode your role into the
+`agent:` tag. Read/attribution surfaces (`vesma_assemble_context`,
+`vesma_save_context`) resolve a declared foreign name to the token
+identity (lax substitution, archcom 149def1f) and keep both names in
+the audit trail; strict authoring surfaces (add/update/import) refuse a
+foreign `agent:` tag outright.
 
 ### Vesma subtypes (whitelist)
 
@@ -60,6 +65,8 @@ role into the `agent:` tag.
 | `domain:<slug>` | any string | Domain sub-classifier within a project |
 | `severity:<level>` | `low\|medium\|high\|critical` | Severity for bug-patterns |
 | `stack:<slug>` | any string | Technology stack (e.g. `stack:python`) |
+| `task:<slug>` | `[a-z0-9_\-]{1,64}` | Global task scope (ADR-0027): at most ONE per entry — the task this record belongs to |
+| `board:queue` | fixed shelf tag | The work-board shelf — an entry queued for pickup by another session (W3: renamed from `task:queue`; a board shelf is `board:<name>`, a task scope is `task:<slug>` — never conflate the two) |
 
 Unknown prefixes not listed here are **rejected** in strict mode.
 
@@ -75,17 +82,21 @@ Unknown prefixes not listed here are **rejected** in strict mode.
 1. **Identify the project** — the codebase or initiative this entry belongs
    to. If unknown, determine it before calling `vesma_add`.
 
-2. **Do NOT identify the agent yourself** — the server mints the
-   `agent:<slug>` tag from your token. If you worked as a named
-   SPECIALIST role, pass it via the `specialist` parameter (e.g.
-   `specialist="senior-system-engineer"`) — attribution, never identity.
+2. **Author YOUR OWN `agent:<slug>`** — the slug your token
+   authenticates as (your harness identity, never a role). If you worked
+   as a named SPECIALIST role, pass it via the `specialist` parameter
+   (e.g. `specialist="senior-system-engineer"`) — attribution, never
+   identity. The server validates the authored tag against your token: a
+   foreign slug is rejected loudly.
 
 3. **Choose the subtype** — pick exactly one `vesma:<subtype>` from the
    whitelist. If none fits, do not invent one — propose a new subtype via
    PR.
 
 4. **Add optional tags** as needed — `severity:` for bug-patterns,
-   `applyTo:` for rules, `stack:` for stack-specific learnings.
+   `applyTo:` for rules, `stack:` for stack-specific learnings,
+   `task:<slug>` for the task scope, `board:queue` for the work-board
+   shelf.
 
 5. **Assemble and write**:
 
@@ -94,6 +105,7 @@ Unknown prefixes not listed here are **rejected** in strict mode.
      content=<body>,
      tags=[
        "project:<slug>",
+       "agent:<your-own-slug>",
        "vesma:<subtype>",
        "<optional>:<value>"
      ],
@@ -104,8 +116,8 @@ Unknown prefixes not listed here are **rejected** in strict mode.
 ## DISCIPLINE
 
 - **Never omit required tags.** If you do not know the project,
-  determine it before writing. Do not guess. (The `agent:` tag is not
-  yours to supply — the server mints it.)
+  determine it before writing. Do not guess. (The `agent:` tag is yours
+  to supply — YOUR OWN slug; a foreign one is rejected.)
 - **Do not invent new `vesma:` subtypes.** Propose additions via PR to the tag
   contract.
 - **One `project:` per entry.** If a learning spans projects, write one
@@ -114,6 +126,9 @@ Unknown prefixes not listed here are **rejected** in strict mode.
   user-provided facts to any agent — and do not hardcode your executor
   role (e.g. `agent:tech-lead`) into the identity tag; pass
   `specialist="<role>"` instead.
+- **Board shelf vs task scope.** The board shelf is `board:queue`; a
+  task scope is `task:<slug>` (at most one per entry). Never write
+  `task:queue` as a shelf marker — that namespace is the task scope.
 - **Slugs are lowercase.** `[a-z0-9][a-z0-9\-_]*` — no uppercase, no spaces.
 
 ## See also

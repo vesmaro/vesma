@@ -1478,15 +1478,17 @@ class CodeGraphConfig(BaseModel):
     # after the wrapper, whole-line drops, never mid-line.
     repo_map_budget_tokens: int = Field(default=300, ge=100, le=400)
     # Graph-tool palette (card 9b7f2772, consumption wave N4): the
-    # project's cached tool set — CLI commands, MCP tools, Make
-    # targets, scripts, REST-route count — as the repo-map's sibling
-    # section in assemble_context, its OWN hard sub-budget (the
-    # ADR-0030 §B.3 reserved-quota headroom pattern; rides OUTSIDE the
-    # memory budget blocks). Index-driven: the manifest/MCP slices
-    # enter the graph at INDEX time (the manifest node source + the
-    # surface source); the section reads the store only. Default OFF —
-    # flag-off keeps the assembly byte-identical (the conservative
-    # default for a new surface; flip after the live acceptance run).
+    # project's tool set — CLI commands, MCP tools, Make targets,
+    # scripts, REST-route count — as the repo-map's sibling section in
+    # assemble_context, its OWN hard sub-budget (the ADR-0030 §B.3
+    # reserved-quota headroom pattern; rides OUTSIDE the memory budget
+    # blocks). Source precedence (W7, card 4a80aa51): a
+    # docs/project/palette.md in the registered root replaces the
+    # graph-derived body under the SAME flag; the graph fallback stays
+    # index-driven (the manifest/MCP slices enter the graph at INDEX
+    # time). Default OFF — flag-off keeps the assembly byte-identical
+    # (the conservative default for a new surface; flip after the live
+    # acceptance run).
     tool_palette: bool = False
     # The tool-palette hard sub-budget, tokens (the ADR contract range
     # 200-400, default 300); whole-line drops, never mid-line.
