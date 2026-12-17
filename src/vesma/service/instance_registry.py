@@ -922,12 +922,15 @@ def forget_home_rows(*, home: str) -> str | None:
     behind after a move.
 
     Accepted residual (cascade round 5, Design): the matching is
-    DIRECTION-dependent — a caller targeting the canonical
-    ``<home>/data`` matches canonical rows and also a PATHOLOGICALLY
-    nested separate install whose own home equals ``<src>/data``
-    (advisory-class: registry rows only, never store data; the live
-    probe re-judges); a caller targeting the flat root does NOT match a
-    canonical-spelling row. Both sides are pinned in
+    DIRECTION-dependent and reaches exactly ONE ``/data`` leg below the
+    caller's target. A FLAT-root caller reaches the canonical spelling —
+    rows recorded at ``<home>/data`` retire; a PATHOLOGICALLY nested
+    install two legs below (its own home equals ``<home>/data/data``)
+    SURVIVES (advisory-class: registry rows only, never store data; the
+    live probe re-judges — pinned). A canonical caller matches canonical
+    rows and that same nested spelling (the accepted over-match, also
+    pinned) but NEVER matches upward — a row recorded under the parent
+    plain home survives (pinned). All three sides live in
     ``tests/test_instance_registry.py`` (TestForgetHomeRows).
 
     ADVISORY by contract (same as :func:`refresh_claim_instance_id`):

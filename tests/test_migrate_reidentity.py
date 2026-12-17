@@ -613,7 +613,7 @@ def test_flat_source_rows_are_retired(
 def test_system_target_retires_the_source_registry_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """QF-4 (cascade wave 3): the SYSTEM migration leg wires the source
+    """QF-4 (cascade round 3): the SYSTEM migration leg wires the source
     retirement — rows recorded for the source home (user registry +
     claims) do not survive the move as foreign-instance noise. Fix
     round 4 (QF-4 repair): the claim fixture records the PRODUCTION row

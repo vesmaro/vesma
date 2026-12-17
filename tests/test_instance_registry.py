@@ -1136,16 +1136,37 @@ class TestForgetHomeRows:
     def test_canonical_caller_never_matches_a_plain_home_row(
         self, _hermetic_system_registry: Path
     ) -> None:
-        """The boundary (cascade round 6, Quality): the extension is
-        DOWNWARD only — a canonical caller must not retire a row
-        recorded under the plain home spelling."""
+        """The boundary (cascade round 6, Quality; exact-equality per the
+        round-7 review): the extension is DOWNWARD only — a canonical
+        caller must not retire or alter a row recorded under the plain
+        home spelling. The hermetic registry holds exactly that one row,
+        so exact equality pins the full survivor content."""
         claim(_claim(scope="user", home="/srv/store", instance_id="plain001"))
         assert record_instance(_entry(profile="user", home="/srv/store")) is None
         assert forget_home_rows(home="/srv/store/data") is None
-        surviving_claims = [c for c in load_claims().claims if c.home == "/srv/store"]
-        surviving_entries = [e for e in load_registry().entries if e.home == "/srv/store"]
-        assert surviving_claims, "the plain-home row must survive (no upward match)"
-        assert surviving_entries, "the plain-home row must survive (no upward match)"
+        assert [(c.scope, c.home, c.instance_id) for c in load_claims().claims] == [
+            ("user", "/srv/store", "plain001")  # the claim fixture carries the id
+        ]
+        assert [(e.home, e.instance_id) for e in load_registry().entries] == [
+            ("/srv/store", None)  # the _entry() fixture records an unminted id
+        ]
+
+    def test_flat_caller_leaves_a_two_legs_down_nested_row_alive(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        """Docs (cascade round 7): a FLAT-root caller reaches exactly one
+        ``/data`` leg — the canonical spelling retires, but a nested
+        install two legs below (its home equals ``<home>/data/data``)
+        SURVIVES. The docstring claims this side; this pin makes the
+        claim executable (the live probe re-judges in production)."""
+        claim(_claim(scope="user", home="/srv/store/data/data", instance_id="nest0002"))
+        assert record_instance(_entry(profile="user", home="/srv/store/data/data")) is None
+        assert forget_home_rows(home="/srv/store") is None
+        surviving_claims = [c for c in load_claims().claims if c.home == "/srv/store/data/data"]
+        assert surviving_claims, (
+            "the two-legs-down nested row must survive a flat-root retirement "
+            "(the matcher reaches exactly one /data leg — ADR-0058 residual)"
+        )
 
     def test_no_row_is_the_normal_case(self, _hermetic_system_registry: Path) -> None:
         assert forget_home_rows(home="/never/recorded") is None
