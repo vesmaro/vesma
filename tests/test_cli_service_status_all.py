@@ -154,14 +154,14 @@ class TestStatusAllLayers:
         assert len(state.claims) == 2
         assert state.stale_claims == ()
 
-    def test_persisted_stale_marks_render(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_persisted_stale_marks_render(
+        self, no_claim_judge_probes: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A stale mark left by an earlier judge run (find_conflicts)
         shows up in the table as `silent (stale claim)`."""
         claim(_claim(instance_id="aaa111", ports=(8787,)))
         _listen(monkeypatch, set())
-        from vesma.service.instance_registry import find_conflicts
-
-        find_conflicts([8787], scope="user")  # the judge sanitizes
+        no_claim_judge_probes([8787], scope="user")  # the judge sanitizes
         _units(monkeypatch, [])
         result = _run("--all")
         assert result.exit_code == 0

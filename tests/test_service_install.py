@@ -1057,3 +1057,93 @@ class TestBinaryChildInstall:
         _write_binary_child_manifest(components, "mesh-agent", "c" * 64)
         with pytest.raises(InstallError, match="no materializable source"):
             install()
+
+
+# ── ADR-0058 §3 (fix wave): the claim judge + the post-stamp claim ────
+
+
+class TestClaimJudgeWiring:
+    """The production wiring of the claim-collision judge (four-leg
+    cascade finding): install() refuses on a confirmed LIVE foreign
+    holder and records its claim after the stamp."""
+
+    def test_install_refuses_foreign_live_holder_with_id(
+        self,
+        isolated_home: Path,
+        no_host_systemctl: None,
+        fake_venv_installer: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from vesma.service import instance_registry
+
+        row = instance_registry.InstanceClaim(
+            instance_id="foreign9",
+            profile="user",
+            home="/other/home",
+            ports=(8787,),
+            unit="vesma.service",
+            scope="user",
+            updated_at="2026-12-17T00:00:00+00:00",
+        )
+        monkeypatch.setattr(
+            instance_registry,
+            "find_conflicts",
+            lambda ports, **_: [
+                instance_registry.Conflict(
+                    claim=row, live_holder_id="foreign9", listening_ports=(8787,)
+                )
+            ],
+        )
+        with pytest.raises(InstallError) as excinfo:
+            install()
+        message = str(excinfo.value)
+        assert "foreign9" in message  # the holder is NAMED
+        assert "status --all" in message  # the diagnosis advice rides the refusal
+
+    def test_install_records_claim_with_full_inventory(
+        self, isolated_home: Path, no_host_systemctl: None, fake_venv_installer: list[str]
+    ) -> None:
+        from vesma.service.instance_registry import iter_claims
+
+        result = install()
+        claims = [row for row in iter_claims() if row.scope == "user"]
+        assert len(claims) == 1
+        assert claims[0].ports == result.ports  # the FULL stamped inventory
+        assert claims[0].ports  # the QA pin: the claim carries ports at all
+        assert claims[0].home.endswith("/.vesma/data")
+        assert claims[0].instance_id  # the target home's minted identity
+
+    def test_registry_read_problems_ride_the_clean_report(
+        self,
+        isolated_home: Path,
+        no_host_systemctl: None,
+        fake_venv_installer: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from vesma.service import instance_registry
+
+        monkeypatch.setattr(
+            instance_registry,
+            "load_claims",
+            lambda: instance_registry.ClaimsState(problems=("registry unreadable (injected)",)),
+        )
+        result = install()
+        assert any("registry unreadable (injected)" in line for line in result.lines)
+        # the same problem joins a refusal when there is one
+        row = instance_registry.InstanceClaim(
+            instance_id="foreign9",
+            profile="user",
+            home="/other/home",
+            ports=(8787,),
+            unit="vesma.service",
+            scope="user",
+            updated_at="2026-12-17T00:00:00+00:00",
+        )
+        monkeypatch.setattr(
+            instance_registry,
+            "find_conflicts",
+            lambda ports, **_: [instance_registry.Conflict(claim=row, live_holder_id="foreign9")],
+        )
+        with pytest.raises(InstallError) as excinfo:
+            install()
+        assert "registry unreadable (injected)" in str(excinfo.value)

@@ -95,7 +95,7 @@ del _var
 # Imports deliberately AFTER the env surgery: the profile must be applied
 # before any import that could bake console state (same seam as the
 # `import vesma` noqa below).
-from collections.abc import Iterator  # noqa: E402
+from collections.abc import Callable, Iterator  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest.mock import MagicMock  # noqa: E402
 
@@ -456,6 +456,24 @@ def no_host_port_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
     real = port_inventory.preflight_inventory
     monkeypatch.setattr(port_inventory, "preflight_inventory", lambda surfaces, **_: None)
+    yield real
+
+
+@pytest.fixture(autouse=True)
+def no_claim_judge_probes(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., object]]:
+    """The claim judge (ADR-0058 §3, fix wave) is part of the installer
+    port gate: ``install``/``install_system`` run ``find_conflicts`` over
+    the inventory, and the judge PROBES the recorded claims' ports live —
+    on a box where vesma itself listens on a canon port, the real judge
+    would refuse installer tests exactly like the preflight stub above.
+    The autouse stub answers «no recorded conflicts»; port-gate pins
+    re-arm the real judge (yielded below) or inject a faking one through
+    this same seam for their duration.
+    """
+    from vesma.service import instance_registry
+
+    real = instance_registry.find_conflicts
+    monkeypatch.setattr(instance_registry, "find_conflicts", lambda ports, **_: [])
     yield real
 
 

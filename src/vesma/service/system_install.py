@@ -77,7 +77,7 @@ from typing import Any, Final
 import yaml
 
 from vesma.config import load_settings
-from vesma.service import fhs, port_inventory, unitgen
+from vesma.service import fhs, instance_registry, port_inventory, unitgen
 from vesma.service import install as user_install
 from vesma.service.manifest import (
     CONFFILE_NEW_SUFFIX,
@@ -898,7 +898,9 @@ def install_system_conffile(source: Path, prefix: Path | None = None) -> SystemC
 
 def _resolve_system_port_surfaces(
     system_config: Path,
-) -> tuple[port_inventory.PortSurface, ...]:
+    *,
+    own_instance_id: str | None = None,
+) -> tuple[tuple[port_inventory.PortSurface, ...], list[str]]:
     """The SYSTEM profile's port inventory, live-checked (ADR-0058 §1).
 
     Settings resolve from the FHS conffile EXPLICITLY — the path the
@@ -906,12 +908,16 @@ def _resolve_system_port_surfaces(
     invoking shell's ``VESMA_CONFIG`` (a root CLI must not read a USER
     config as the system's port truth). A missing conffile is the
     legitimate fresh-machine state (defaults); an UNUSABLE one refuses.
+    ``own_instance_id`` (ADR-0058 §3 fix wave) feeds the idempotent
+    re-install gate: a holder answering with the system data root's own
+    persisted id passes. Returns ``(surfaces, gate_lines)`` — the
+    self-skip report lines from the live preflight.
     """
     try:
         settings = load_settings(system_config)
         surfaces = port_inventory.inventory_ports(settings)
-        port_inventory.preflight_inventory(surfaces)
-        return surfaces
+        gate_lines = port_inventory.preflight_inventory(surfaces, own_instance_id=own_instance_id)
+        return surfaces, list(gate_lines or ())
     except port_inventory.PortInventoryError as exc:
         raise SystemInstallError(str(exc)) from exc
     except Exception as exc:
@@ -920,6 +926,52 @@ def _resolve_system_port_surfaces(
             f"({type(exc).__name__}: {exc}) — refusing to install with guessed "
             "ports (ADR-0058 §1 fail-loud)"
         ) from exc
+
+
+def _persisted_system_home_id(system_home: Path) -> str | None:
+    """The system data root's persisted instance id, or ``None`` when the
+    home is not yet identified (or the file is DAMAGED — conservative:
+    the re-install self-skip then never fires and every live holder is
+    treated as foreign; the loud damaged-id refusal belongs to boot)."""
+    from vesma.service.instance import InstanceIdError, read_persisted_instance_id
+
+    try:
+        return read_persisted_instance_id(system_home)
+    except InstanceIdError:
+        return None
+
+
+def _claim_system_profile(
+    *, home: Path, ports: tuple[int, ...], instance_id: str, report: list[str]
+) -> None:
+    """Record the system install's claim in the SYSTEM registry (ADR-0058
+    §3, fix wave). Fail-loud — a claim that silently vanished would
+    silently disable every collision check built on it
+    (:class:`instance_registry.RegistryClaimError` re-raised as
+    :class:`SystemInstallError`; the artifacts already materialized stay
+    and the operator sees the claim failure in the same report)."""
+    try:
+        instance_registry.claim(
+            instance_registry.InstanceClaim(
+                instance_id=instance_id,
+                profile="system",
+                home=str(home),
+                ports=tuple(sorted(set(ports))),
+                unit="vesma.service",
+                scope="system",
+                updated_at="",
+            )
+        )
+    except instance_registry.RegistryClaimError as exc:
+        raise SystemInstallError(
+            f"recording the instance claim failed — refusing to finish "
+            f"silently (ADR-0058 §3): {exc}"
+        ) from exc
+    report.append(
+        f"claim: recorded in the system registry "
+        f"(home: {home}, ports: {', '.join(str(p) for p in sorted(set(ports))) or '-'})"
+    )
+    logger.info("system instance claim recorded: home=%s ports=%s", home, sorted(set(ports)))
 
 
 def install_system(prefix: Path | None = None) -> SystemInstallResult:
@@ -951,8 +1003,30 @@ def install_system(prefix: Path | None = None) -> SystemInstallResult:
     # BEFORE the first mutation. A confirmed-busy port refuses the install
     # loudly; the stamp lands after the config root exists (step 2).
     system_config = fhs.system_config_path(resolved_prefix)
-    surfaces = _resolve_system_port_surfaces(system_config)
+    # The idempotent re-install gate (ADR-0058 §3 fix wave): the data
+    # root's persisted id is read BEFORE the probe so a holder answering
+    # with it passes the gate — the profile itself, not a collision.
+    system_own_id = _persisted_system_home_id(fhs.system_data_root(resolved_prefix))
+    surfaces, gate_lines = _resolve_system_port_surfaces(
+        system_config, own_instance_id=system_own_id
+    )
+    report.extend(gate_lines)
     system_config_entry = manifest.entry("shared_config")
+
+    # ADR-0058 §3 (fix wave): the claim-registry judge — AFTER the live
+    # port preflight, BEFORE the first mutation. A claim intersecting the
+    # system inventory whose holder answers the identity probe refuses
+    # the install loudly (the 2026-12-17 incident class); a holder that
+    # answers with THIS data root's persisted id is the profile itself
+    # (idempotent re-install) and passes. Registry read problems ride the
+    # refusal/report — the file stays advisory, the live probe judges.
+    ports = tuple(sorted({surface.port for surface in surfaces}))
+    refusals, registry_problems = instance_registry.judge_install_ports(
+        ports, scope="system", own_instance_id=system_own_id
+    )
+    if refusals:
+        raise SystemInstallError("; ".join((*refusals, *registry_problems)).rstrip("; "))
+    report.extend(f"WARN: {line}" for line in registry_problems)
 
     version = _engine_version()
     state_doc: dict[str, Any] = {
@@ -1094,6 +1168,22 @@ def install_system(prefix: Path | None = None) -> SystemInstallResult:
                 path, system_config_entry.owner, system_config_entry.group
             ),
         )
+    )
+
+    # 3b. The claim (ADR-0058 §3, fix wave): the system inventory ports
+    #     recorded in the SYSTEM registry, keyed by the FHS data root and
+    #     its instance id (minted/reused through the canonical system
+    #     mint — 0644 + service-account readable). Fail-loud: a vanished
+    #     claim would silently disable every collision check on top of it.
+    system_home = fhs.system_data_root(resolved_prefix)
+    claim_id, mint_note = instance_registry._mint_system_instance_id(system_home)
+    if mint_note is not None:
+        report.append(f"WARN: {mint_note}")
+    _claim_system_profile(
+        home=system_home,
+        ports=ports,
+        instance_id=claim_id or "",
+        report=report,
     )
 
     # 4. Code plane + toolchain + engine venv revision (SY-07

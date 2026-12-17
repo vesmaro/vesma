@@ -45,9 +45,9 @@ import subprocess  # nosec B404 - subprocess needed for venv/pip/systemctl with 
 import sys
 import tempfile
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
-from vesma.service import fhs, layout, port_inventory, unitgen
+from vesma.service import fhs, instance_registry, layout, port_inventory, unitgen
 from vesma.service.errors import ManifestError
 from vesma.service.manifest import (
     ComponentManifest,
@@ -257,6 +257,77 @@ def _ensure_generation_stamp(report: list[str] | None = None) -> layout.LayoutGe
 
 
 # ── Install ───────────────────────────────────────────────────────────
+
+
+def _persisted_home_id(settings: Any) -> str | None:
+    """The target home's persisted instance id (its id file), or ``None``
+    when the home is not yet identified.
+
+    The idempotent re-install gate (ADR-0058 §3, fix wave) compares this
+    value against a live port holder: a holder answering with THIS id is
+    the profile itself, not a foreign collision. A DAMAGED id file
+    degrades to ``None`` here — conservative: the gate then treats every
+    holder as foreign (loud refusal); the damaged-file loud refusal
+    belongs to the boot path, this read only informs a skip decision.
+    """
+    from vesma.service.instance import InstanceIdError, read_persisted_instance_id
+
+    try:
+        return read_persisted_instance_id(Path(str(settings.vesma.data_dir)).expanduser())
+    except InstanceIdError:
+        return None
+
+
+def _claim_installed_profile(
+    *,
+    profile: str,
+    scope: str,
+    home: Path,
+    ports: tuple[int, ...],
+    unit: str,
+    instance_id: str,
+    report: list[str],
+) -> None:
+    """Record the install's claim (ADR-0058 §3, fix wave): ports of the
+    full inventory, the profile's own privilege scope, the resolved home
+    and the target home's instance id. Fail-LOUD: a claim that silently
+    vanished would silently disable every collision check built on it
+    (:class:`instance_registry.RegistryClaimError` re-raised as the
+    installer's typed refusal — the CLI surfaces it exit-1; the tree is
+    already materialized at this point, so the operator sees the claim
+    failure AND the completed artifacts in one honest report).
+
+    An unmintable identity degrades to ``instance_id=""`` (an unminted
+    claim still guards the ports); the mint failure rides as a WARN line.
+    """
+    try:
+        instance_registry.claim(
+            instance_registry.InstanceClaim(
+                instance_id=instance_id,
+                profile=profile,
+                home=str(home),
+                ports=tuple(sorted(set(ports))),
+                unit=unit,
+                scope=scope,
+                updated_at="",
+            )
+        )
+    except instance_registry.RegistryClaimError as exc:
+        raise InstallError(
+            f"recording the instance claim failed — refusing to finish "
+            f"silently (ADR-0058 §3): {exc}"
+        ) from exc
+    report.append(
+        f"claim: recorded in the {scope} registry "
+        f"(home: {home}, ports: {', '.join(str(p) for p in sorted(set(ports))) or '-'})"
+    )
+    logger.info(
+        "instance claim recorded: profile=%s scope=%s home=%s ports=%s",
+        profile,
+        scope,
+        home,
+        sorted(set(ports)),
+    )
 
 
 def _ensure_canonical_dirs() -> None:
@@ -710,22 +781,28 @@ def _daemon_reload() -> str:
     return "ok"
 
 
-def _resolve_port_surfaces() -> tuple[port_inventory.PortSurface, ...]:
+def _resolve_port_surfaces() -> tuple[tuple[port_inventory.PortSurface, ...], Any, list[str]]:
     """The profile's port inventory, live-checked (ADR-0058 Now-P0a §1).
 
     Loads the profile settings the way ``serve`` would, inventories the
     externally occupiable ports and probes each listening surface. Any
     refusal or unusable config becomes :class:`InstallError` — the
     installer never guesses ports and never proceeds past a confirmed
-    collision.
+    collision. Returns ``(surfaces, settings, gate_lines)`` — the
+    settings ride along because the claim judge (§3) and the stamp target
+    need the SAME resolution the probe just verified; ``gate_lines``
+    carry the preflight's self-re-install skips (the idempotent
+    re-install gate, §3).
     """
     try:
         from vesma.config import load_settings
 
         settings = load_settings()
         surfaces = port_inventory.inventory_ports(settings)
-        port_inventory.preflight_inventory(surfaces)
-        return surfaces
+        gate_lines = port_inventory.preflight_inventory(
+            surfaces, own_instance_id=_persisted_home_id(settings)
+        )
+        return surfaces, settings, list(gate_lines or ())
     except port_inventory.PortInventoryError as exc:
         raise InstallError(str(exc)) from exc
     except Exception as exc:
@@ -765,7 +842,22 @@ def install() -> InstallResult:
     #     port-war class never repeats silently). The inventory is then
     #     stamped into the profile config right after the canonical dirs
     #     exist (step 1).
-    surfaces = _resolve_port_surfaces()
+    surfaces, settings, gate_lines = _resolve_port_surfaces()
+    report.extend(gate_lines)
+
+    # 0c. The claim-registry judge (ADR-0058 §3, fix wave): the recorded
+    #     claims whose ports intersect this inventory are probed LIVE —
+    #     a confirmed live holder refuses the install loudly (holder
+    #     named); registry read problems ride the refusal/report (a
+    #     half-read registry is never silently judged). Runs while the
+    #     live probe is the judge and the file is advisory only.
+    ports = tuple(sorted({surface.port for surface in surfaces}))
+    refusals, registry_problems = instance_registry.judge_install_ports(
+        ports, scope="user", own_instance_id=_persisted_home_id(settings)
+    )
+    if refusals:
+        raise InstallError("; ".join((*refusals, *registry_problems)).rstrip("; "))
+    report.extend(f"WARN: {line}" for line in registry_problems)
 
     # 1. Canonical dirs, explicit modes.
     _ensure_canonical_dirs()
@@ -780,6 +872,32 @@ def install() -> InstallResult:
         resolved_config if resolved_config is not None else layout.canonical_config_path()
     )
     report.extend(port_inventory.stamp_ports(surfaces, config_for_stamp))
+
+    # 1c. The claim (ADR-0058 §3, fix wave) — the full inventory ports,
+    #     the user scope, the resolved home and its instance id (minted
+    #     here when the home is fresh — the boot path reuses the same
+    #     file, the identity stays stable).
+    claim_home = Path(str(settings.vesma.data_dir)).expanduser().resolve()
+    try:
+        from vesma.service.instance import (
+            InstanceError,
+            ensure_instance_id,
+            resolve_requested_instance_id,
+        )
+
+        claim_id = ensure_instance_id(claim_home, env_value=resolve_requested_instance_id())
+    except (InstanceError, OSError) as exc:
+        claim_id = ""
+        report.append(f"WARN: instance id unavailable for the claim ({type(exc).__name__}: {exc})")
+    _claim_installed_profile(
+        profile="user",
+        scope="user",
+        home=claim_home,
+        ports=ports,
+        unit="vesma.service",
+        instance_id=claim_id,
+        report=report,
+    )
 
     # 2. Bundled manifests -> components.d (atomic, LY-02: only OUR files).
     components_dir = layout.components_dir()

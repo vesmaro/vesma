@@ -825,6 +825,59 @@ def find_conflicts(ports: Iterable[int], *, scope: str) -> list[Conflict]:
     return conflicts
 
 
+def judge_install_ports(
+    ports: Iterable[int],
+    *,
+    scope: str,
+    own_instance_id: str | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The installer's claim-collision verdict (ADR-0058 §3, fix wave):
+    run :func:`find_conflicts` over the profile's full port inventory and
+    split the outcome into ``(refusal_lines, registry_problems)``.
+
+    - a conflict whose holder ANSWERED the identity probe is the
+      loud-refusal class: the line names the holder id, the claim it
+      came from and the ``vesma service status --all`` diagnosis advice.
+      The CALLER turns non-empty ``refusal_lines`` into its own typed
+      error (``InstallError`` / ``SystemInstallError`` — this module
+      stays free of installer error types);
+    - a holder that answered with ``own_instance_id`` is the TARGET
+      PROFILE ITSELF (an idempotent re-install over the live instance)
+      and is skipped — the caller must pass the target home's persisted
+      id (its id file) for that skip to exist;
+    - the registry read problems (:attr:`ClaimsState.problems`) ride
+      verbatim — a half-read registry is never silently judged: with
+      refusals present the problems join the refusal text, clean runs
+      surface them as report lines. The file is ADVISORY either way (the
+      judge is the live probe); problems never block an install alone.
+    """
+    wanted = {int(p) for p in ports}
+    state = load_claims()
+    conflicts = find_conflicts(wanted, scope=scope)
+    refusals: list[str] = []
+    for conflict in conflicts:
+        holder = conflict.live_holder_id
+        if holder is None:
+            continue
+        if own_instance_id is not None and holder == own_instance_id:
+            logger.info(
+                "install judge: port holder on %s answers as THIS profile's "
+                "instance (%s) — idempotent re-install, gate passed",
+                sorted(set(conflict.claim.ports) & wanted) or conflict.claim.ports,
+                holder,
+            )
+            continue
+        intersection = sorted(set(conflict.claim.ports) & wanted)
+        refusals.append(
+            f"port(s) {', '.join(str(p) for p in intersection)}: a LIVE vesma instance "
+            f"holds them (id: {holder!r}, claim home: {conflict.claim.home}, "
+            f"scope: {conflict.claim.scope}) — refusing to install (ADR-0058 §3): "
+            "stop the holder or give this profile its own ports; "
+            "`vesma service status --all` diagnoses who holds what"
+        )
+    return tuple(refusals), state.problems
+
+
 def _write_doc(
     path: Path, doc: dict[str, object], *, file_mode: int, parent_mode: int
 ) -> str | None:
@@ -872,6 +925,7 @@ __all__ = [
     "forget_profile_instance",
     "from_json_mapping",
     "iter_claims",
+    "judge_install_ports",
     "load_claims",
     "load_registry",
     "port_listening",

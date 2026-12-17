@@ -147,7 +147,12 @@ def inventory_ports(settings: Any) -> tuple[PortSurface, ...]:
     return tuple(surfaces)
 
 
-def preflight_inventory(surfaces: tuple[PortSurface, ...], *, timeout_s: float = 1.0) -> None:
+def preflight_inventory(
+    surfaces: tuple[PortSurface, ...],
+    *,
+    timeout_s: float = 1.0,
+    own_instance_id: str | None = None,
+) -> list[str]:
     """Live-occupancy probe of every listening surface; loud refusal on a
     confirmed-busy port.
 
@@ -155,19 +160,41 @@ def preflight_inventory(surfaces: tuple[PortSurface, ...], *, timeout_s: float =
     typed gate: TCP connect → ``/health`` identity probe via the instance
     header) and wraps the refusal with the SURFACE role — the operator
     must learn WHICH inventory port collided, not just that «a port» did.
+
+    Idempotent re-install (ADR-0058 §3, fix wave): a holder that answers
+    the identity probe with ``own_instance_id`` — the target profile's
+    own persisted id — is NOT a collision but the profile itself; that
+    surface's gate PASSES (the install continues regenerating over the
+    live instance) and a loud report line rides back in the returned
+    list. Any other holder — foreign id or unidentified — refuses as
+    before. Returns the self-skip report lines (empty on a quiet world);
+    callers treat a ``None`` return from test seams as no lines.
     """
+    from vesma.service.instance import identify_http_holder
+
+    skipped: list[str] = []
     for surface in surfaces:
         if not surface.probe or surface.port <= 0:  # port 0 = ephemeral (tests only)
             continue
         try:
             preflight_api_port(surface.probe_host, surface.port, timeout_s=timeout_s)
         except EndpointBusyError as exc:
+            if own_instance_id is not None:
+                holder = identify_http_holder(surface.probe_host, surface.port)
+                if holder == own_instance_id:
+                    skipped.append(
+                        f"ports: {surface.role} {surface.port} answers as THIS "
+                        f"profile's instance ({holder}) — self re-install, "
+                        "gate passed"
+                    )
+                    continue
             raise PortInventoryError(
                 f"{surface.role} port {surface.port} on {surface.probe_host} is already "
                 f"occupied — {exc} The installer refuses a colliding port (ADR-0058 §1): "
                 f"give this profile its own {surface.config_key}, or stop the holder — "
                 "`vesma service status --all` diagnoses who holds what."
             ) from exc
+    return skipped
 
 
 def stamp_ports(

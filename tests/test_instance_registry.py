@@ -33,6 +33,7 @@ from vesma.service.instance_registry import (
     forget_profile_instance,
     from_json_mapping,
     iter_claims,
+    judge_install_ports,
     load_claims,
     load_registry,
     record_instance,
@@ -594,3 +595,77 @@ def test_wave0_row_ports_absent_parses_empty() -> None:
     parsed2 = from_json_mapping(raw2)
     assert parsed2 is not None
     assert parsed2.ports == (8787, 8790)
+
+
+# ── ADR-0058 §3 (fix wave): the installer judge (judge_install_ports) ─
+
+
+class TestInstallJudge:
+    @pytest.fixture
+    def real_judge(
+        self, no_claim_judge_probes: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> Any:
+        """Re-arm the REAL find_conflicts for judge pins (the suite-wide
+        autouse stub answers no-conflicts for installer wiring tests)."""
+        from vesma.service import instance_registry as reg
+
+        monkeypatch.setattr(reg, "find_conflicts", no_claim_judge_probes)
+        return no_claim_judge_probes
+
+    def test_foreign_live_holder_refuses_with_holder_named(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        claim(_claim(instance_id="bbb222", ports=(8787,)))
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "bbb222")
+        refusals, problems = judge_install_ports([8787, 9001], scope="user")
+        assert len(refusals) == 1
+        assert "bbb222" in refusals[0]
+        assert "/opt/instances/one" in refusals[0]  # the claim home names the holder row
+        assert "status --all" in refusals[0]
+        assert problems == ()
+
+    def test_own_live_instance_is_skipped(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        claim(_claim(instance_id="mine123", ports=(8787,)))
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "mine123")
+        refusals, problems = judge_install_ports([8787], scope="user", own_instance_id="mine123")
+        assert refusals == ()  # the profile itself — idempotent re-install
+        assert problems == ()
+
+    def test_foreign_id_still_refuses_when_own_id_given(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        claim(_claim(instance_id="bbb222", ports=(8787,)))
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "bbb222")
+        refusals, _problems = judge_install_ports([8787], scope="user", own_instance_id="mine123")
+        assert refusals != ()
+
+    def test_registry_problems_ride_the_verdict(
+        self, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "vesma.service.instance_registry.load_claims",
+            lambda: ClaimsState(problems=("half-read (injected)",)),
+        )
+        refusals, problems = judge_install_ports([8787], scope="user")
+        assert refusals == ()  # no candidates — the file is advisory
+        assert problems == ("half-read (injected)",)  # ...but never silently judged
+
+    def test_unknown_scope_raises(self, real_judge: Any) -> None:
+        # The scope validation lives in the (real) find_conflicts — the
+        # stub would silently search nothing, so this pin re-arms it.
+        with pytest.raises(RegistryClaimError, match="unknown conflict scope"):
+            judge_install_ports([8787], scope="root")
