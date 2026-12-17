@@ -52,6 +52,7 @@ import os
 import socket
 import tempfile
 from collections.abc import Iterable
+from dataclasses import field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -413,6 +414,39 @@ CLAIMS_KEY = "claims"
 #: The judge's sanitizer mark on a claim row (JSON-only extra key — the
 #: :class:`InstanceClaim` contract surface stays fixed).
 STALE_KEY = "stale"
+
+#: The shared probe budget of a diagnostic sweep (``status --all``):
+#: at most this many TCP connects + identity probes per run, each
+#: bounded by its own timeout — a machine with hundreds of recorded
+#: claims degrades HONESTLY (unprobed endpoints named) instead of
+#: hanging the diagnostic or pretending silence (fix wave, ADR-0058 §6).
+DEFAULT_PROBE_BUDGET = 50
+
+
+@dataclasses.dataclass
+class ProbeBudget:
+    """A shared, spend-once probe budget (ADR-0058 §6). Every TCP
+    connect or identity HTTP probe spends one unit;
+    :meth:`try_spend` answers ``False`` once exhausted. Mutable by
+    design — the budget is passed BY REFERENCE through a whole sweep."""
+
+    max_probes: int = DEFAULT_PROBE_BUDGET
+    remaining: int = field(default=-1)
+
+    def __post_init__(self) -> None:
+        # ``remaining`` follows ``max_probes`` unless set explicitly
+        # (``-1`` = unset; a dataclass default of DEFAULT_PROBE_BUDGET
+        # would capture the import-time value and desynchronize a
+        # runtime-lowered max).
+        if self.remaining < 0:
+            self.remaining = self.max_probes
+
+    def try_spend(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
 
 #: The maximum number of ports one claim row may carry (fix wave,
 #: ADR-0058 §3 probe budget): more than this makes the row UNPARSABLE
@@ -852,30 +886,68 @@ def port_listening(host: str, port: int, *, timeout_s: float = 1.0) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class ClaimProbe:
-    """The judge's evidence for one claim: who (if anyone) holds it."""
+    """The judge's evidence for one claim: who (if anyone) holds it.
+
+    ``unprobed_ports`` (fix wave, ADR-0058 §6): ports whose evidence was
+    NOT collected because the caller's shared probe budget ran out —
+    additive and defaulted after the two verbatim contract fields +
+    ``listening_ports``; a caller that never passes a budget always
+    sees ``()``."""
 
     claim: InstanceClaim
     live_holder_id: str | None
     listening_ports: tuple[int, ...]
+    unprobed_ports: tuple[int, ...] = ()
 
 
-def probe_claim(claim_row: InstanceClaim, *, host: str = PROBE_HOST) -> ClaimProbe:
+def probe_claim(
+    claim_row: InstanceClaim,
+    *,
+    host: str = PROBE_HOST,
+    budget: ProbeBudget | None = None,
+) -> ClaimProbe:
     """The live-probe judge for one claim (ADR-0058 §3): TCP-connect
     each claimed port, then ``GET /health`` → ``X-Vesma-Instance-Id`` —
     reusing ``vesma.service.instance.identify_http_holder`` (the PUBLIC
     identity primitive; its 2.0 s timeout sits under the ADR-0058 §6 3 s
     ceiling). The first identifying port wins; unidentified listeners
-    are evidence, never identification."""
-    listening = tuple(p for p in claim_row.ports if port_listening(host, p))
+    are evidence, never identification.
+
+    ``budget`` (fix wave, ADR-0058 §6): every TCP connect and every
+    identity probe SPENDS one unit of the shared :class:`ProbeBudget`;
+    once exhausted, the remaining ports (and the identity probes of
+    listeners still queued) are NOT probed and ride
+    :attr:`ClaimProbe.unprobed_ports` — the caller degrades honestly
+    ("budget exhausted, N endpoints unprobed") instead of running
+    unbounded or pretending silence. ``budget=None`` (the default) keeps
+    the unbounded behavior for single-claim callers."""
+    listening: list[int] = []
+    unprobed: list[int] = []
+    for port in claim_row.ports:
+        if port <= 0:
+            continue  # ephemeral — never listens, never probes
+        if budget is not None and not budget.try_spend():
+            unprobed.append(port)
+            continue
+        if port_listening(host, port):
+            listening.append(port)
     holder: str | None = None
     if listening:
         from vesma.service import instance as instance_mod
 
         for port in listening:
+            if budget is not None and not budget.try_spend():
+                unprobed.append(port)  # listening — but identity unprobed
+                continue
             holder = instance_mod.identify_http_holder(host, port)
             if holder is not None:
                 break
-    return ClaimProbe(claim=claim_row, live_holder_id=holder, listening_ports=listening)
+    return ClaimProbe(
+        claim=claim_row,
+        live_holder_id=holder,
+        listening_ports=tuple(listening),
+        unprobed_ports=tuple(unprobed),
+    )
 
 
 def find_conflicts(ports: Iterable[int], *, scope: str) -> list[Conflict]:
@@ -1033,6 +1105,7 @@ def _write_doc(
 __all__ = [
     "CLAIMS_KEY",
     "CLAIM_SCOPES",
+    "DEFAULT_PROBE_BUDGET",
     "MAX_CLAIM_PORTS",
     "PROBE_HOST",
     "REGISTRY_VERSION",
@@ -1042,6 +1115,7 @@ __all__ = [
     "Conflict",
     "InstanceClaim",
     "InstanceEntry",
+    "ProbeBudget",
     "RegistryClaimError",
     "RegistryState",
     "claim",

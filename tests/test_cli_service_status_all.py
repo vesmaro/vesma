@@ -298,3 +298,52 @@ class TestStatusAllNoSecrets:
         out = _flat(result.output).lower()
         for forbidden in ("bearer", "token", "secret", "password", "topsecret"):
             assert forbidden not in out, forbidden
+
+
+class TestStatusAllProbeBudget:
+    """Fix-9: a diagnostic sweeping many claims degrades HONESTLY when
+    the shared probe budget runs out — unprobed evidence is named, the
+    silence verdicts it cannot back are suppressed."""
+
+    def test_exhausted_budget_reports_unprobed_endpoints(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vesma.service import instance_registry
+
+        monkeypatch.setattr(instance_registry, "DEFAULT_PROBE_BUDGET", 3)
+        for index in range(5):
+            claim(
+                _claim(
+                    instance_id=f"id{index}",
+                    home=f"/opt/machine{index}",
+                    ports=(9100 + index,),
+                )
+            )
+        _listen(monkeypatch, set())
+        _units(monkeypatch, [])
+        result = _run("--all")
+        assert result.exit_code == 0
+        out = _flat(result.output)
+        assert "probe budget exhausted, 2 endpoints unprobed" in out
+        # the unprobed rows never render a (false) silence verdict
+        assert "registry claim without a live endpoint" in out  # the probed ones do
+
+    def test_unprobed_rows_show_unprobed_not_silent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from vesma.service import instance_registry
+
+        monkeypatch.setattr(instance_registry, "DEFAULT_PROBE_BUDGET", 1)
+        for index in range(3):
+            claim(
+                _claim(
+                    instance_id=f"idx{index}",
+                    home=f"/opt/m{index}",
+                    ports=(9200 + index,),
+                )
+            )
+        _listen(monkeypatch, set())
+        _units(monkeypatch, [])
+        result = _run("--all")
+        assert result.exit_code == 0
+        out = _flat(result.output)
+        assert "unprobed (budget exhausted" in out
+        assert "silent (stale claim)" not in out
