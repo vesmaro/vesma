@@ -67,10 +67,15 @@ systemctl --user enable --now vesma-mcp-injector.service
 ```
 
 The upstream pin landed with ADR-0058 (Now-P0f; pins in
-`tests/test_mcp_injector_pin.py`). The unit generator renders the identity
-pins (token file, secret file, ports) — the instance-id pin stays an
-OPERATOR decision delivered via the drop-in or the flag above; an unset pin
-is never a silent downgrade, the warn names it on every startup.
+`tests/test_mcp_injector_pin.py`). Since the cascade fix round the UNIT
+GENERATOR stamps the pin by default: `vesma service injector-unit` reads the
+store home's instance id and renders `--expected-instance-id` into the unit
+(explicit opt-out: `--no-instance-pin`). The drop-in/flag route above stays
+for units born before this wave or for pinning to a DIFFERENT id than the
+local store home's. A mismatch mid-flight is equally loud: the injector
+re-verifies the header on every forwarded response and dies for respawn on
+a foreign core (never a silent forward). An unset pin (opt-out builds) is
+never a silent downgrade — the warn names it on every startup.
 
 ## Flip window order (migration to the proxy — acceptance item)
 

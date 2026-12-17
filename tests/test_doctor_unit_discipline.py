@@ -269,6 +269,13 @@ class TestDr30InstanceIds:
     def _hermetic_state(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         state = tmp_path / "state"
         monkeypatch.setenv("XDG_STATE_HOME", str(state))
+        # The fix-wave scope routing sends system-profile rows to the SYSTEM
+        # registry — point it at the hermetic state dir (never the real FHS
+        # root; the suite runs unprivileged).
+        monkeypatch.setattr(
+            "vesma.service.instance_registry.system_registry_path",
+            lambda prefix=None: state / "system-instances.json",
+        )
         return state
 
     def _registry_entry(self, profile: str, home: Path, instance_id: str | None) -> None:
