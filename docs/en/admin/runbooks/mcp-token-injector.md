@@ -70,9 +70,12 @@ The upstream pin landed with ADR-0058 (Now-P0f; pins in
 `tests/test_mcp_injector_pin.py`). Since the cascade fix round the UNIT
 GENERATOR stamps the pin by default: `vesma service injector-unit` reads the
 store home's instance id and renders `--expected-instance-id` into the unit
-(explicit opt-out: `--no-instance-pin`). The drop-in/flag route above stays
-for units born before this wave or for pinning to a DIFFERENT id than the
-local store home's. A mismatch mid-flight is equally loud: the injector
+(explicit opt-out: `--no-instance-pin`). A systemd drop-in delivering the
+ENV does NOT override a born-pinned unit — the unit's baked
+`--expected-instance-id` argv wins over the env. On units of this wave,
+pin a DIFFERENT id via a drop-in `ExecStart` override (systemd clears the
+argv with an empty `ExecStart=` line first) or regenerate deliberately
+with `--no-instance-pin` and keep the env drop-in as the only pin. A mismatch mid-flight is equally loud: the injector
 re-verifies the header on every forwarded response and dies for respawn on
 a foreign core (never a silent forward). An unset pin (opt-out builds) is
 never a silent downgrade — the warn names it on every startup.
