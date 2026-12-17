@@ -3282,6 +3282,35 @@ def _destination_prior_id_for_provenance(data_root: Path, warnings: list[str]) -
         return None
 
 
+def _refresh_registry_after_rebind(
+    data_dir: Path, rebind: IdentityRebind, warnings: list[str]
+) -> None:
+    """Close the registry loop after the re-mint (ADR-0058 fix-12): any
+    claim/instance row recorded for the MIGRATED home still carries the
+    old identity and would make ``vesma service status --all`` report a
+    «foreign instance-id» for a legitimately migrated home. ADVISORY:
+    a problem (unreadable registry, no write rights across the
+    privilege boundary) or the no-row normal case never fails the
+    migration — the live probe stays the judge, the file is reference
+    data."""
+    try:
+        from vesma.service.instance_registry import refresh_claim_instance_id
+
+        problem = refresh_claim_instance_id(home=str(data_dir), instance_id=rebind.new)
+    except Exception as exc:
+        warnings.append(
+            f"instance registry refresh failed advisorially "
+            f"({type(exc).__name__}: {exc}) — `vesma service status --all` "
+            "re-probes live, the migrated identity itself is unaffected"
+        )
+        return
+    if problem is not None:
+        warnings.append(
+            f"instance registry refresh advisorial: {problem} — the migrated "
+            "identity itself is unaffected (the live probe judges)"
+        )
+
+
 def _run_user_migration(plan: MigrationPlan) -> MigrationReport:
     """The B3 5.x → 6.0 namespace move (explicit ``--to`` path)."""
     warnings = list(plan.quiesce_warnings)
@@ -3342,6 +3371,13 @@ def _run_user_migration(plan: MigrationPlan) -> MigrationReport:
             raise UsageError(f"--to raced during migration: {plan.target_home}")
         plan.staging_dir.rename(plan.target_home)
         _fsync_dir(plan.target_home.parent)
+        # ADR-0058 fix-12: the published home's registry rows re-point at
+        # the fresh identity (advisory; the canonical home shape carries
+        # the store under <home>/data — the key the rows were written
+        # with).
+        _refresh_registry_after_rebind(
+            plan.target_home / "data", applied["instance_id_rebind"], warnings
+        )
     except StoreMigrationError:
         raise
     except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError) as exc:
@@ -3629,6 +3665,13 @@ def _run_system_migration(
         )
     verification["stat_audit"] = "ok"
     verification["ownership_applied"] = ownership_applied
+
+    # ADR-0058 fix-12: the data root's registry rows re-point at the
+    # freshly minted identity (the incident class: the duplicated PROD id
+    # made status --all report a foreign holder for the LEGAL migration).
+    # Advisory — a user-side caller lacks write rights over the system
+    # registry and gets the honest advisory line instead.
+    _refresh_registry_after_rebind(data_root, applied["instance_id_rebind"], warnings)
 
     disposition = "migrated-<ts>" if config_final.name != config_target.name else "written"
     return MigrationReport(

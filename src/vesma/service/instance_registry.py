@@ -816,6 +816,64 @@ def claim(entry: InstanceClaim) -> None:
         raise RegistryClaimError(failure)
 
 
+def refresh_claim_instance_id(*, home: str, instance_id: str) -> str | None:
+    """Point every row recorded for ``home`` — claim rows AND wave-0
+    ``instances`` rows, in whichever scope registry carries them — at
+    ``instance_id`` (the ADR-0058 fix-12 half of the migrate loop: after
+    the unconditional destination re-mint, a stale row would make
+    ``service status --all`` report a «foreign instance-id» for a
+    LEGITIMATELY migrated home). Scope, home and ports are untouched —
+    only the identity (and ``updated_at``) change.
+
+    ADVISORY by contract: returns the joined problem lines (an
+    unreadable registry, a scope file this caller may not write across
+    the privilege boundary) or ``None``; a missing row for the home is
+    the normal case (a fresh ``--to`` target) and contributes nothing.
+    Never raises — the mover's caller surfaces the advisory lines."""
+    problems: list[str] = []
+    touched = False
+    for scope in CLAIM_SCOPES:
+        path = _scope_registry_path(scope)
+        doc, problem = _read_claim_doc(path)
+        if problem is not None:
+            problems.append(problem)
+            continue
+        changed = False
+        claims_raw = doc.get(CLAIMS_KEY)
+        if isinstance(claims_raw, list):
+            for raw in claims_raw:
+                if not isinstance(raw, dict) or raw.get("home") != home:
+                    continue
+                if "instance_id" in raw:
+                    raw["instance_id"] = instance_id
+                    raw["updated_at"] = _now_iso()
+                    changed = True
+        entries_raw = doc.get("instances")
+        if isinstance(entries_raw, list):
+            for raw in entries_raw:
+                if not isinstance(raw, dict) or raw.get("home") != home:
+                    continue
+                raw["instance_id"] = instance_id
+                raw["updated_at"] = _now_iso()
+                changed = True
+        if not changed:
+            continue
+        touched = True
+        file_mode, parent_mode = _scope_modes(scope)
+        problem = _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
+        if problem is not None:
+            problems.append(problem)
+    if not touched and not problems:
+        return None  # no row for this home — the fresh-target normal case
+    logger.info(
+        "claim rows re-pointed after re-identity: home=%s id=%s touched=%s",
+        home,
+        instance_id,
+        touched,
+    )
+    return "; ".join(problems) or None
+
+
 def forget_claim(*, scope: str, home: str) -> str | None:
     """Drop one claim row (the claim-keyed counterpart of
     :func:`forget_instance`, for uninstall flows). Advisory: returns the
@@ -1133,6 +1191,7 @@ __all__ = [
     "record_instance",
     "record_system_profile_instance",
     "record_user_profile_instance",
+    "refresh_claim_instance_id",
     "registry_path",
     "system_registry_path",
     "to_json_mapping",

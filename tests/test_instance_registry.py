@@ -39,6 +39,7 @@ from vesma.service.instance_registry import (
     record_instance,
     record_system_profile_instance,
     record_user_profile_instance,
+    refresh_claim_instance_id,
     registry_path,
     to_json_mapping,
 )
@@ -881,3 +882,38 @@ class TestClaimRewriteKeepsUnparsable:
             row["instance_id"] for row in rows if isinstance(row, dict) and "instance_id" in row
         ]
         assert any("unparsable row" in rec.message for rec in caplog.records)
+
+
+# ── ADR-0058 fix-12: the migrate loop closes on the registry row ──────
+
+
+class TestRefreshClaimInstanceId:
+    def test_updates_claim_and_wave0_rows_in_both_scopes(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        claim(_claim(scope="user", home="/moved/home", instance_id="oldone1"))
+        claim(
+            _claim(scope="system", home="/moved/home", instance_id="sysold1", unit="vesma.service")
+        )
+        assert record_instance(_entry(profile="user", home="/moved/home")) is None
+        problem = refresh_claim_instance_id(home="/moved/home", instance_id="fresh9")
+        assert problem is None
+        merged = load_claims()
+        by_scope = {row.scope: row for row in merged.claims}
+        # the explicit claim rows moved to the new identity...
+        assert by_scope["user"].instance_id == "fresh9"
+        assert by_scope["user"].ports == (8787, 8790)  # scope/home/ports untouched
+        assert by_scope["system"].instance_id == "fresh9"
+        # ...and so did the wave-0 derived row underneath
+        wave0 = [e for e in load_registry().entries if e.home == "/moved/home"]
+        assert wave0[0].instance_id == "fresh9"
+
+    def test_missing_row_is_the_normal_case(self, _hermetic_system_registry: Path) -> None:
+        assert refresh_claim_instance_id(home="/never/recorded", instance_id="fresh9") is None
+
+    def test_unreadable_registry_reports_not_raises(self, _hermetic_system_registry: Path) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text("{ not json", encoding="utf-8")
+        problem = refresh_claim_instance_id(home="/h1", instance_id="fresh9")
+        assert problem is not None and "unreadable" in problem
