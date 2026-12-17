@@ -1289,3 +1289,26 @@ class TestPublicSystemMint:
         public_id, public_note = reg.mint_system_instance_id(home)
         assert (private_id, private_note) == (public_id, public_note)  # same home, id stable
         assert private_id is not None and private_note is None
+
+
+# ── ADR-0058 fix round 2 (Design): the ClaimProbe overlap invariant ───
+
+
+class TestClaimProbeOverlap:
+    def test_a_port_may_sit_in_both_listening_and_unprobed(
+        self, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A budget-starved identity probe leaves a KNOWN listener in
+        ``unprobed_ports`` too: the fields answer different questions
+        (acceptance vs identity) and are NOT disjoint — renderers of the
+        union deduplicate (the status --all side owns that half)."""
+        from vesma.service.instance_registry import ProbeBudget, probe_claim
+
+        row = _claim(instance_id="overlap1", ports=(8787, 8790))
+        _listen(monkeypatch, {8787, 8790})
+        probe = probe_claim(row, budget=ProbeBudget(max_probes=1))
+        assert probe.listening_ports == (8787,)  # TCP evidence collected
+        # order = collection order (the TCP loop starves first); the
+        # identity-starved listener rides alongside the never-dialed port
+        assert sorted(probe.unprobed_ports) == [8787, 8790]
+        assert set(probe.listening_ports) & set(probe.unprobed_ports) == {8787}
