@@ -438,13 +438,20 @@ def _deep_sweep_lines(claims: tuple[InstanceClaim, ...]) -> list[str]:
     nothing, so its ports MUST be swept; excluding them left the exact
     blind spot the sweep exists to close (a holder that took over a
     stale claim's port was invisible). Callers holding the merged view
-    filter with ``state.claims`` before calling."""
+    filter with ``state.claims`` before calling.
+
+    Fix round 2 (cascade quality F-1): the ports resolve through
+    :func:`vesma.config.load_settings` — the config FILE participates
+    (the same loader the installer judges with) — never through a bare
+    ``Settings()`` (env + defaults only). An operator running a
+    non-default port in config.yaml was invisible to ``--deep``: exactly
+    the uncoordinated-holder class the sweep exists to catch."""
     from pydantic import ValidationError
 
-    from vesma.config import Settings
+    from vesma.config import LegacyConfigError, LegacyStoreForkRefused, load_settings
 
     try:
-        settings = Settings()
+        settings = load_settings()
         candidates = sorted(
             {
                 int(settings.api.port),
@@ -452,7 +459,18 @@ def _deep_sweep_lines(claims: tuple[InstanceClaim, ...]) -> list[str]:
                 int(settings.mcp.front.port),
             }
         )
-    except (ValidationError, ValueError, OSError) as exc:
+    except (
+        ValidationError,
+        ValueError,
+        OSError,
+        LegacyConfigError,
+        LegacyStoreForkRefused,
+    ) as exc:
+        # An unreadable config degrades to the honest n/a line (never a
+        # crash): ValidationError/ValueError/OSError cover malformed
+        # values and files; the two typed legacy guards fire on legacy-era
+        # configs — a diagnostic must not turn them into an exit-1
+        # traceback panel.
         return [f"deep sweep: n/a (config unreadable: {type(exc).__name__})"]
     claimed = {p for row in claims for p in row.ports}
     from vesma.service import instance as instance_mod
@@ -505,20 +523,32 @@ def _status_all(*, deep: bool) -> None:
     table.add_column("liveness")
     for row, evidence in probes.items():
         holder = evidence.live_holder_id
-        if evidence.unprobed_ports:
-            unprobed = ", ".join(str(p) for p in evidence.unprobed_ports)
-            liveness = f"unprobed (budget exhausted: {unprobed})"
-        elif holder is not None and holder == row.instance_id:
+        # Fix round 2 (cascade design finding): the verdict the judge has
+        # ALREADY proven — a named holder (own or foreign) or an
+        # unidentified listener — renders ALWAYS; a partial budget never
+        # masks it. The unprobed remainder rides additively after the
+        # verdict; a row with NO evidence at all stays honestly
+        # "unprobed", never a false silence.
+        if holder is not None and holder == row.instance_id:
             liveness = f"live ({holder})"
         elif holder is not None:
             liveness = f"FOREIGN holder ({holder})"
         elif evidence.listening_ports:
             held = ", ".join(str(p) for p in evidence.listening_ports)
             liveness = f"occupied, unidentified ({held})"
+        elif evidence.unprobed_ports:
+            unprobed = ", ".join(str(p) for p in evidence.unprobed_ports)
+            liveness = f"unprobed (budget exhausted: {unprobed})"
         elif (row.scope, row.home) in stale_keys:
             liveness = "silent (stale claim)"
         else:
             liveness = "silent"
+        if evidence.unprobed_ports and (holder is not None or evidence.listening_ports):
+            liveness += (
+                "; unprobed (budget exhausted: "
+                + ", ".join(str(p) for p in evidence.unprobed_ports)
+                + ")"
+            )
         table.add_row(
             Text(row.instance_id or "(unminted)"),
             Text(row.scope),
@@ -551,23 +581,31 @@ def _status_all(*, deep: bool) -> None:
             lines.append(f"unit without a registry claim: {name} ({unit_state})")
     unprobed_total: set[int] = set()
     for row, evidence in probes.items():
-        if evidence.unprobed_ports:
-            # Budget exhausted mid-row: no silence verdict exists —
-            # collect the honest "unprobed" line instead.
+        holder = evidence.live_holder_id
+        has_verdict = holder is not None or bool(evidence.listening_ports)
+        if evidence.unprobed_ports and not has_verdict:
+            # Budget exhausted before ANY evidence: no silence verdict
+            # exists — collect the honest "unprobed" line instead.
             unprobed_total.update(evidence.unprobed_ports)
             continue
-        if evidence.live_holder_id is None and not evidence.listening_ports:
+        if holder is None and not evidence.listening_ports:
             ports = ", ".join(str(p) for p in row.ports) or "-"
             lines.append(
                 f"registry claim without a live endpoint: {row.instance_id or '(unminted)'} "
                 f"({row.home}, ports {ports})"
             )
-        elif evidence.live_holder_id is not None and evidence.live_holder_id != row.instance_id:
+        elif holder is not None and holder != row.instance_id:
+            # A proven FOREIGN verdict is never dropped for a partial
+            # budget (fix round 2): the row's unprobed remainder rides the
+            # budget summary below, the verdict stays here.
             lines.append(
                 f"endpoint holds a foreign instance-id: {row.home} claims "
                 f"{row.instance_id or '(unminted)'} but the endpoint answers as "
-                f"{evidence.live_holder_id}"
+                f"{holder}"
             )
+        if evidence.unprobed_ports:
+            # The unprobed remainder still reports honestly, verdict or not.
+            unprobed_total.update(evidence.unprobed_ports)
     if unprobed_total:
         lines.append(
             f"probe budget exhausted, {len(unprobed_total)} endpoints unprobed: "
