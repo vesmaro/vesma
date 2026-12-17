@@ -33,11 +33,13 @@ from vesma.service.instance_registry import (
     forget_profile_instance,
     from_json_mapping,
     iter_claims,
+    judge_install_ports,
     load_claims,
     load_registry,
     record_instance,
     record_system_profile_instance,
     record_user_profile_instance,
+    refresh_claim_instance_id,
     registry_path,
     to_json_mapping,
 )
@@ -95,11 +97,19 @@ def test_round_trip_upsert_load_forget() -> None:
     assert forget_instance(profile="user", home="/h1") is None
 
 
-def test_two_profiles_coexist() -> None:
+def test_two_profiles_coexist(_hermetic_system_registry: Path) -> None:
+    # Fix wave (ADR-0058 §3): each row lives in its OWN profile's registry.
     assert record_instance(_entry(profile="user", home="/h1")) is None
     assert record_instance(_entry(profile="system", home="/var/lib/vesma")) is None
-    state = load_registry()
-    assert [item.profile for item in state.entries] == ["system", "user"]  # sorted
+    assert [item.profile for item in load_registry().entries] == ["user"]
+    system_rows = json.loads(_hermetic_system_registry.read_text(encoding="utf-8"))["instances"]
+    assert [row["profile"] for row in system_rows] == ["system"]
+    merged = load_claims()
+    assert [(row.scope, row.home) for row in merged.claims] == [
+        ("system", "/var/lib/vesma"),
+        ("user", "/h1"),
+    ]
+    assert merged.problems == ()
 
 
 def test_corrupt_registry_reads_empty_with_problem() -> None:
@@ -130,11 +140,24 @@ def test_write_is_atomic_0600() -> None:
     assert not list(path.parent.glob("*.tmp")), "no tmp residue"
 
 
-def test_forget_profile_drops_whole_profile() -> None:
+def test_forget_profile_drops_whole_profile(_hermetic_system_registry: Path) -> None:
     assert record_instance(_entry(profile="user", home="/h1")) is None
     assert forget_profile_instance(profile="user") is None
     assert load_registry().entries == ()
     assert forget_profile_instance(profile="user") is None  # already absent
+
+
+def test_forget_profile_drops_claim_rows_too(_hermetic_system_registry: Path) -> None:
+    """The §3 fix wave: the whole-profile uninstall drops the CLAIM rows
+    of the profile as well, in every registry they sit in (the claim-keyed
+    counterpart of the wave-0 row drop)."""
+    assert record_instance(_entry(profile="user", home="/h1")) is None  # wave-0 row
+    claim(_claim(scope="user", home="/h1"))
+    claim(_claim(scope="system", home="/var/lib/vesma", instance_id="sys999"))
+    assert forget_profile_instance(profile="system") is None
+    merged = load_claims()
+    assert [(row.scope, row.home) for row in merged.claims] == [("user", "/h1")]
+    assert load_registry().entries != ()  # the user profile's rows survive
 
 
 def test_user_profile_writer_uses_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -200,7 +223,10 @@ class TestWave1InstanceIdFill:
         assert row.endpoint == "http://127.0.0.1:8787"
 
     def test_system_writer_mints_and_records(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: Path,
+        _hermetic_system_registry: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         import grp
         import os
@@ -218,14 +244,18 @@ class TestWave1InstanceIdFill:
         monkeypatch.setattr("vesma.service.unitgen.SYSTEM_GROUP", grp.getgrgid(os.getgid()).gr_name)
 
         result = record_system_profile_instance("vesma.service")
-        state = load_registry()
-        assert len(state.entries) == 1
-        row = state.entries[0]
-        assert row.profile == "system"
-        assert row.instance_id is not None, result
+        # Fix wave (ADR-0058 §3): the SYSTEM writer writes the SYSTEM
+        # registry — the user file is never touched by a root install.
+        payload = json.loads(_hermetic_system_registry.read_text(encoding="utf-8"))
+        assert len(payload["instances"]) == 1
+        row_raw = payload["instances"][0]
+        assert row_raw["profile"] == "system"
+        assert row_raw["instance_id"] is not None, result
+        assert (_hermetic_system_registry.stat().st_mode & 0o777) == 0o644
+        assert not registry_path().exists()
         id_file = system_root / "instance-id"
         assert id_file.exists()
-        assert id_file.read_text(encoding="utf-8").strip() == row.instance_id
+        assert id_file.read_text(encoding="utf-8").strip() == row_raw["instance_id"]
         assert id_file.stat().st_mode & 0o777 == 0o644
 
 
@@ -270,9 +300,11 @@ def _listen(monkeypatch: pytest.MonkeyPatch, ports: set[int]) -> None:
 
 
 def _holder(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
+    # The judge dials the PUBLIC identity primitive (fix wave): the seam
+    # moved off the private name when it stopped being cross-module.
     monkeypatch.setattr(
-        "vesma.service.instance._identify_http_holder",
-        lambda host, port: value,
+        "vesma.service.instance.identify_http_holder",
+        lambda host, port, **_: value,
     )
 
 
@@ -592,3 +624,386 @@ def test_wave0_row_ports_absent_parses_empty() -> None:
     parsed2 = from_json_mapping(raw2)
     assert parsed2 is not None
     assert parsed2.ports == (8787, 8790)
+
+
+# ── ADR-0058 §3 (fix wave): the installer judge (judge_install_ports) ─
+
+
+class TestInstallJudge:
+    @pytest.fixture
+    def real_judge(self, no_claim_judge_probes: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+        """Re-arm the REAL find_conflicts for judge pins (the suite-wide
+        autouse stub answers no-conflicts for installer wiring tests)."""
+        from vesma.service import instance_registry as reg
+
+        monkeypatch.setattr(reg, "find_conflicts", no_claim_judge_probes)
+        return no_claim_judge_probes
+
+    def test_foreign_live_holder_refuses_with_holder_named(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        claim(_claim(instance_id="bbb222", ports=(8787,)))
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "bbb222")
+        refusals, problems = judge_install_ports([8787, 9001], scope="user")
+        assert len(refusals) == 1
+        assert "bbb222" in refusals[0]
+        assert "/opt/instances/one" in refusals[0]  # the claim home names the holder row
+        assert "status --all" in refusals[0]
+        assert problems == ()
+
+    def test_own_live_instance_is_skipped(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        claim(_claim(instance_id="mine123", ports=(8787,)))
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "mine123")
+        refusals, problems = judge_install_ports([8787], scope="user", own_instance_id="mine123")
+        assert refusals == ()  # the profile itself — idempotent re-install
+        assert problems == ()
+
+    def test_foreign_id_still_refuses_when_own_id_given(
+        self,
+        _hermetic_system_registry: Path,
+        real_judge: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        claim(_claim(instance_id="bbb222", ports=(8787,)))
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "bbb222")
+        refusals, _problems = judge_install_ports([8787], scope="user", own_instance_id="mine123")
+        assert refusals != ()
+
+    def test_registry_problems_ride_the_verdict(
+        self, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "vesma.service.instance_registry.load_claims",
+            lambda: ClaimsState(problems=("half-read (injected)",)),
+        )
+        refusals, problems = judge_install_ports([8787], scope="user")
+        assert refusals == ()  # no candidates — the file is advisory
+        assert problems == ("half-read (injected)",)  # ...but never silently judged
+
+    def test_unknown_scope_raises(self, real_judge: Any) -> None:
+        # The scope validation lives in the (real) find_conflicts — the
+        # stub would silently search nothing, so this pin re-arms it.
+        with pytest.raises(RegistryClaimError, match="unknown conflict scope"):
+            judge_install_ports([8787], scope="root")
+
+
+# ── ADR-0058 §3 (fix wave): scope follows the file of origin ──────────
+
+
+class TestScopeFileOfOrigin:
+    def test_wave0_row_in_foreign_file_is_drift_not_claim(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        """A wave-0 row sitting in the OTHER scope's registry (the
+        pre-fix writers' legacy) is honest drift: problem line, and the
+        row is never turned into a claim whose scope would lie."""
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [
+                        {
+                            "profile": "system",
+                            "home": "/var/lib/vesma",
+                            "endpoint": None,
+                            "unit": "vesma.service",
+                            "instance_id": "sys888",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        merged = load_claims()
+        assert merged.claims == ()  # never a lying claim
+        assert any("drift" in p and "system" in p for p in merged.problems)
+        state = load_registry()
+        assert len(state.entries) == 1  # the rows stay readable
+        assert state.problem is not None and "drift" in state.problem
+
+    def test_system_writer_row_does_not_leak_into_user_registry(
+        self, tmp_path: Path, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import grp
+        import os
+        import pwd
+
+        from vesma.service import fhs
+
+        system_root = tmp_path / "var" / "lib" / "vesma"
+        monkeypatch.setattr(fhs, "system_data_root", lambda prefix=None: system_root, raising=False)
+        monkeypatch.setattr("vesma.service.unitgen.SYSTEM_USER", pwd.getpwuid(os.geteuid()).pw_name)
+        monkeypatch.setattr("vesma.service.unitgen.SYSTEM_GROUP", grp.getgrgid(os.getgid()).gr_name)
+        assert record_system_profile_instance("vesma.service") is None
+        # The merged read carries the row exactly ONCE — from the system
+        # file it was written to.
+        merged = load_claims()
+        assert [(row.scope, row.home) for row in merged.claims] == [("system", str(system_root))]
+        assert merged.problems == ()
+
+
+class TestForeignScopeField:
+    def test_claim_row_with_foreign_scope_field_is_unparsable(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        """A row claiming scope='system' while sitting in the USER file is
+        never displayed as a system claim (scope = file of origin); it is
+        an honest problem line instead — the Security P3 display-lie fix."""
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [],
+                    CLAIMS_KEY: [
+                        {
+                            "instance_id": "intruder",
+                            "profile": "system",
+                            "home": "/var/lib/vesma",
+                            "ports": [8787],
+                            "unit": "vesma.service",
+                            "scope": "system",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        merged = load_claims()
+        assert merged.claims == ()
+        assert any("foreign scope field" in p for p in merged.problems)
+        # the user-scope judge never sees it either
+        assert iter_claims() == []
+
+
+class TestWave0PortsDiscipline:
+    """Fix-7: the wave-0 parser drops invalid ports but never silently —
+    the drop rides the ClaimsState problems; the claims parser stays
+    strict (one bad port = the whole row unparsable)."""
+
+    def test_dropped_ports_surface_as_problem_lines(self, _hermetic_system_registry: Path) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [
+                        {
+                            "profile": "user",
+                            "home": "/h1",
+                            "endpoint": None,
+                            "unit": "vesma.service",
+                            "instance_id": "id000",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                            "ports": [8787, "x", 0, 99999],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        merged = load_claims()
+        assert len(merged.claims) == 1  # the row survives, leniently
+        # the wave-0 derived view carries no ports by design (T3), but the
+        # ENTRY parsed the surviving port — visible through load_registry
+        assert load_registry().entries[0].ports == (8787,)
+        assert any("row /h1: dropped 3 invalid port value(s)" in p for p in merged.problems)
+
+    def test_claim_row_ports_cap_at_sixteen(self, _hermetic_system_registry: Path) -> None:
+        """Fix-9a's parser half: more than 16 ports on a claim row makes
+        the whole row unparsable (strict discipline — a claim is the
+        collision guard, not legacy reference data)."""
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [],
+                    CLAIMS_KEY: [
+                        {
+                            "instance_id": "greedy1",
+                            "profile": "user",
+                            "home": "/h1",
+                            "ports": list(range(1001, 1018)),  # 17 ports
+                            "unit": "vesma.service",
+                            "scope": "user",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        merged = load_claims()
+        assert merged.claims == ()
+        assert any("unparsable claim row" in p for p in merged.problems)
+
+
+class TestClaimRewriteKeepsUnparsable:
+    """Fix-8: a claim() rewrite must never launder an unparsable row out
+    of existence — the raw row is kept verbatim + a problem line."""
+
+    def test_upsert_preserves_the_unparsable_neighbor(
+        self, _hermetic_system_registry: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps({"version": 1, "instances": [], CLAIMS_KEY: [{"nope": 1}, 42]}),
+            encoding="utf-8",
+        )
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="vesma.service.instance_registry"):
+            claim(_claim(instance_id="fresh1"))
+        rows = json.loads(path.read_text(encoding="utf-8"))[CLAIMS_KEY]
+        kept = [row for row in rows if isinstance(row, dict) and row.get("nope") == 1]
+        assert kept == [{"nope": 1}]  # raw dict preserved verbatim
+        assert 42 in rows  # raw scalar preserved verbatim
+        assert [
+            row["instance_id"] for row in rows if isinstance(row, dict) and "instance_id" in row
+        ]
+        assert any("unparsable row" in rec.message for rec in caplog.records)
+
+
+# ── ADR-0058 fix-12: the migrate loop closes on the registry row ──────
+
+
+class TestRefreshClaimInstanceId:
+    def test_updates_claim_and_wave0_rows_in_both_scopes(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        claim(_claim(scope="user", home="/moved/home", instance_id="oldone1"))
+        claim(
+            _claim(scope="system", home="/moved/home", instance_id="sysold1", unit="vesma.service")
+        )
+        assert record_instance(_entry(profile="user", home="/moved/home")) is None
+        problem = refresh_claim_instance_id(home="/moved/home", instance_id="fresh9")
+        assert problem is None
+        merged = load_claims()
+        by_scope = {row.scope: row for row in merged.claims}
+        # the explicit claim rows moved to the new identity...
+        assert by_scope["user"].instance_id == "fresh9"
+        assert by_scope["user"].ports == (8787, 8790)  # scope/home/ports untouched
+        assert by_scope["system"].instance_id == "fresh9"
+        # ...and so did the wave-0 derived row underneath
+        wave0 = [e for e in load_registry().entries if e.home == "/moved/home"]
+        assert wave0[0].instance_id == "fresh9"
+
+    def test_missing_row_is_the_normal_case(self, _hermetic_system_registry: Path) -> None:
+        assert refresh_claim_instance_id(home="/never/recorded", instance_id="fresh9") is None
+
+    def test_unreadable_registry_reports_not_raises(self, _hermetic_system_registry: Path) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text("{ not json", encoding="utf-8")
+        problem = refresh_claim_instance_id(home="/h1", instance_id="fresh9")
+        assert problem is not None and "unreadable" in problem
+
+
+# ── ADR-0058 fix-13: the QA pins (busy fixture + mirror privilege) ────
+
+
+class TestQaPins:
+    @pytest.fixture
+    def busy_instance(self):
+        """A REAL loopback HTTP server answering /health with the
+        instance header — the judge's identity probe must attribute it
+        end-to-end (no fake seams on this path)."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        holder_id = "realsrv1"
+
+        class _Health(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path != "/health":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header(INSTANCE_HEADER_LAZY, holder_id)
+                self.end_headers()
+                self.wfile.write(b'{"status": "ok"}')
+
+            def log_message(self, *args: Any) -> None:  # silence the test log
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), _Health)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield int(server.server_address[1]), holder_id
+        server.shutdown()
+        server.server_close()
+
+    def test_busy_holder_is_named_by_the_real_probe(
+        self,
+        _hermetic_system_registry: Path,
+        busy_instance: tuple[int, str],
+        no_claim_judge_probes: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """QA P3 pin: a busy fixture answering /health with the
+        instance-id header is attributed by name through the REAL
+        identify_http_holder + REAL TCP connect (no seams)."""
+        from vesma.service import instance as instance_mod
+        from vesma.service import instance_registry as reg
+
+        port, holder_id = busy_instance
+        claim(_claim(instance_id="victim1", ports=(port,)))
+        conflicts = find_conflicts([port], scope="user")
+        assert len(conflicts) == 1
+        assert conflicts[0].live_holder_id == holder_id  # the holder is NAMED
+        assert conflicts[0].listening_ports == (port,)
+        # the same attribution the installer refusal surfaces — the
+        # judge calls find_conflicts through the module globals, so the
+        # suite-wide stub is re-armed with the REAL one here
+        monkeypatch.setattr(reg, "find_conflicts", no_claim_judge_probes)
+        refusals, _problems = judge_install_ports([port], scope="user")
+        assert any(holder_id in line for line in refusals)
+        assert instance_mod.identify_http_holder("127.0.0.1", port) == holder_id
+
+    def test_mirror_privilege_system_judge_never_touches_user_bytes(
+        self,
+        _hermetic_system_registry: Path,
+        no_claim_judge_probes: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """QA mirror-privilege pin: a SYSTEM-scope judge running against
+        a silent USER claim sanitizes NOTHING — the user registry's
+        bytes stay byte-identical across the privilege boundary."""
+        from vesma.service import instance_registry as reg
+
+        monkeypatch.setattr(reg, "find_conflicts", no_claim_judge_probes)
+        claim(_claim(instance_id="userrow1", ports=(8787,)))
+        user_file = registry_path()
+        before = user_file.read_bytes()
+        _listen(monkeypatch, set())
+        conflicts = reg.find_conflicts([8787], scope="system")
+        assert len(conflicts) == 1
+        assert conflicts[0].live_holder_id is None
+        assert user_file.read_bytes() == before  # byte-identical
+        state = load_claims()
+        assert [row.instance_id for row in state.claims] == ["userrow1"]  # not stale-marked
+
+
+INSTANCE_HEADER_LAZY = "X-Vesma-Instance-Id"

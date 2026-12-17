@@ -350,3 +350,65 @@ def test_system_target_publishes_fresh_identity_and_replaces_a_prior_id(
     marker = json.loads((env["data_root"] / ".migrate-store-applied.json").read_text())
     assert marker["instance_id"]["old"] == SOURCE_ID
     assert marker["instance_id"]["new"] == published
+
+
+# ── ADR-0058 fix-12: the registry loop closes after the re-mint ───────
+
+
+def test_apply_repoints_the_recorded_claim_row_of_the_migrated_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A claim row recorded for the destination home (the incident
+    class: the booted system profile / a previously installed instance)
+    carries the OLD identity after the re-mint — status --all would
+    report a «foreign instance-id» for a LEGITIMATELY migrated home.
+    The mover re-points the row at the fresh identity (advisory)."""
+    from vesma.service import instance_registry
+    from vesma.service.instance_registry import InstanceClaim, claim, load_claims
+
+    home = make_source_home(tmp_path)
+    target = tmp_path / "new-home"
+    target_data = target / "data"
+
+    def fake_registry_path() -> Path:
+        return tmp_path / "state" / "vesma" / "instances.json"
+
+    monkeypatch.setattr(instance_registry, "registry_path", fake_registry_path)
+    monkeypatch.setattr("vesma.service.instance_registry.user_registry_path", fake_registry_path)
+    # a row for the destination home exists BEFORE the move (simulating
+    # a pre-recorded claim — the booted-but-empty destination class)
+    claim(
+        InstanceClaim(
+            instance_id="premove1",
+            profile="user",
+            home=str(target_data),
+            ports=(8787,),
+            unit="vesma.service",
+            scope="user",
+            updated_at="2026-12-17T00:00:00+00:00",
+        )
+    )
+
+    result = _apply_user(home, target)
+    assert result.exit_code == 0, _output(result)
+    dest_id = (target_data / ID_FILE_NAME).read_text(encoding="utf-8").strip()
+
+    state = load_claims()
+    rows = [row for row in state.claims if row.home == str(target_data)]
+    assert len(rows) == 1
+    assert rows[0].instance_id == dest_id, (
+        "the migrated home's registry row must carry the fresh identity — "
+        "a stale row is a false «foreign instance-id» verdict (fix-12)"
+    )
+    assert rows[0].ports == (8787,)  # scope/home/ports untouched
+    assert state.problems == ()
+
+
+def test_apply_without_a_recorded_row_is_silent(tmp_path: Path) -> None:
+    """The fresh --to target has no rows — the advisory leg contributes
+    nothing (no warnings about the registry at all)."""
+    home = make_source_home(tmp_path)
+    target = tmp_path / "fresh-target"
+    result = _apply_user(home, target, json_out=True)
+    assert result.exit_code == 0, _output(result)
+    assert "registry" not in _output(result).lower()

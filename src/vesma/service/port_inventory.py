@@ -147,7 +147,12 @@ def inventory_ports(settings: Any) -> tuple[PortSurface, ...]:
     return tuple(surfaces)
 
 
-def preflight_inventory(surfaces: tuple[PortSurface, ...], *, timeout_s: float = 1.0) -> None:
+def preflight_inventory(
+    surfaces: tuple[PortSurface, ...],
+    *,
+    timeout_s: float = 1.0,
+    own_instance_id: str | None = None,
+) -> list[str]:
     """Live-occupancy probe of every listening surface; loud refusal on a
     confirmed-busy port.
 
@@ -155,19 +160,41 @@ def preflight_inventory(surfaces: tuple[PortSurface, ...], *, timeout_s: float =
     typed gate: TCP connect → ``/health`` identity probe via the instance
     header) and wraps the refusal with the SURFACE role — the operator
     must learn WHICH inventory port collided, not just that «a port» did.
+
+    Idempotent re-install (ADR-0058 §3, fix wave): a holder that answers
+    the identity probe with ``own_instance_id`` — the target profile's
+    own persisted id — is NOT a collision but the profile itself; that
+    surface's gate PASSES (the install continues regenerating over the
+    live instance) and a loud report line rides back in the returned
+    list. Any other holder — foreign id or unidentified — refuses as
+    before. Returns the self-skip report lines (empty on a quiet world);
+    callers treat a ``None`` return from test seams as no lines.
     """
+    from vesma.service.instance import identify_http_holder
+
+    skipped: list[str] = []
     for surface in surfaces:
         if not surface.probe or surface.port <= 0:  # port 0 = ephemeral (tests only)
             continue
         try:
             preflight_api_port(surface.probe_host, surface.port, timeout_s=timeout_s)
         except EndpointBusyError as exc:
+            if own_instance_id is not None:
+                holder = identify_http_holder(surface.probe_host, surface.port)
+                if holder == own_instance_id:
+                    skipped.append(
+                        f"ports: {surface.role} {surface.port} answers as THIS "
+                        f"profile's instance ({holder}) — self re-install, "
+                        "gate passed"
+                    )
+                    continue
             raise PortInventoryError(
                 f"{surface.role} port {surface.port} on {surface.probe_host} is already "
                 f"occupied — {exc} The installer refuses a colliding port (ADR-0058 §1): "
                 f"give this profile its own {surface.config_key}, or stop the holder — "
                 "`vesma service status --all` diagnoses who holds what."
             ) from exc
+    return skipped
 
 
 def stamp_ports(
@@ -242,13 +269,45 @@ def stamp_ports(
     return lines
 
 
+def _pure_stamp_anchor() -> tuple[PortSurface, ...]:
+    """The deterministic reference inventory of a PURE stamp: the config
+    SUB-MODELS' own field defaults (plain pydantic BaseModel
+    constructions — code constants).
+
+    Fix wave (ADR-0058 fix-11): the previous anchor constructed the full
+    ``Settings()``, which OBSERVES the environment — ``VESMA_*`` env
+    overrides and the CWD ``.env`` shaped the reference. Two uninstall
+    runs from different shells could then disagree about the SAME file,
+    and the validate↔mutate re-check (the TOCTOU gate) could flip on an
+    env change alone. Code defaults cannot drift mid-run; a pure stamp
+    is by definition what the installer writes on a DEFAULT config, so
+    the defaults are exactly the right reference."""
+    from vesma.config import ApiConfig, McpConfig, MeshConfig
+
+    class _Defaults:
+        """Duck-typed stand-in for ``Settings`` (the three sections the
+        inventory reads), built from the sub-models' field defaults."""
+
+        api = ApiConfig()
+        mcp = McpConfig()
+        mesh = MeshConfig()
+
+    return inventory_ports(_Defaults())
+
+
 def is_pure_port_stamp(path: Path) -> bool:
     """TRUE iff the config is provably installer-authored and untouched:
     the provenance marker as the first line AND the YAML body equal to
-    the DEFAULT inventory shape, byte-for-byte semantics (any operator
-    value, section or edit → False — the uninstall keeps the file under
-    the loud foreign-content refusal). Fail-closed: an unreadable,
-    unparsable or foreign-shaped file is never "pure"."""
+    the DEFAULT inventory shape (the deterministic code-defaults anchor —
+    see :func:`_pure_stamp_anchor`), byte-for-byte semantics (any
+    operator value, section or edit → False — the uninstall keeps the
+    file under the loud foreign-content refusal).
+
+    Fail-CLOSED (fix wave, ADR-0058 fix-11): an unreadable, unparsable
+    or foreign-shaped file is never "pure"; and if building the
+    reference shape itself raises (ValidationError/ValueError/
+    PortInventoryError), the verdict is False — the conservative answer
+    under the loud uninstall refusal, never a raw crash."""
     try:
         with path.open("r", encoding="utf-8") as handle:
             first_line = handle.readline()
@@ -259,9 +318,12 @@ def is_pure_port_stamp(path: Path) -> bool:
         return False
     if not isinstance(data, dict):
         return False
-    from vesma.config import Settings
+    from pydantic import ValidationError
 
-    return _stamp_shape(inventory_ports(Settings())) == data
+    try:
+        return _stamp_shape(_pure_stamp_anchor()) == data
+    except (ValidationError, ValueError, PortInventoryError):
+        return False
 
 
 def _stamp_shape(surfaces: tuple[PortSurface, ...]) -> dict[str, Any]:

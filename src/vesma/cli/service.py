@@ -429,9 +429,16 @@ def _scan_units() -> tuple[list[tuple[str, str]], str | None]:
 
 def _deep_sweep_lines(claims: tuple[InstanceClaim, ...]) -> list[str]:
     """``--deep`` layer: probe the config-declared external ports (api,
-    mesh.tcp, mcp.front) that NO claim covers; anything answering there
-    is an uncoordinated holder — the exact incident class of
-    2026-12-17. An unreadable config degrades to an ``n/a`` line."""
+    mesh.tcp, mcp.front) that NO LIVE claim covers; anything answering
+    there is an uncoordinated holder — the exact incident class of
+    2026-12-17. An unreadable config degrades to an ``n/a`` line.
+
+    Fix wave (ADR-0058 §6): pass the LIVE claims only — a STALE claim
+    (the judge's own verdict: nothing answers on its ports) covers
+    nothing, so its ports MUST be swept; excluding them left the exact
+    blind spot the sweep exists to close (a holder that took over a
+    stale claim's port was invisible). Callers holding the merged view
+    filter with ``state.claims`` before calling."""
     from pydantic import ValidationError
 
     from vesma.config import Settings
@@ -459,7 +466,7 @@ def _deep_sweep_lines(claims: tuple[InstanceClaim, ...]) -> list[str]:
         # seams, and these must route through it (no stale import bindings).
         if not registry.port_listening(registry.PROBE_HOST, port):
             continue
-        holder = instance_mod._identify_http_holder(registry.PROBE_HOST, port)
+        holder = instance_mod.identify_http_holder(registry.PROBE_HOST, port)
         who = f"answers as {holder}" if holder else "does not identify itself"
         lines.append(f"live endpoint outside the registry: port {port} {who}")
     return lines
@@ -481,7 +488,11 @@ def _status_all(*, deep: bool) -> None:
     for problem in state.problems:
         console.print("[yellow]![/yellow]", Text(problem))
     claims = (*state.claims, *state.stale_claims)
-    probes = {row: registry.probe_claim(row) for row in claims}
+    # The shared probe budget (ADR-0058 §6, fix wave): every connect +
+    # identity probe spends one unit; exhausted evidence is reported
+    # honestly, never rendered as silence.
+    budget = registry.ProbeBudget(max_probes=registry.DEFAULT_PROBE_BUDGET)
+    probes = {row: registry.probe_claim(row, budget=budget) for row in claims}
     stale_keys = {(row.scope, row.home) for row in state.stale_claims}
 
     table = Table(title="vesma instances (service status --all)")
@@ -494,7 +505,10 @@ def _status_all(*, deep: bool) -> None:
     table.add_column("liveness")
     for row, evidence in probes.items():
         holder = evidence.live_holder_id
-        if holder is not None and holder == row.instance_id:
+        if evidence.unprobed_ports:
+            unprobed = ", ".join(str(p) for p in evidence.unprobed_ports)
+            liveness = f"unprobed (budget exhausted: {unprobed})"
+        elif holder is not None and holder == row.instance_id:
             liveness = f"live ({holder})"
         elif holder is not None:
             liveness = f"FOREIGN holder ({holder})"
@@ -535,7 +549,13 @@ def _status_all(*, deep: bool) -> None:
     for name, unit_state in units:
         if name not in claimed_units:
             lines.append(f"unit without a registry claim: {name} ({unit_state})")
+    unprobed_total: set[int] = set()
     for row, evidence in probes.items():
+        if evidence.unprobed_ports:
+            # Budget exhausted mid-row: no silence verdict exists —
+            # collect the honest "unprobed" line instead.
+            unprobed_total.update(evidence.unprobed_ports)
+            continue
         if evidence.live_holder_id is None and not evidence.listening_ports:
             ports = ", ".join(str(p) for p in row.ports) or "-"
             lines.append(
@@ -548,8 +568,15 @@ def _status_all(*, deep: bool) -> None:
                 f"{row.instance_id or '(unminted)'} but the endpoint answers as "
                 f"{evidence.live_holder_id}"
             )
+    if unprobed_total:
+        lines.append(
+            f"probe budget exhausted, {len(unprobed_total)} endpoints unprobed: "
+            + ", ".join(str(p) for p in sorted(unprobed_total))
+        )
     if deep:
-        lines.extend(_deep_sweep_lines(claims))
+        # Fix wave: LIVE claims only — a stale claim covers nothing (the
+        # judge's own verdict), its ports stay in the sweep.
+        lines.extend(_deep_sweep_lines(state.claims))
 
     console.print()
     if lines:
