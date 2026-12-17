@@ -26,6 +26,7 @@ under ``tmp_path``, no ``systemctl`` is invoked.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -391,6 +392,44 @@ class TestDr30InstanceIds:
         )
         assert finding.severity is Severity.OK
         assert "invalid" in finding.detail
+
+    def test_unparsable_system_rows_are_counted_never_silent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fix round 2 (Security F-3, drop-is-never-silent): whole-row
+        parse failures in the SYSTEM file surface as a counted note in
+        the merged view — a skipped row must not vanish from the
+        operator's picture (the user file's counterpart already reports
+        through load_registry)."""
+        state = self._hermetic_state(tmp_path, monkeypatch)
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "system-instances.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [
+                        {"nope": 1},
+                        42,
+                        {
+                            "profile": "system",
+                            "home": str(tmp_path / "good"),
+                            "endpoint": None,
+                            "unit": "vesma.service",
+                            "instance_id": "goodrow1",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        finding = doctor_checks._dr30(
+            settings_loader=lambda: _Home(tmp_path / "absent"),
+            system_root=tmp_path / "absent2",
+        )
+        assert finding.severity is Severity.OK  # the note alone is not a finding
+        assert "2 unparsable row(s) skipped" in finding.detail
+        assert "goodrow1" not in finding.detail  # the good row still counted the ids
 
     def test_registry_reader_injection(self, tmp_path: Path) -> None:
         """The advisory registry source is injectable (a corrupt store

@@ -153,7 +153,20 @@ def registry_path() -> Path:
 
 def load_registry() -> RegistryState:
     """Read the registry; missing file = empty state, corrupt file = empty
-    state + the problem line (advisory contract — readers surface it)."""
+    state + the problem line (advisory contract — readers surface it).
+
+    Ports contract (fix round 2, Quality F-4 — documented on purpose):
+    ON THIS PATH THE PORTS ARE NOT CONSUMED. The wave-0 parser is lenient
+    (an invalid port value is dropped, the row survives), and the
+    dropped-port note channel is wired only where a consumer actually
+    reads it: :func:`load_claims` passes the problems list, so the
+    collision/display path reports every drop. This reader serves
+    file-level reference views (DR-30's duplicate-id scan and the like)
+    where ports are irrelevant; its single problem slot is reserved for
+    file-level drift (unreadable file, unparsable row, scope drift) —
+    threading per-row port notes here would bury those signals. A
+    consumer that needs the drops reads through :func:`load_claims` (or
+    passes its own ``problems`` list to :func:`from_json_mapping`)."""
     path = registry_path()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
