@@ -44,13 +44,32 @@ vesma service injector-unit \
   --token-file ~/.secrets/vesma_zcode_agent_token \
   --secret-file ~/.secrets/vesma_proxy_listener_zcode.secret \
   --port 8789 --upstream-port 8787 > ~/.config/systemd/user/vesma-mcp-injector.service
-# 2. Активация:
+# 2. Пин идентичности апстрима (ADR-0058 §5). Пин — opt-in: С ним любое
+#    расхождение или недоступность плоскости — громкий exit-2 на старте,
+#    тихой пересылки трафика чужому ядру не бывает; БЕЗ него инжектор
+#    предупреждает "pinning OFF (operator opt-out)", логирует найденный id
+#    и обслуживает как раньше. systemd drop-in доставляет пин без правки
+#    сгенерированного юнита:
+mkdir -p ~/.config/systemd/user/vesma-mcp-injector.service.d
+printf '[Service]\nEnvironment=VESMA_EXPECT_INSTANCE_ID=<id>\n' \
+  > ~/.config/systemd/user/vesma-mcp-injector.service.d/pin.conf
+#    (<id> — instance-id ядра-апстрима; показывает `vesma service status --all`.
+#    Есть и явный флаг `--expected-instance-id` — он старше env; после любой
+#    смены пина перезапустите юнит.)
+# 3. Активация:
 systemctl --user daemon-reload
 systemctl --user enable --now vesma-mcp-injector.service
-# 3. Конфиг харнеса → http://127.0.0.1:8789/mcp/ с
+# 4. Конфиг харнеса → http://127.0.0.1:8789/mcp/ с
 #    Authorization: Bearer <секрет листенера> — затем разовый рестарт харнеса.
-# 4. Проверка: vesma doctor (DR-26) + healthz ниже.
+# 5. Проверка: vesma doctor (DR-26) + healthz ниже.
 ```
+
+Пин апстрима приехал с ADR-0058 (Now-P0f; пины в
+`tests/test_mcp_injector_pin.py`). Генератор юнита рендерит пины
+идентичности (токен-файл, секрет-файл, порты) — пин instance-id остаётся
+РЕШЕНИЕМ ОПЕРАТОРА и доставляется дроп-ином или флагом выше; отсутствие
+пина — никогда не тихое ослабление, предупреждение называет его на каждом
+старте.
 
 ## Порядок окна флипа (миграция на прокси — пункт приёмки)
 

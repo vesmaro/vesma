@@ -46,13 +46,31 @@ vesma service injector-unit \
   --token-file ~/.secrets/vesma_zcode_agent_token \
   --secret-file ~/.secrets/vesma_proxy_listener_zcode.secret \
   --port 8789 --upstream-port 8787 > ~/.config/systemd/user/vesma-mcp-injector.service
-# 2. Activate:
+# 2. Pin the upstream identity (ADR-0058 §5). The pin is opt-in: WITH it, a
+#    mismatch or a plane-down is a loud exit-2 at startup — the injector never
+#    silently forwards traffic to a foreign core; WITHOUT it the injector
+#    warns "pinning OFF (operator opt-out)", logs the discovered id and serves
+#    as before. A systemd drop-in delivers the pin without editing the
+#    generated unit:
+mkdir -p ~/.config/systemd/user/vesma-mcp-injector.service.d
+printf '[Service]\nEnvironment=VESMA_EXPECT_INSTANCE_ID=<id>\n' \
+  > ~/.config/systemd/user/vesma-mcp-injector.service.d/pin.conf
+#    (<id> — the upstream core's instance id; `vesma service status --all`
+#    shows it. The explicit flag `--expected-instance-id` also exists and
+#    wins over the env; restart the unit after any pin change.)
+# 3. Activate:
 systemctl --user daemon-reload
 systemctl --user enable --now vesma-mcp-injector.service
-# 3. Point the harness config at http://127.0.0.1:8789/mcp/ with
+# 4. Point the harness config at http://127.0.0.1:8789/mcp/ with
 #    Authorization: Bearer <listener secret> — then restart the harness once.
-# 4. Verify: vesma doctor (DR-26) + the healthz below.
+# 5. Verify: vesma doctor (DR-26) + the healthz below.
 ```
+
+The upstream pin landed with ADR-0058 (Now-P0f; pins in
+`tests/test_mcp_injector_pin.py`). The unit generator renders the identity
+pins (token file, secret file, ports) — the instance-id pin stays an
+OPERATOR decision delivered via the drop-in or the flag above; an unset pin
+is never a silent downgrade, the warn names it on every startup.
 
 ## Flip window order (migration to the proxy — acceptance item)
 
