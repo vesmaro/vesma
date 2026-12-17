@@ -3311,9 +3311,7 @@ def _refresh_registry_after_rebind(
         )
 
 
-def _retire_source_registry_rows(
-    source_data_dir: Path, rebind: IdentityRebind, warnings: list[str]
-) -> None:
+def _retire_source_registry_rows(source_data_dir: Path, warnings: list[str]) -> None:
     """Retire the SOURCE home's registry rows after the move (ADR-0058
     fix round 2, the P2 half of the migrate loop): rows recorded for the
     source (claims + wave-0, both scopes) keep the OLD identity — the
@@ -3411,7 +3409,7 @@ def _run_user_migration(plan: MigrationPlan) -> MigrationReport:
         _refresh_registry_after_rebind(
             plan.target_home / "data", applied["instance_id_rebind"], warnings
         )
-        _retire_source_registry_rows(layout.data_dir, applied["instance_id_rebind"], warnings)
+        _retire_source_registry_rows(plan.source_home / "data", warnings)
     except StoreMigrationError:
         raise
     except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError) as exc:
@@ -3708,7 +3706,7 @@ def _run_system_migration(
     # (P2): the source home's own rows are retired (dropped, not
     # re-pointed — the source keeps its old id file).
     _refresh_registry_after_rebind(data_root, applied["instance_id_rebind"], warnings)
-    _retire_source_registry_rows(layout.data_dir, applied["instance_id_rebind"], warnings)
+    _retire_source_registry_rows(plan.source_home / "data", warnings)
 
     disposition = "migrated-<ts>" if config_final.name != config_target.name else "written"
     return MigrationReport(

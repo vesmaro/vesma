@@ -725,6 +725,16 @@ class InjectorHandler(BaseHTTPRequestHandler):
             _die_for_probe_failure(error)
         if actual != expected:
             _die_for_pin_mismatch(expected, actual)
+        if conn.sock is None:
+            # Cascade round 3 (Security F-1 residual + Design D1): the probe
+            # answer forced `Connection: close` — http.client closed the
+            # VERIFIED socket and the credentialed request would auto-open
+            # an UNGATED one. Honest death: the token never moves to a
+            # socket whose peer was not identity-verified.
+            _die_for_probe_failure(
+                "identity probe connection closed (Connection: close) — "
+                "the credential request would open an ungated socket"
+            )
         sock.settimeout(None)
 
     def _upstream(

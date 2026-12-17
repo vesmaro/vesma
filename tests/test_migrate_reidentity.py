@@ -34,6 +34,7 @@ import yaml
 from typer.testing import CliRunner
 
 import vesma.service.fhs as fhs_mod
+import vesma.service.instance_registry as ir_mod
 import vesma.store_migration as sm
 from vesma.cli.main import app
 from vesma.service.instance import (
@@ -520,3 +521,55 @@ def test_apply_drops_the_source_rows_and_keeps_the_destination_current(
     assert all(row.home != str(home_data) for row in state.claims)
     assert all(entry.home != str(home_data) for entry in load_registry().entries)
     assert state.problems == ()
+
+
+def test_system_target_retires_the_source_registry_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QF-4 (cascade wave 3): the SYSTEM migration leg wires the source
+    retirement — rows recorded for the source home (user registry +
+    claims) do not survive the move as foreign-instance noise."""
+    state = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    monkeypatch.setattr(
+        ir_mod, "system_registry_path", lambda prefix=None: state / "system-instances.json"
+    )
+    env = _make_system_prefix(tmp_path)
+    monkeypatch.setattr(fhs_mod, "default_prefix", lambda: env["prefix"])
+    monkeypatch.setattr(
+        sm, "_run_systemctl", lambda args: "inactive" if "is-active" in args else ""
+    )
+    home = make_source_home(tmp_path)
+    problem = ir_mod.record_instance(
+        ir_mod.InstanceEntry(
+            profile="user",
+            home=str(home / "data"),  # the canonical row key (<home>/data)
+            endpoint=None,
+            unit="vesma-core.service",
+            instance_id=SOURCE_ID,
+            updated_at="2026-12-18T00:00:00+00:00",
+            ports=(8787, 8790),
+        )
+    )
+    assert problem is None
+    claim_problem = ir_mod.claim(
+        ir_mod.InstanceClaim(
+            instance_id=SOURCE_ID,
+            profile="user",
+            home=str(home),
+            ports=(8787, 8790),
+            unit="vesma-core.service",
+            scope="user",
+            updated_at="2026-12-18T00:00:00+00:00",
+        )
+    )
+    assert claim_problem is None
+
+    plan = sm.build_plan(home, None, apply=True, target="system")
+    report = sm.run_migration(plan)
+    assert report.instance_id_rebind is not None
+    # the source rows are RETIRED (deletion-not-refresh: the source keeps
+    # its old id file by design — the row would lie about the identity)
+    assert ir_mod.load_registry().entries == ()
+    assert all(claim.home != str(home / "data") for claim in ir_mod.iter_claims())
+    assert ir_mod.load_registry().entries == ()  # both scopes clean

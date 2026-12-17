@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Annotated, Any, NoReturn, TypeVar
 
 import typer
+import yaml
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
@@ -463,14 +464,17 @@ def _deep_sweep_lines(claims: tuple[InstanceClaim, ...]) -> list[str]:
         ValidationError,
         ValueError,
         OSError,
+        yaml.YAMLError,
         LegacyConfigError,
         LegacyStoreForkRefused,
     ) as exc:
         # An unreadable config degrades to the honest n/a line (never a
         # crash): ValidationError/ValueError/OSError cover malformed
-        # values and files; the two typed legacy guards fire on legacy-era
-        # configs — a diagnostic must not turn them into an exit-1
-        # traceback panel.
+        # values and files, yaml.YAMLError covers a malformed YAML TEXT
+        # (cascade round 3, Quality QF-1 — a hand-edited config.yaml must
+        # not crash a diagnostic command); the two typed legacy guards
+        # fire on legacy-era configs — a diagnostic must not turn them
+        # into an exit-1 traceback panel.
         return [f"deep sweep: n/a (config unreadable: {type(exc).__name__})"]
     claimed = {p for row in claims for p in row.ports}
     from vesma.service import instance as instance_mod
@@ -544,11 +548,12 @@ def _status_all(*, deep: bool) -> None:
         else:
             liveness = "silent"
         if evidence.unprobed_ports and (holder is not None or evidence.listening_ports):
-            liveness += (
-                "; unprobed (budget exhausted: "
-                + ", ".join(str(p) for p in evidence.unprobed_ports)
-                + ")"
-            )
+            # Cascade round 3 (QA): the additive tail must not repeat ports
+            # already rendered by the verdict (ClaimProbe's documented
+            # listening∩unprobed overlap — the renderer deduplicates).
+            tail = [p for p in evidence.unprobed_ports if p not in evidence.listening_ports]
+            if tail:
+                liveness += "; unprobed (budget exhausted: " + ", ".join(str(p) for p in tail) + ")"
         table.add_row(
             Text(row.instance_id or "(unminted)"),
             Text(row.scope),

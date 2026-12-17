@@ -156,6 +156,9 @@ def preflight_inventory(
     confirmed-busy port.
 
     Reuses :func:`vesma.service.instance.preflight_api_port` (the pinned
+    corroboration gate accepts only ``confirm_scope="system"`` — any other
+    non-None value raises (cascade round 3, Quality QF-2): a typo'd scope
+    must not silently drop the corroboration gate.
     typed gate: TCP connect → ``/health`` identity probe via the instance
     header) and wraps the refusal with the SURFACE role — the operator
     must learn WHICH inventory port collided, not just that «a port» did.
@@ -185,6 +188,10 @@ def preflight_inventory(
     """
     from vesma.service.instance import identify_http_holder, is_self_holder
 
+    if confirm_scope not in (None, "system"):
+        # Cascade round 3 (Quality QF-2): a typo'd scope must not silently
+        # drop the corroboration gate — fail loud before any probe runs.
+        raise ValueError(f"unknown confirm_scope {confirm_scope!r} — expected None or 'system'")
     skipped: list[str] = []
     for surface in surfaces:
         if not surface.probe or surface.port <= 0:  # port 0 = ephemeral (tests only)
