@@ -20,6 +20,12 @@ Discipline (the mcp_front contract, carried over):
 * **Tools-only forwarding** — vesma's MCP surface is tools; the bridge
   forwards ``tools/list`` + ``tools/call`` and relies on the SDK session for
   the protocol bookkeeping (initialize handshake, session id, SSE framing).
+* **Loud upstream death** — before serving, one plain GET probes the plane
+  (liveness + the instance-identity header); on any startup failure the
+  bridge dies with a structured stderr diagnostic and exit code 3 instead
+  of the harness's opaque «Connection closed» (the 2026-12-17 port-war
+  incident pin: a second deployment had taken the canonical endpoint and
+  every initialize died silently).
 
 The mcp SDK is imported lazily inside the entry points (ADR-0023 isolation
 guard — the suite runs against conftest stubs, and every other transport
@@ -38,15 +44,16 @@ import contextlib
 import logging
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Protocol
 from urllib.parse import urlparse
 
 import httpx2
 
 from vesma import __version__
+from vesma.service.instance import INSTANCE_HEADER
 
 if TYPE_CHECKING:
     from mcp import ClientSession
@@ -110,6 +117,90 @@ def auth_headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
+class _ProbeClient(Protocol):
+    """The minimal client surface the liveness probe needs (httpx2-shaped)."""
+
+    async def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: httpx2.Timeout | float | None = None,
+    ) -> Any: ...
+
+
+class UpstreamEvidence(NamedTuple):
+    """Liveness/identity evidence from one plain GET against the upstream."""
+
+    status: int
+    instance_id: str | None
+
+
+#: The probe's per-request budget. The MCP streamable GET is ALLOWED to be a
+#: long-lived SSE listen stream — a compliant server answers a JSON-Accept GET
+#: at once; anything still hanging past this budget is alive-but-streaming and
+#: simply yields no probe evidence (never a gate, see probe_upstream).
+_PROBE_TIMEOUT_S = 5.0
+
+
+async def probe_upstream(client: _ProbeClient, upstream: str) -> UpstreamEvidence | None:
+    """One plain JSON-Accept GET against the upstream — evidence only.
+
+    A compliant MCP server answers a GET that does not accept
+    ``text/event-stream`` immediately (405/406), which proves something
+    serves the endpoint and captures the instance header when the holder
+    identifies itself. A transport failure OR a hang (an SSE-listening
+    server is alive but silent) yields ``None``. Best-effort diagnostics
+    only: the probe NEVER gates the bridge — the honest roundtrip below is
+    the gate; the evidence merely annotates its loud death.
+    """
+    try:
+        response = await client.get(
+            upstream,
+            headers={"Accept": "application/json"},
+            timeout=httpx2.Timeout(_PROBE_TIMEOUT_S),
+        )
+    except Exception:
+        return None
+    raw = response.headers.get(INSTANCE_HEADER)
+    instance_id = raw.strip() if isinstance(raw, str) and raw.strip() else None
+    return UpstreamEvidence(status=response.status_code, instance_id=instance_id)
+
+
+def _die_loud(upstream: str, evidence: UpstreamEvidence | None, detail: str) -> NoReturn:
+    """One structured stderr diagnostic, then exit 3 — never a silent death.
+
+    A dead bridge surfaces in the harness as an opaque «Connection closed»;
+    this is the one place the operator learns WHY (plane down / token
+    rejected / foreign instance on the endpoint) with evidence to act on.
+    """
+    lines = [f"[vesma-mcp-bridge] ERROR: MCP plane unusable at {upstream} — {detail}"]
+    if evidence is None:
+        lines.append(
+            "  liveness probe got no answer (plane down, or the holder only "
+            "answers the streaming contract) — hint: systemctl --user start "
+            "vesma-mcp-injector vesma-core, then `vesma service status`"
+        )
+    else:
+        lines.append(
+            f"  plane evidence: HTTP {evidence.status}, "
+            f"{INSTANCE_HEADER}: {evidence.instance_id or '<none>'}"
+        )
+        if evidence.status in (401, 403):
+            lines.append(
+                "  the plane rejected the harness token — either the endpoint "
+                "forwards to a FOREIGN vesma instance (a second deployment took "
+                "the canonical port; ADR-0049 §3 — give that instance its own "
+                "api.port) or the rotated token/listener secret is stale (ADR-0050)."
+            )
+    lines.append(
+        "  verify the holder identity: curl -si http://127.0.0.1:8787/health "
+        f"| grep -i '{INSTANCE_HEADER}'"
+    )
+    print("\n".join(lines), file=sys.stderr)
+    raise SystemExit(3)
+
+
 async def _amain(
     upstream: str,
     *,
@@ -138,7 +229,9 @@ async def _amain(
 
         stdio_factory = stdio_server
     client = client_factory()
+    evidence: UpstreamEvidence | None = None
     try:
+        evidence = await probe_upstream(client, upstream)
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
 
@@ -147,6 +240,12 @@ async def _amain(
             async with ClientSession(up_read, up_write) as session:
                 await session.initialize()
                 await _serve_bridge(session, stdio_factory=stdio_factory)
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:
+        _die_loud(upstream, evidence, f"{type(exc).__name__}: {exc}")
     finally:
         await client.aclose()
 
