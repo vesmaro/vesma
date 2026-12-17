@@ -82,9 +82,21 @@ def to_json_mapping(entry: InstanceEntry) -> dict[str, object]:
     return dataclasses.asdict(entry)
 
 
-def from_json_mapping(raw: object) -> InstanceEntry | None:
+def from_json_mapping(raw: object, *, problems: list[str] | None = None) -> InstanceEntry | None:
     """Parse one row; ``None`` on any shape drift (a corrupt row must not
-    poison the whole registry read)."""
+    poison the whole registry read).
+
+    Ports discipline (fix wave, ADR-0058 §3): the WAVE-0 parser is
+    LENIENT — an invalid port value (non-int, out of range) is dropped
+    and the rest of the row survives, but the drop is never silent:
+    callers passing ``problems`` receive one
+    ``row <home>: dropped N invalid port value(s)`` line per row
+    (:func:`load_claims` feeds it into :attr:`ClaimsState.problems`).
+    Duplicate ports merely deduplicate (a duplicate is not corruption).
+    The claims parser (:func:`_claim_from_json`) is STRICT by contrast —
+    one bad port makes the whole row unparsable; the two disciplines
+    are documented on purpose (wave-0 rows are legacy reference data,
+    claims are the collision guard)."""
     if not isinstance(raw, dict):
         return None
     profile = raw.get("profile")
@@ -97,11 +109,19 @@ def from_json_mapping(raw: object) -> InstanceEntry | None:
     updated_at = raw.get("updated_at")
     ports_raw = raw.get("ports")
     ports: list[int] = []
+    dropped = 0
     if isinstance(ports_raw, (list, tuple)):
         for port in ports_raw:
             if type(port) is not int or not 0 < port <= 65535 or port in ports:
+                if type(port) is not int or not 0 < port <= 65535:
+                    dropped += 1
                 continue
             ports.append(port)
+    if dropped and problems is not None:
+        problems.append(
+            f"row {home}: dropped {dropped} invalid port value(s) "
+            f"({profile} profile — the rest of the row survives)"
+        )
     return InstanceEntry(
         profile=profile,
         home=home,
@@ -642,7 +662,7 @@ def load_claims() -> ClaimsState:
         entries_raw = doc.get("instances")
         if isinstance(entries_raw, list):
             for entry_raw in entries_raw:
-                entry = from_json_mapping(entry_raw)
+                entry = from_json_mapping(entry_raw, problems=problems)
                 if entry is None:
                     continue  # load_registry already reports this drift
                 if entry.profile != scope:

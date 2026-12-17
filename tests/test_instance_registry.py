@@ -789,3 +789,68 @@ class TestForeignScopeField:
         assert any("foreign scope field" in p for p in merged.problems)
         # the user-scope judge never sees it either
         assert iter_claims() == []
+
+
+class TestWave0PortsDiscipline:
+    """Fix-7: the wave-0 parser drops invalid ports but never silently —
+    the drop rides the ClaimsState problems; the claims parser stays
+    strict (one bad port = the whole row unparsable)."""
+
+    def test_dropped_ports_surface_as_problem_lines(self, _hermetic_system_registry: Path) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [
+                        {
+                            "profile": "user",
+                            "home": "/h1",
+                            "endpoint": None,
+                            "unit": "vesma.service",
+                            "instance_id": "id000",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                            "ports": [8787, "x", 0, 99999],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        merged = load_claims()
+        assert len(merged.claims) == 1  # the row survives, leniently
+        # the wave-0 derived view carries no ports by design (T3), but the
+        # ENTRY parsed the surviving port — visible through load_registry
+        assert load_registry().entries[0].ports == (8787,)
+        assert any("row /h1: dropped 3 invalid port value(s)" in p for p in merged.problems)
+
+    def test_claim_row_ports_cap_at_sixteen(self, _hermetic_system_registry: Path) -> None:
+        """Fix-9a's parser half: more than 16 ports on a claim row makes
+        the whole row unparsable (strict discipline — a claim is the
+        collision guard, not legacy reference data)."""
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "instances": [],
+                    CLAIMS_KEY: [
+                        {
+                            "instance_id": "greedy1",
+                            "profile": "user",
+                            "home": "/h1",
+                            "ports": list(range(1001, 1018)),  # 17 ports
+                            "unit": "vesma.service",
+                            "scope": "user",
+                            "updated_at": "2026-12-17T00:00:00+00:00",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        merged = load_claims()
+        assert merged.claims == ()
+        assert any("unparsable claim row" in p for p in merged.problems)
