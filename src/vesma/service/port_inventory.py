@@ -23,10 +23,8 @@ Scope decisions pinned here (ADR-0058 §1 + archcom contract 611476b9):
   always. A legal coexistence («front on 8790 while mesh.tcp is off»)
   stays legal: the check fires only when something actually ANSWERS the
   probe at install time, and that something is named in the refusal;
-- ``tls-front`` (``vesmaro-tls-front``) is a FOREIGN product's surface —
-  its config does not live in this repo and is not managed by this
-  installer, so it is NOT stamped [предположение confirmed against the
-  repo: no tls-front config surface exists under src/vesma].
+- ``tls-front`` (``vesmaro-tls-front``) is a foreign product's surface —
+  its config does not live in this repo and is not stamped.
 
 The stamp is conservative about the operator's file: values that ALREADY
 match are not rewritten (a byte-identical install leaves the config

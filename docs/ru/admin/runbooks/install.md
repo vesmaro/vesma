@@ -63,6 +63,7 @@ embedding:
 
 ```bash
 vesma service install                         # манифесты, data-каталоги, venv, юнит systemd user
+                                              # + порт-инвентарь (живая проверка занятости, штамп в конфиг)
 systemctl --user enable --now vesma.service   # автозапуск
 vesma service status && vesma service health  # живое состояние и вердикт здоровья
 ```

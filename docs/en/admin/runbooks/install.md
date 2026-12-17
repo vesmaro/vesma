@@ -55,6 +55,7 @@ Store: `~/.vesma/data/vesma.db` (SQLite, WAL). Vault mirror: `~/.vesma/vault/` (
 
 ```bash
 vesma service install                         # manifests, data dirs, venvs, the systemd user unit
+                                              # + port inventory (live-checked, stamped)
 systemctl --user enable --now vesma.service   # autostart
 vesma service status && vesma service health  # live state and the health verdict
 ```
