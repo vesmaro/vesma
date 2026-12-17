@@ -355,14 +355,19 @@ def test_system_target_publishes_fresh_identity_and_replaces_a_prior_id(
 # ── ADR-0058 fix-12: the registry loop closes after the re-mint ───────
 
 
-@pytest.fixture()
+@pytest.fixture(autouse=True)
 def _hermetic_system_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """The fix-round-2 hermeticity seam (QA note a): the registry legs
-    read BOTH scopes — without this stub a machine that happens to carry
-    /var/lib/vesma/instances.json (an installed system profile — the dev
-    boxes and the incident machine DO) leaks real system rows and
-    problem lines into these pins. Same pattern as
-    ``tests/test_instance_registry.py::_hermetic_system_registry``."""
+    """The fix-round-2 hermeticity seam (QA note a): EVERY apply in this
+    module runs the registry legs, and they read BOTH scopes — without
+    this stub a machine that happens to carry /var/lib/vesma/instances.json
+    (an installed system profile — the dev boxes and the incident machine
+    DO) leaks real system rows and problem lines into the pins, and a
+    root run could even take ownership of that file through an advisory
+    write. AUTOUSE: hermeticity must not depend on each test remembering
+    to request the seam. Same pattern as
+    ``tests/test_instance_registry.py::_hermetic_system_registry``; the
+    system-target tests stay doubly hermetic (the prefix-derived path
+    already resolves under tmp)."""
     system_file = tmp_path / "system-state" / "instances.json"
     monkeypatch.setattr(
         "vesma.service.instance_registry.system_registry_path",
