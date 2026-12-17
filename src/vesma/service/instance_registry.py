@@ -22,6 +22,24 @@ read failure yields an empty registry plus the problem for the reader to
 surface. Since wave 1 (ADR-0049 Lock 3) the writers mint the instance id
 and record it (the wave-0 ``None`` placeholder; an unmintable identity
 degrades advisorially to ``None`` + the problem line).
+
+ADR-0058 (Now-P0c) extends the SAME files ADDITIVELY with a scoped
+claim layer (``claims`` array next to the wave-0 ``instances`` array;
+``version`` stays 1 — additions only, no reshaping, no narrowing):
+
+- claims are recorded in the registry of the claim's OWN privilege
+  scope — user installer → the user registry, root installer → the
+  system registry (:func:`system_registry_path`). Across the privilege
+  boundary a registry is ADVISORY: readable as reference, never
+  authority, never writable by the other side;
+- the judge for a claim collision is a LIVE probe (TCP connect +
+  ``GET /health`` → ``X-Vesma-Instance-Id``, reusing
+  ``vesma.service.instance``), not the file — see
+  :func:`find_conflicts`. A confirmed live holder is the loud-refusal
+  class; silence is the stale-claim class (warning + sanitize, never a
+  refusal). Worst case of a hostile injection into the user-writable
+  registry is SELF-DoS of a user-scope install — there is no
+  privilege-escalation path through this file.
 """
 
 from __future__ import annotations
@@ -29,8 +47,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
+import logging
 import os
+import socket
 import tempfile
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -289,17 +310,558 @@ def forget_profile_instance(*, profile: str) -> str | None:
     return _write_rows([to_json_mapping(item) for item in rows])
 
 
+# ── ADR-0058 (Now-P0c): scoped claims + the live-probe judge ──────────
+
+#: The additive top-level array inside a v1 registry doc (next to the
+#: wave-0 ``instances`` array; ``version`` stays 1 — additions only).
+CLAIMS_KEY = "claims"
+
+#: The judge's sanitizer mark on a claim row (JSON-only extra key — the
+#: :class:`InstanceClaim` contract surface stays fixed).
+STALE_KEY = "stale"
+
+#: The privilege scopes a claim can live in. ``user`` → the user
+#: registry (:func:`user_registry_path`); ``system`` → the system
+#: registry (:func:`system_registry_path`).
+CLAIM_SCOPES: tuple[str, ...] = ("user", "system")
+
+#: The loopback address every claim probe dials. Claims record PORTS,
+#: not bind addresses; a listener bound strictly to a non-loopback
+#: interface is invisible to the probe (accepted advisory limitation).
+PROBE_HOST = "127.0.0.1"
+
+logger = logging.getLogger("vesma.service.instance_registry")
+
+
+class RegistryClaimError(RuntimeError):
+    """A claim could not be recorded — fail-loud (ADR-0058 §3).
+
+    ``claim()`` has no return channel (``-> None``, the wave contract):
+    a claim that silently vanished would silently disable every
+    collision check built on top of it. Callers wanting the advisory
+    behavior catch this and print; the install path must not.
+    """
+
+
+@dataclasses.dataclass(frozen=True)
+class InstanceClaim:
+    """One scoped claim row (ADR-0058 §3 — the installer contract).
+
+    ``scope`` names the privilege level the claim is RECORDED in
+    (``'system' | 'user'`` — it decides the file and the write
+    privilege); ``profile`` names the install kind. They coincide for
+    vesma's own flows; the fields stay distinct because only the scope
+    crosses the privilege boundary.
+    """
+
+    instance_id: str
+    profile: str
+    home: str
+    ports: tuple[int, ...]
+    unit: str
+    scope: str  # 'system' | 'user'
+    updated_at: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Conflict:
+    """One port-intersecting claim + the judge's live-probe evidence.
+
+    ``live_holder_id`` is set iff one of the claim's ports ANSWERED the
+    identity probe — a confirmed live vesma holder, the loud-refusal
+    class. ``None`` + empty ``listening_ports`` = total silence (the
+    stale-claim class). ``None`` + non-empty ``listening_ports`` = the
+    port is held by a process that does not identify itself — treat it
+    as OCCUPIED, never stale (serve-time preflight re-refuses with its
+    own typed error anyway). ``listening_ports`` rides AFTER the two
+    verbatim contract fields, defaulted, so positional construction
+    with ``claim`` + ``live_holder_id`` keeps working.
+    """
+
+    claim: InstanceClaim
+    live_holder_id: str | None
+    listening_ports: tuple[int, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class ClaimsState:
+    """The merged claims read (the advisory contract, claims edition).
+
+    ``claims`` — rows not marked stale; ``stale_claims`` — rows the
+    judge has marked (``stale: true`` in JSON); ``problems`` — the
+    advisory problem lines (an unreadable scope registry contributes
+    its problem and no rows, never an exception)."""
+
+    claims: tuple[InstanceClaim, ...] = ()
+    stale_claims: tuple[InstanceClaim, ...] = ()
+    problems: tuple[str, ...] = ()
+
+
+def user_registry_path() -> Path:
+    """The USER scope registry — the wave-0 file, same path."""
+    return registry_path()
+
+
+def system_registry_path(prefix: Path | None = None) -> Path:
+    """The SYSTEM scope registry: ``/var/lib/vesma/instances.json``.
+
+    [ASSUMPTION, ADR-0058 Now-P0c] The FHS manifest has no state-DIRECTORY
+    role (only the ``install_state`` FILE role), so the system registry
+    rides the install-state directory — derived from the manifest, no
+    independent path math, ``prefix`` keeps the dest-dir technique
+    testable. Discovery nuance: the manifest holds ``data_root`` at
+    ``0750 vesma:vesma``, so the full merged picture is readable by root
+    and by the vesma service account; a plain-login process gets the
+    advisory problem line and its user-scope rows (``sudo vesma service
+    status --all`` sees the whole machine — the diagnosis command).
+    """
+    from vesma.service import fhs
+
+    return fhs.system_install_state_path(prefix).parent / REGISTRY_FILE_NAME
+
+
+def _scope_registry_path(scope: str) -> Path:
+    if scope == "user":
+        return user_registry_path()
+    if scope == "system":
+        return system_registry_path()
+    raise RegistryClaimError(
+        f"unknown claim scope {scope!r} — expected one of {list(CLAIM_SCOPES)}"
+    )
+
+
+def _scope_modes(scope: str) -> tuple[int, int]:
+    """``(file_mode, parent_dir_mode)`` per scope. User: 0600/0700 (the
+    wave-0 contract). System: 0644/0750 — the file stays readable by
+    anything that may traverse the FHS data root, and the registry
+    writer never WIDENS the manifest's ``data_root`` mode."""
+    if scope == "system":
+        return 0o644, 0o750
+    return 0o600, 0o700
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _read_claim_doc(path: Path) -> tuple[dict[str, object], str | None]:
+    """The raw registry doc, or the canonical skeleton + no problem when
+    the file is missing (a claims-first writer must still produce a
+    valid v1 doc: ``version`` + ``instances`` + its ``claims`` array).
+    Any other unreadable/shape-drifted file degrades to an empty doc +
+    the problem line (the wave-0 advisory contract)."""
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"version": REGISTRY_VERSION, "instances": []}, None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {}, f"instance registry unreadable ({path}): {type(exc).__name__}"
+    if not isinstance(raw, dict) or not isinstance(raw.get("instances"), list):
+        return {}, f"instance registry has an unexpected shape ({path})"
+    return raw, None
+
+
+def _claim_from_json(raw: object) -> InstanceClaim | None:
+    """Parse one claim row; ``None`` on any shape drift (a corrupt row
+    must not poison the whole read — the wave-0 rule)."""
+    if not isinstance(raw, dict):
+        return None
+    instance_id = raw.get("instance_id")
+    profile = raw.get("profile")
+    home = raw.get("home")
+    unit = raw.get("unit")
+    scope = raw.get("scope")
+    updated_at = raw.get("updated_at")
+    ports_raw = raw.get("ports")
+    if (
+        not isinstance(instance_id, str)
+        or not instance_id
+        or not isinstance(profile, str)
+        or not profile
+        or not isinstance(home, str)
+        or not home
+        or not isinstance(unit, str)
+        or not unit
+        or not isinstance(scope, str)
+        or scope not in CLAIM_SCOPES
+        or not isinstance(ports_raw, list)
+    ):
+        return None
+    ports: list[int] = []
+    for port in ports_raw:
+        # ``type(...) is int``: bool is an int subclass — a JSON true
+        # must never become port 1.
+        if type(port) is not int or not 0 < port <= 65535 or port in ports:
+            return None
+        ports.append(port)
+    return InstanceClaim(
+        instance_id=instance_id,
+        profile=profile,
+        home=home,
+        ports=tuple(sorted(ports)),
+        unit=unit,
+        scope=scope,
+        updated_at=updated_at if isinstance(updated_at, str) else "",
+    )
+
+
+def _claim_to_json(claim_row: InstanceClaim, *, stale: bool) -> dict[str, object]:
+    row: dict[str, object] = {
+        "instance_id": claim_row.instance_id,
+        "profile": claim_row.profile,
+        "home": claim_row.home,
+        "ports": sorted(set(claim_row.ports)),
+        "unit": claim_row.unit,
+        "scope": claim_row.scope,
+        "updated_at": claim_row.updated_at,
+    }
+    if stale:
+        row[STALE_KEY] = True
+    return row
+
+
+def _claim_from_entry(entry: InstanceEntry) -> InstanceClaim:
+    """Wave-0 row → claim view: ports unknown (``()``), identity not yet
+    minted (``""``). The row's profile doubles as the scope — wave-0
+    rows live in the file their writer targeted and never cross the
+    privilege boundary."""
+    return InstanceClaim(
+        instance_id=entry.instance_id or "",
+        profile=entry.profile,
+        home=entry.home,
+        ports=(),
+        unit=entry.unit or "",
+        scope=entry.profile,
+        updated_at=entry.updated_at,
+    )
+
+
+def _ordered(source: dict[tuple[str, str], InstanceClaim]) -> tuple[InstanceClaim, ...]:
+    """Stable (scope, home) ordering for the merged claim views."""
+    return tuple(source[key] for key in sorted(source))
+
+
+def load_claims() -> ClaimsState:
+    """Merge the discoverable registries (user, then system) into
+    claims. Per file: wave-0 ``instances`` rows surface as derived
+    claims and explicit ``claims`` rows override the derived view of
+    the same (scope, home); the system file is read LAST so an explicit
+    system claim wins over a same-key derived row. A scope registry
+    that is missing contributes nothing (normal); an unreadable one
+    contributes its problem line and no rows (advisory)."""
+    live: dict[tuple[str, str], InstanceClaim] = {}
+    stale: dict[tuple[str, str], InstanceClaim] = {}
+    problems: list[str] = []
+    for path in (user_registry_path(), system_registry_path()):
+        doc, problem = _read_claim_doc(path)
+        if problem is not None:
+            problems.append(problem)
+            continue
+        entries_raw = doc.get("instances")
+        if isinstance(entries_raw, list):
+            for entry_raw in entries_raw:
+                entry = from_json_mapping(entry_raw)
+                if entry is None:
+                    continue  # load_registry already reports this drift
+                live.setdefault((entry.profile, entry.home), _claim_from_entry(entry))
+        claims_raw = doc.get(CLAIMS_KEY)
+        if isinstance(claims_raw, list):
+            for raw in claims_raw:
+                parsed = _claim_from_json(raw)
+                if parsed is None:
+                    problems.append(f"instance registry carries an unparsable claim row ({path})")
+                    continue
+                target = stale if isinstance(raw, dict) and raw.get(STALE_KEY) else live
+                target[parsed.scope, parsed.home] = parsed
+    return ClaimsState(
+        claims=_ordered(live),
+        stale_claims=_ordered(stale),
+        problems=tuple(problems),
+    )
+
+
+def iter_claims() -> list[InstanceClaim]:
+    """The merged discoverable claims, stale-marked rows included (the
+    bare list has no staleness channel and the judge re-probes anyway).
+    Read-only across the privilege boundary by construction: the only
+    writes go to the claim's OWN scope. Read problems degrade to module
+    log warnings here; programmatic readers who need them call
+    :func:`load_claims`."""
+    state = load_claims()
+    for problem in state.problems:
+        logger.warning("%s", problem)
+    return [*state.claims, *state.stale_claims]
+
+
+def claim(entry: InstanceClaim) -> None:
+    """Record one claim into the registry of the claim's OWN scope
+    (ADR-0058 §3: user installer ↔ user registry, root installer ↔
+    system registry). Upsert keyed by (scope, home); a fresh claim
+    clears any stale mark — the writer owns the row's liveness again.
+    An empty ``updated_at`` is stamped now.
+
+    Fail-loud (the ADR-0058 refusal class): a registry that cannot be
+    READ raises (never claim over a half-read file) and one that cannot
+    be WRITTEN raises :class:`RegistryClaimError` — a silently vanished
+    claim would silently disable every collision check on top of it.
+
+    Worst case (ADR-0058 §3): a hostile injection into the user-writable
+    registry is SELF-DoS of a user-scope install — the judge refuses on
+    a LIVE probe, not on the file; the system registry is not
+    user-writable; no privilege-escalation path exists through either.
+    """
+    path = _scope_registry_path(entry.scope)
+    doc, problem = _read_claim_doc(path)
+    if problem is not None:
+        raise RegistryClaimError(f"{problem} — refusing to claim over a registry we only half-read")
+    stale_keys: set[tuple[str, str]] = set()
+    keep: list[InstanceClaim] = []
+    claims_raw = doc.get(CLAIMS_KEY)
+    if isinstance(claims_raw, list):
+        for raw in claims_raw:
+            parsed = _claim_from_json(raw)
+            if parsed is None:
+                continue
+            if (parsed.scope, parsed.home) == (entry.scope, entry.home):
+                continue  # replaced by the fresh claim below
+            keep.append(parsed)
+            if isinstance(raw, dict) and raw.get(STALE_KEY):
+                stale_keys.add((parsed.scope, parsed.home))
+    fresh = dataclasses.replace(entry, updated_at=entry.updated_at or _now_iso())
+    rows = [_claim_to_json(item, stale=(item.scope, item.home) in stale_keys) for item in keep]
+    rows.append(_claim_to_json(fresh, stale=False))
+    rows.sort(key=lambda row: (row["scope"], row["home"]))
+    doc[CLAIMS_KEY] = rows
+    file_mode, parent_mode = _scope_modes(entry.scope)
+    failure = _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
+    if failure is not None:
+        raise RegistryClaimError(failure)
+
+
+def forget_claim(*, scope: str, home: str) -> str | None:
+    """Drop one claim row (the claim-keyed counterpart of
+    :func:`forget_instance`, for uninstall flows). Advisory: returns the
+    problem line instead of raising, ``None`` when done (including
+    "was already absent")."""
+    path = _scope_registry_path(scope)
+    doc, problem = _read_claim_doc(path)
+    if problem is not None:
+        return problem
+    claims_raw = doc.get(CLAIMS_KEY)
+    if not isinstance(claims_raw, list):
+        return None  # nothing recorded
+    keep = [
+        raw
+        for raw in claims_raw
+        if (parsed := _claim_from_json(raw)) is None or (parsed.scope, parsed.home) != (scope, home)
+    ]
+    if len(keep) == len(claims_raw):
+        return None
+    doc[CLAIMS_KEY] = keep
+    file_mode, parent_mode = _scope_modes(scope)
+    return _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
+
+
+def _set_claim_stale(claim_row: InstanceClaim, *, stale: bool) -> str | None:
+    """Flip the stale mark on one claim row (the judge's sanitizer).
+    Advisory hygiene: returns the problem line instead of raising —
+    losing the mark degrades the display, never the refusal logic (the
+    judge always re-probes)."""
+    path = _scope_registry_path(claim_row.scope)
+    doc, problem = _read_claim_doc(path)
+    if problem is not None:
+        return problem
+    claims_raw = doc.get(CLAIMS_KEY)
+    if not isinstance(claims_raw, list):
+        return f"instance registry has no claims array ({path})"
+    changed = False
+    for raw in claims_raw:
+        if not isinstance(raw, dict):
+            continue
+        parsed = _claim_from_json(raw)
+        if parsed is None or (parsed.scope, parsed.home) != (claim_row.scope, claim_row.home):
+            continue
+        if stale:
+            raw[STALE_KEY] = True
+        else:
+            raw.pop(STALE_KEY, None)
+        changed = True
+    if not changed:
+        return None
+    doc[CLAIMS_KEY] = claims_raw
+    file_mode, parent_mode = _scope_modes(claim_row.scope)
+    return _write_doc(path, doc, file_mode=file_mode, parent_mode=parent_mode)
+
+
+def port_listening(host: str, port: int, *, timeout_s: float = 1.0) -> bool:
+    """The TCP half of the judge: True iff something ACCEPTS on
+    (host, port). Port ``<= 0`` (ephemeral — tests) never listens."""
+    if port <= 0:
+        return False
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(timeout_s)
+    try:
+        return probe.connect_ex((host, port)) == 0
+    finally:
+        probe.close()
+
+
+@dataclasses.dataclass(frozen=True)
+class ClaimProbe:
+    """The judge's evidence for one claim: who (if anyone) holds it."""
+
+    claim: InstanceClaim
+    live_holder_id: str | None
+    listening_ports: tuple[int, ...]
+
+
+def probe_claim(claim_row: InstanceClaim, *, host: str = PROBE_HOST) -> ClaimProbe:
+    """The live-probe judge for one claim (ADR-0058 §3): TCP-connect
+    each claimed port, then ``GET /health`` → ``X-Vesma-Instance-Id`` —
+    reusing ``vesma.service.instance._identify_http_holder``, the very
+    probe serve-side preflight uses (its 2.0 s timeout sits under the
+    ADR-0058 §6 3 s ceiling). The first identifying port wins;
+    unidentified listeners are evidence, never identification."""
+    listening = tuple(p for p in claim_row.ports if port_listening(host, p))
+    holder: str | None = None
+    if listening:
+        from vesma.service import instance as instance_mod
+
+        for port in listening:
+            holder = instance_mod._identify_http_holder(host, port)
+            if holder is not None:
+                break
+    return ClaimProbe(claim=claim_row, live_holder_id=holder, listening_ports=listening)
+
+
+def find_conflicts(ports: Iterable[int], *, scope: str) -> list[Conflict]:
+    """The claim-collision judge (ADR-0058 §3): every recorded claim
+    whose ports intersect ``ports``, with live-probe evidence attached.
+
+    Verdicts, per intersection:
+
+    - a port ANSWERS the identity probe → ``Conflict(live_holder_id=…)``
+      names the holder — the caller's loud-refusal class;
+    - total silence → ``live_holder_id=None``, ``listening_ports=()`` —
+      the STALE-CLAIM class: the row is marked stale (sanitized) when it
+      lives in the CALLER'S OWN scope registry, warning logged; rows in
+      the OTHER scope's registry are read-only across the privilege
+      boundary and only warn;
+    - a listener that does not identify itself → ``live_holder_id=None``
+      with non-empty ``listening_ports`` — OCCUPIED, never stale.
+
+    Both scopes are searched: the 2026-12-17 incident was exactly a
+    cross-scope collision (system profile vs user PROD store). ``scope``
+    is the CLAIMING side's scope — it decides where sanitization may
+    write, not where conflicts are looked for. A stale-marked own-scope
+    row that now probes LIVE is un-marked (self-heal). A typo'd scope
+    raises :class:`RegistryClaimError` — it must not silently search
+    nothing."""
+    if scope not in CLAIM_SCOPES:
+        raise RegistryClaimError(
+            f"unknown conflict scope {scope!r} — expected one of {list(CLAIM_SCOPES)}"
+        )
+    wanted = {int(p) for p in ports}
+    state = load_claims()
+    stale_keys = {(row.scope, row.home) for row in state.stale_claims}
+    conflicts: list[Conflict] = []
+    for candidate in (*state.claims, *state.stale_claims):
+        if not any(p in wanted for p in candidate.ports):
+            continue
+        evidence = probe_claim(candidate)
+        if evidence.live_holder_id is None and not evidence.listening_ports:
+            if candidate.scope == scope:
+                failure = _set_claim_stale(candidate, stale=True)
+                if failure is not None:
+                    logger.warning("stale-claim sanitize failed: %s", failure)
+                logger.warning(
+                    "stale claim sanitized (nothing listens on its ports): %s on %s (%s)",
+                    candidate.instance_id or "<unminted>",
+                    candidate.home,
+                    candidate.scope,
+                )
+            else:
+                logger.warning(
+                    "stale claim in the %s registry (read-only across the privilege "
+                    "boundary — not sanitized): %s on %s",
+                    candidate.scope,
+                    candidate.instance_id or "<unminted>",
+                    candidate.home,
+                )
+        elif (
+            evidence.live_holder_id is not None
+            and candidate.scope == scope
+            and (candidate.scope, candidate.home) in stale_keys
+        ):
+            failure = _set_claim_stale(candidate, stale=False)
+            if failure is not None:
+                logger.warning("stale-mark clear failed: %s", failure)
+        conflicts.append(
+            Conflict(
+                claim=candidate,
+                live_holder_id=evidence.live_holder_id,
+                listening_ports=evidence.listening_ports,
+            )
+        )
+    return conflicts
+
+
+def _write_doc(
+    path: Path, doc: dict[str, object], *, file_mode: int, parent_mode: int
+) -> str | None:
+    """Atomic doc write: tmp + fsync + replace, then the target mode
+    (the tmp file lands 0600 from mkstemp; the window before chmod is
+    the STRICTER mode, never wider)."""
+    payload = json.dumps(doc, indent=2, sort_keys=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, parent_mode)
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".instances-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+            os.chmod(path, file_mode)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+    except OSError as exc:
+        return f"instance registry update failed ({path}): {exc}"
+    return None
+
+
 __all__ = [
+    "CLAIMS_KEY",
+    "CLAIM_SCOPES",
+    "PROBE_HOST",
     "REGISTRY_VERSION",
+    "STALE_KEY",
+    "ClaimProbe",
+    "ClaimsState",
+    "Conflict",
+    "InstanceClaim",
     "InstanceEntry",
+    "RegistryClaimError",
     "RegistryState",
+    "claim",
+    "find_conflicts",
+    "forget_claim",
     "forget_instance",
     "forget_profile_instance",
     "from_json_mapping",
+    "iter_claims",
+    "load_claims",
     "load_registry",
+    "port_listening",
+    "probe_claim",
     "record_instance",
     "record_system_profile_instance",
     "record_user_profile_instance",
     "registry_path",
+    "system_registry_path",
     "to_json_mapping",
+    "user_registry_path",
 ]

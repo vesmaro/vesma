@@ -4,19 +4,35 @@ Pins: round-trip upsert/load/forget, the advisory contract (a corrupt or
 unwritable registry never fails a reader with an exception and never
 fails an install), atomic 0600 writes, and the settings-derived user
 profile writer.
+
+ADR-0058 (Now-P0c) extends the file additively: scoped claims, the
+live-probe judge, and the T4 contract surface (InstanceClaim / claim /
+iter_claims / find_conflicts) — see the tail sections.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import logging
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from vesma.service.instance_registry import (
+    CLAIMS_KEY,
+    ClaimsState,
+    Conflict,
+    InstanceClaim,
     InstanceEntry,
+    RegistryClaimError,
+    claim,
+    find_conflicts,
     forget_instance,
     forget_profile_instance,
+    iter_claims,
+    load_claims,
     load_registry,
     record_instance,
     record_system_profile_instance,
@@ -209,3 +225,325 @@ class TestWave1InstanceIdFill:
         assert id_file.exists()
         assert id_file.read_text(encoding="utf-8").strip() == row.instance_id
         assert id_file.stat().st_mode & 0o777 == 0o644
+
+
+# ── ADR-0058 (Now-P0c): scoped claims + the live-probe judge ──────────
+
+
+@pytest.fixture()
+def _hermetic_system_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    system_file = tmp_path / "system-state" / "instances.json"
+    monkeypatch.setattr(
+        "vesma.service.instance_registry.system_registry_path",
+        lambda prefix=None: system_file,
+        raising=False,
+    )
+    return system_file
+
+
+def _claim(
+    scope: str = "user",
+    home: str = "/opt/instances/one",
+    instance_id: str = "aaa111",
+    ports: tuple[int, ...] = (8787, 8790),
+    unit: str = "vesma.service",
+    updated_at: str = "2026-12-17T00:00:00+00:00",
+) -> InstanceClaim:
+    return InstanceClaim(
+        instance_id=instance_id,
+        profile=scope,
+        home=home,
+        ports=ports,
+        unit=unit,
+        scope=scope,
+        updated_at=updated_at,
+    )
+
+
+def _listen(monkeypatch: pytest.MonkeyPatch, ports: set[int]) -> None:
+    monkeypatch.setattr(
+        "vesma.service.instance_registry.port_listening",
+        lambda host, port, **_: port in ports,
+    )
+
+
+def _holder(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
+    monkeypatch.setattr(
+        "vesma.service.instance._identify_http_holder",
+        lambda host, port: value,
+    )
+
+
+class TestClaimsContract:
+    def test_instance_claim_field_pin(self) -> None:
+        """T4 codes against this shape VERBATIM (wave brief) — a field
+        drift here is a contract break, not a refactor."""
+        assert [f.name for f in dataclasses.fields(InstanceClaim)] == [
+            "instance_id",
+            "profile",
+            "home",
+            "ports",
+            "unit",
+            "scope",
+            "updated_at",
+        ]
+
+    def test_conflict_leading_fields_pin(self) -> None:
+        """Conflict = claim + live_holder_id first; anything later is
+        additive and defaulted."""
+        names = [f.name for f in dataclasses.fields(Conflict)]
+        assert names[:2] == ["claim", "live_holder_id"]
+        positional = Conflict(_claim(), "id")  # 2-arg construction keeps working
+        assert positional.live_holder_id == "id"
+        assert positional.listening_ports == ()
+
+    def test_claims_state_shape_pin(self) -> None:
+        assert [f.name for f in dataclasses.fields(ClaimsState)] == [
+            "claims",
+            "stale_claims",
+            "problems",
+        ]
+
+
+class TestScopedClaimWrites:
+    def test_claim_round_trip_user_scope(self) -> None:
+        claim_row = _claim()
+        assert claim(claim_row) is None
+        path = registry_path()
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert payload["version"] == 1  # the version key is preserved
+        rows = payload[CLAIMS_KEY]
+        assert len(rows) == 1
+        assert rows[0]["ports"] == [8787, 8790]
+        assert rows[0]["scope"] == "user"
+        assert rows[0]["instance_id"] == "aaa111"
+        assert (path.stat().st_mode & 0o777) == 0o600
+        assert iter_claims() == [claim_row]
+
+    def test_claim_system_scope_targets_system_registry(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        system_row = _claim(
+            scope="system", home="/var/lib/vesma", instance_id="sys999", unit="vesma.service"
+        )
+        assert claim(system_row) is None
+        assert _hermetic_system_registry.exists()
+        payload = json.loads(_hermetic_system_registry.read_text(encoding="utf-8"))
+        assert payload["version"] == 1
+        assert payload[CLAIMS_KEY][0]["scope"] == "system"
+        assert (_hermetic_system_registry.stat().st_mode & 0o777) == 0o644  # discoverable read
+        assert not registry_path().exists()  # the user registry stays untouched
+
+    def test_iter_claims_merges_both_scopes_sorted(self, _hermetic_system_registry: Path) -> None:
+        claim(_claim(scope="user", home="/home/x"))
+        claim(_claim(scope="system", home="/var/lib/vesma", instance_id="sys999"))
+        merged = iter_claims()
+        assert [(row.scope, row.home) for row in merged] == [
+            ("system", "/var/lib/vesma"),
+            ("user", "/home/x"),
+        ]
+
+    def test_claim_upsert_by_scope_home(self) -> None:
+        claim(_claim(ports=(8787,)))
+        claim(_claim(ports=(9001, 9002), updated_at="2026-12-17T09:00:00+00:00"))
+        loaded = iter_claims()
+        assert len(loaded) == 1
+        assert loaded[0].ports == (9001, 9002)
+        assert loaded[0].updated_at == "2026-12-17T09:00:00+00:00"
+
+    def test_claim_stamps_empty_updated_at(self) -> None:
+        claim(_claim(updated_at=""))
+        assert iter_claims()[0].updated_at  # stamped, not empty
+
+    def test_wave0_rows_surface_as_derived_claims(self) -> None:
+        assert record_instance(_entry()) is None
+        derived = iter_claims()
+        assert len(derived) == 1
+        assert derived[0].profile == "user"
+        assert derived[0].scope == "user"
+        assert derived[0].ports == ()
+        assert derived[0].instance_id == ""  # wave-0 None → unminted view
+        # an explicit claim for the same (scope, home) overrides the derived view
+        claim(_claim(instance_id="minted1", home="/h1"))
+        merged = iter_claims()
+        assert len(merged) == 1
+        assert merged[0].instance_id == "minted1"
+        assert merged[0].ports == (8787, 8790)
+
+    def test_unknown_scope_raises(self) -> None:
+        with pytest.raises(RegistryClaimError, match="unknown claim scope"):
+            claim(_claim(scope="podman"))
+
+    def test_claim_refuses_over_half_read_registry(self) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text("{ not json", encoding="utf-8")
+        with pytest.raises(RegistryClaimError, match="half-read"):
+            claim(_claim())
+
+    def test_claim_read_failure_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("file", encoding="utf-8")
+        monkeypatch.setattr(
+            "vesma.service.instance_registry.registry_path",
+            lambda: blocker / "vesma" / "instances.json",
+        )
+        with pytest.raises(RegistryClaimError, match="half-read"):
+            claim(_claim())
+
+    def test_claim_write_failure_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "vesma.service.instance_registry._write_doc",
+            lambda *a, **k: "instance registry update failed (injected)",
+        )
+        with pytest.raises(RegistryClaimError, match="injected"):
+            claim(_claim())
+
+
+class TestClaimsReadAdvisory:
+    def test_missing_registries_read_empty(self, _hermetic_system_registry: Path) -> None:
+        state = load_claims()
+        assert state == ClaimsState()
+        assert iter_claims() == []
+
+    def test_corrupt_registry_degrades_to_problem_line(
+        self, _hermetic_system_registry: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text("{ not json", encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger="vesma.service.instance_registry"):
+            merged = iter_claims()
+        assert merged == []
+        assert any("unreadable" in rec.message for rec in caplog.records)
+
+    def test_unparsable_claim_row_becomes_problem_not_crash(
+        self, _hermetic_system_registry: Path
+    ) -> None:
+        path = registry_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps({"version": 1, "instances": [], CLAIMS_KEY: [{"nope": 1}]}),
+            encoding="utf-8",
+        )
+        state = load_claims()
+        assert state.claims == ()
+        assert any("unparsable claim row" in p for p in state.problems)
+
+
+class TestProbeJudge:
+    def test_live_holder_conflict_names_the_holder(
+        self, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        claim(_claim(instance_id="aaa111", ports=(8787,)))
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "bbb222")
+        conflicts = find_conflicts([8787], scope="user")
+        assert conflicts == [
+            Conflict(
+                claim=_claim(instance_id="aaa111", ports=(8787,)),
+                live_holder_id="bbb222",
+                listening_ports=(8787,),
+            )
+        ]
+
+    def test_silence_marks_own_scope_stale_and_warns(
+        self,
+        _hermetic_system_registry: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        claim(_claim(instance_id="aaa111", ports=(8787,)))
+        _listen(monkeypatch, set())
+        with caplog.at_level(logging.WARNING, logger="vesma.service.instance_registry"):
+            conflicts = find_conflicts([8787], scope="user")
+        assert conflicts == [
+            Conflict(claim=_claim(instance_id="aaa111", ports=(8787,)), live_holder_id=None)
+        ]
+        state = load_claims()
+        assert state.claims == ()  # sanitized out of the live view...
+        assert [row.instance_id for row in state.stale_claims] == ["aaa111"]  # ...not deleted
+        assert any("stale claim sanitized" in rec.message for rec in caplog.records)
+
+    def test_silence_in_foreign_scope_is_not_sanitized(
+        self, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        claim(_claim(scope="system", home="/var/lib/vesma", instance_id="sys999"))
+        _listen(monkeypatch, set())
+        conflicts = find_conflicts([8787], scope="user")
+        assert conflicts[0].live_holder_id is None
+        state = load_claims()
+        # read-only across the privilege boundary: the system row keeps its liveness
+        assert [row.instance_id for row in state.claims] == ["sys999"]
+        assert state.stale_claims == ()
+
+    def test_unidentified_listener_is_occupied_never_stale(
+        self, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        claim(_claim(instance_id="aaa111", ports=(8787,)))
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, None)
+        conflicts = find_conflicts([8787], scope="user")
+        assert conflicts[0].live_holder_id is None
+        assert conflicts[0].listening_ports == (8787,)
+        state = load_claims()
+        assert [row.instance_id for row in state.claims] == ["aaa111"]
+        assert state.stale_claims == ()
+
+    def test_stale_row_probing_live_self_heals(
+        self, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        claim(_claim(instance_id="aaa111", ports=(8787,)))
+        _listen(monkeypatch, set())
+        assert find_conflicts([8787], scope="user")
+        _listen(monkeypatch, {8787})
+        _holder(monkeypatch, "aaa111")
+        conflicts = find_conflicts([8787], scope="user")
+        assert conflicts[0].live_holder_id == "aaa111"
+        state = load_claims()
+        assert [row.instance_id for row in state.claims] == ["aaa111"]
+        assert state.stale_claims == ()  # un-marked
+
+    def test_both_scopes_are_searched(
+        self, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        claim(_claim(scope="system", home="/var/lib/vesma", instance_id="sys999"))
+        _listen(monkeypatch, {8790})
+        _holder(monkeypatch, "sys999")
+        conflicts = find_conflicts([8790], scope="user")  # USER caller vs SYSTEM claim
+        assert len(conflicts) == 1
+        assert conflicts[0].claim.instance_id == "sys999"
+        assert conflicts[0].live_holder_id == "sys999"
+
+    def test_non_intersecting_claims_are_not_probed(
+        self, _hermetic_system_registry: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        claim(_claim(ports=(9001,)))
+        probed: list[int] = []
+
+        def _spy(host: str, port: int, **_: Any) -> bool:
+            probed.append(port)
+            return False
+
+        monkeypatch.setattr("vesma.service.instance_registry.port_listening", _spy)
+        assert find_conflicts([8787], scope="user") == []
+        assert probed == []  # silence is cheap: no probe, no side effects
+
+    def test_unknown_scope_raises(self) -> None:
+        with pytest.raises(RegistryClaimError, match="unknown conflict scope"):
+            find_conflicts([8787], scope="root")
+
+    def test_reclaim_clears_the_stale_mark(self, _hermetic_system_registry: Path) -> None:
+        claim(_claim(instance_id="aaa111"))
+        state = load_claims()
+        row = state.claims[0]
+        from vesma.service.instance_registry import _set_claim_stale
+
+        assert _set_claim_stale(row, stale=True) is None
+        assert load_claims().stale_claims != ()
+        claim(_claim(instance_id="aaa111", updated_at="2026-12-17T09:00:00+00:00"))
+        fresh = load_claims()
+        assert [r.instance_id for r in fresh.claims] == ["aaa111"]
+        assert fresh.stale_claims == ()
