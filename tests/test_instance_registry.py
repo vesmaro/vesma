@@ -917,3 +917,93 @@ class TestRefreshClaimInstanceId:
         path.write_text("{ not json", encoding="utf-8")
         problem = refresh_claim_instance_id(home="/h1", instance_id="fresh9")
         assert problem is not None and "unreadable" in problem
+
+
+# ── ADR-0058 fix-13: the QA pins (busy fixture + mirror privilege) ────
+
+
+class TestQaPins:
+    @pytest.fixture
+    def busy_instance(self):
+        """A REAL loopback HTTP server answering /health with the
+        instance header — the judge's identity probe must attribute it
+        end-to-end (no fake seams on this path)."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        holder_id = "realsrv1"
+
+        class _Health(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path != "/health":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header(INSTANCE_HEADER_LAZY, holder_id)
+                self.end_headers()
+                self.wfile.write(b'{"status": "ok"}')
+
+            def log_message(self, *args: Any) -> None:  # silence the test log
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), _Health)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield int(server.server_address[1]), holder_id
+        server.shutdown()
+        server.server_close()
+
+    def test_busy_holder_is_named_by_the_real_probe(
+        self,
+        _hermetic_system_registry: Path,
+        busy_instance: tuple[int, str],
+        no_claim_judge_probes: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """QA P3 pin: a busy fixture answering /health with the
+        instance-id header is attributed by name through the REAL
+        identify_http_holder + REAL TCP connect (no seams)."""
+        from vesma.service import instance as instance_mod
+        from vesma.service import instance_registry as reg
+
+        port, holder_id = busy_instance
+        claim(_claim(instance_id="victim1", ports=(port,)))
+        conflicts = find_conflicts([port], scope="user")
+        assert len(conflicts) == 1
+        assert conflicts[0].live_holder_id == holder_id  # the holder is NAMED
+        assert conflicts[0].listening_ports == (port,)
+        # the same attribution the installer refusal surfaces — the
+        # judge calls find_conflicts through the module globals, so the
+        # suite-wide stub is re-armed with the REAL one here
+        monkeypatch.setattr(reg, "find_conflicts", no_claim_judge_probes)
+        refusals, _problems = judge_install_ports([port], scope="user")
+        assert any(holder_id in line for line in refusals)
+        assert instance_mod.identify_http_holder("127.0.0.1", port) == holder_id
+
+    def test_mirror_privilege_system_judge_never_touches_user_bytes(
+        self,
+        _hermetic_system_registry: Path,
+        no_claim_judge_probes: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """QA mirror-privilege pin: a SYSTEM-scope judge running against
+        a silent USER claim sanitizes NOTHING — the user registry's
+        bytes stay byte-identical across the privilege boundary."""
+        from vesma.service import instance_registry as reg
+
+        monkeypatch.setattr(reg, "find_conflicts", no_claim_judge_probes)
+        claim(_claim(instance_id="userrow1", ports=(8787,)))
+        user_file = registry_path()
+        before = user_file.read_bytes()
+        _listen(monkeypatch, set())
+        conflicts = reg.find_conflicts([8787], scope="system")
+        assert len(conflicts) == 1
+        assert conflicts[0].live_holder_id is None
+        assert user_file.read_bytes() == before  # byte-identical
+        state = load_claims()
+        assert [row.instance_id for row in state.claims] == ["userrow1"]  # not stale-marked
+
+
+INSTANCE_HEADER_LAZY = "X-Vesma-Instance-Id"

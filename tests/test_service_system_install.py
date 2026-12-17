@@ -1455,3 +1455,42 @@ class TestSystemBinaryMaterialization:
     def test_verb_refuses_the_real_prefix_without_root(self) -> None:
         with pytest.raises(SystemInstallError, match="sudo vesma install"):
             si.install_system_binary("mesh-node", Path("/dev/null"))
+
+
+# ── ADR-0058 fix-13: the TOCTOU re-check pin (pure-stamp flip) ────────
+
+
+class TestPureStampToctouRecheck:
+    """The two-phase uninstall re-checks the pure-stamp verdict on the
+    FRESH bytes immediately before the unlink (symmetric to the adopt
+    sha re-check): a verdict that flips between validate and mutate is
+    operator data that appeared mid-run — loud refusal, NOTHING touched."""
+
+    def test_verdict_flip_between_phases_refuses_loud(
+        self, sim: Path, seams: Seam, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = sim / "etc/vesma/config.yaml"
+        install_system()
+        assert config.is_file()
+        state_before = (sim / "var/lib/vesma/install-state.yaml").read_bytes()
+
+        # phase 1 sees a pure stamp (the real verdict)...
+        real = si.port_inventory.is_pure_port_stamp
+        assert real(config) is True
+
+        flip = {"n": 0}
+
+        def _flip_after_first_use(path: Path) -> bool:
+            """Pure on the FIRST (validate) call, foreign on the SECOND
+            (the pre-unlink re-check) — the injected mid-run flip."""
+            flip["n"] += 1
+            return real(path) if flip["n"] <= 1 else False
+
+        monkeypatch.setattr(si.port_inventory, "is_pure_port_stamp", _flip_after_first_use)
+        with pytest.raises(SystemInstallError) as excinfo:
+            uninstall_system()
+        message = str(excinfo.value)
+        assert "changed between validation and removal" in message
+        # NOTHING was removed: the conffile and the recorded tree survive
+        assert config.is_file()
+        assert (sim / "var/lib/vesma/install-state.yaml").read_bytes() == state_before
