@@ -85,6 +85,7 @@ class _GateUpstreamState:
         self.requests: list[_SeenRequest] = []
         self.script: list[_Action] = []
         self.default = _Action()
+        self.probe_connection_close = False  # answer gate probes with Connection: close
         self.lock = threading.Lock()
 
 
@@ -102,6 +103,10 @@ class _GateUpstreamHandler(BaseHTTPRequestHandler):
         # the real core names its instance on EVERY response (api middleware)
         if state.instance_id is not None:
             self.send_header(INSTANCE_HEADER, state.instance_id)
+        if state.probe_connection_close and self.path.split("?", 1)[0] == PIN_PROBE_PATH:
+            # the round-4 scenario: a well-meaning close-happy upstream
+            # answers the probe with the VALID id but tears the connection
+            self.send_header("Connection", "close")
         self.send_header("Content-Length", str(len(action.body)))
         self.end_headers()
         self.wfile.write(action.body)
@@ -551,6 +556,41 @@ def test_gate_stalled_holder_dies_within_probe_budget(tmp_path: Path) -> None:
     # the probe honored its budget instead of wedging forever (lower bound
     # kept loose against wall-clock scheduling flakes, as in the startup leg)
     assert PIN_PROBE_TIMEOUT_S - 2.0 <= elapsed < 15
+
+
+def test_probe_connection_close_dies_before_the_credentialed_request(
+    tmp_path: Path,
+) -> None:
+    """Security F-1 residual (cascade round 3, pinned round 4): a probe
+    answer may carry the VALID instance id AND ``Connection: close`` —
+    http.client then closes the verified socket, and the credentialed
+    request would auto-open an UNGATED one. The gate must die (exit 2)
+    BEFORE the credential moves: the upstream records the probe and NO
+    credentialed POST — the token never reaches a socket whose peer was
+    not identity-verified on THAT socket."""
+    token, secret = _cred_files(tmp_path)
+    upstream = _GateUpstream()
+    upstream.state.probe_connection_close = True
+    proc, listen_port = _launch_ready(
+        upstream.state.port, token, secret, "--expected-instance-id", INSTANCE_A
+    )
+    try:
+        with pytest.raises((OSError, http.client.HTTPException)):
+            _post(listen_port, "/mcp", AUTH)
+        rc, stderr = _wait_death(proc)
+    finally:
+        upstream.stop()
+    assert rc == 2, stderr
+    assert "identity probe failed mid-flight" in stderr
+    assert "Connection: close" in stderr  # the honest, distinct reason
+    assert "exiting for unit respawn" in stderr
+    assert "ADR-0058" in stderr  # the operator hint
+    assert TOKEN_A.decode() not in stderr  # reason-free diagnosis
+    assert SECRET.decode() not in stderr
+    # the credential never traveled: probes only, zero proxied requests
+    seen = [(r.method, r.path) for r in upstream.state.requests]
+    assert ("GET", PIN_PROBE_PATH) in seen  # the gate probe ran…
+    assert all(path != "/mcp" for _method, path in seen), seen  # …and died first
 
 
 # ── opt-out: no mid-flight gate exists ────────────────────────────────────

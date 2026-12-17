@@ -208,6 +208,19 @@ class TestPreflightInventory:
     def test_port_zero_never_probed(self, real_probe: Any) -> None:
         real_probe((_surface("api", 0),))
 
+    def test_unknown_confirm_scope_raises_before_any_probe(
+        self, real_probe: Any, occupied_port: tuple[int, socket.socket]
+    ) -> None:
+        """Quality QF-2 (cascade round 3, pinned round 4): the pinned
+        corroboration gate accepts only ``confirm_scope=None|"system"``
+        — a typo'd scope raises ValueError naming the bad value BEFORE
+        any probe runs (an occupied port here must surface the ValueError,
+        never the busy-port refusal: the gate was never armed)."""
+        port, listener = occupied_port
+        with pytest.raises(ValueError, match="unknown confirm_scope"):
+            real_probe((_surface("api", port),), confirm_scope="user")
+        listener.close()
+
 
 # ── the stamp ─────────────────────────────────────────────────────────
 
