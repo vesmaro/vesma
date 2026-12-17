@@ -414,6 +414,13 @@ CLAIMS_KEY = "claims"
 #: :class:`InstanceClaim` contract surface stays fixed).
 STALE_KEY = "stale"
 
+#: The maximum number of ports one claim row may carry (fix wave,
+#: ADR-0058 §3 probe budget): more than this makes the row UNPARSABLE
+#: (strict claims discipline — a bloated row is either corrupt or
+#: hostile, and the judge must not dial 500 endpoints for it). The
+#: inventory the installer stamps is 3 ports; 16 is the generous ceiling.
+MAX_CLAIM_PORTS = 16
+
 #: The privilege scopes a claim can live in. ``user`` → the user
 #: registry (:func:`user_registry_path`); ``system`` → the system
 #: registry (:func:`system_registry_path`).
@@ -579,6 +586,7 @@ def _claim_from_json(raw: object) -> InstanceClaim | None:
         or not isinstance(scope, str)
         or scope not in CLAIM_SCOPES
         or not isinstance(ports_raw, list)
+        or len(ports_raw) > MAX_CLAIM_PORTS  # the probe-budget ceiling (fix wave)
     ):
         return None
     ports: list[int] = []
@@ -1014,6 +1022,7 @@ def _write_doc(
 __all__ = [
     "CLAIMS_KEY",
     "CLAIM_SCOPES",
+    "MAX_CLAIM_PORTS",
     "PROBE_HOST",
     "REGISTRY_VERSION",
     "STALE_KEY",
