@@ -38,7 +38,11 @@ from typing import Any
 from vesma.service import fhs, layout, unitgen
 from vesma.service.install import engine_venv, parse_pin_line, read_lock
 from vesma.service.instance import DEFAULT_INSTANCE_ID, InstanceIdError, read_persisted_instance_id
-from vesma.service.instance_registry import RegistryState, load_registry
+from vesma.service.instance_registry import (
+    RegistryState,
+    from_json_mapping,
+    load_registry,
+)
 from vesma.service.manifest import CONFFILE_NEW_SUFFIX, ComponentManifest, load_installation
 from vesma.service.system_install import (
     REVISION_ROLES,
@@ -3365,6 +3369,36 @@ def _default_user_unit_dir() -> Path:
 # ── DR-30: instance-id duplicates across discoverable homes ───────────
 
 
+def _dr30_merged_reader() -> RegistryState:
+    """Both scope registries merged (ADR-0058 §3, fix wave: a system row
+    lives in the SYSTEM registry file — a single-file reader would go
+    blind on it). Tolerant and advisory: a missing system file is normal,
+    an unreadable one degrades to the problem line, never a crash.
+
+    The system path resolves through the SOURCE MODULE at call time (not
+    a by-value import): monkeypatching ``instance_registry.system_registry_path``
+    must reach this reader (the doctor suite's hermetic seam)."""
+    from vesma.service import instance_registry as _ir
+
+    user = load_registry()
+    entries = list(user.entries)
+    problem = user.problem
+    try:
+        raw = json.loads(_ir.system_registry_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raw = None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = None
+        note = f"system instance registry unreadable ({type(exc).__name__})"
+        problem = f"{problem}; {note}" if problem else note
+    if isinstance(raw, dict) and isinstance(raw.get("instances"), list):
+        for row in raw["instances"]:
+            entry = from_json_mapping(row)
+            if entry is not None:
+                entries.append(entry)
+    return RegistryState(entries=tuple(entries), problem=problem)
+
+
 def _dr30(
     *,
     registry_reader: Callable[[], RegistryState] | None = None,
@@ -3390,7 +3424,7 @@ def _dr30(
     claims: dict[str, set[str]] = {}
     notes: list[str] = []
 
-    reader = registry_reader if registry_reader is not None else load_registry
+    reader = registry_reader if registry_reader is not None else _dr30_merged_reader
     try:
         state = reader()
     except Exception as exc:  # advisory source — a failure is a note
