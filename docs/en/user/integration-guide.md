@@ -197,12 +197,42 @@ both are deployed, the memory store is the same, so nothing conflicts.
 > these targets — `setup`/`update` skip the flat skill copies and remove
 > previously stamped ones (stamped-only; your own files stay untouched),
 > and `verify` reports the surface as carrier-owned. Uninstall still
-> removes stamped flat copies.
+> removes stamped flat copies. Since 6.23.3 this covers BOTH carrier
+> faces: the zcode harness cache carrier AND the VS Code agent-plugins
+> carrier — `~/.agents/skills/` is compat-read by both, so a live carrier
+> of either face retires the flat layer. MCP registration and the
+> per-channel agent tool naming stay keyed on the zcode carrier only.
 
 The `agents` target works for **any harness** that reads the AGENTS.md
 standard locations (ZCode, Claude Code, Codex, Cursor, …) — one install,
 every tool. The MCP merge is additive: existing servers, plugins, and a
 user-tuned `env` on the `vesma` entry are never overwritten.
+
+### Repairing a duplicate skills panel (--prune-duplicates)
+
+A machine that ran an older installer may still carry the flat
+`~/.agents/skills/vesma-*` copies beside a live plugin carrier — a
+harness with the hub plugin installed reads BOTH sources and shows every
+skill twice. The repair is one command:
+
+```bash
+vesma integration setup --prune-duplicates
+```
+
+This is a **prune-only run**: no deploy, no MCP registration, no agent
+wiring. Every stamped `vesma-*` duplicate in `~/.agents/skills/` is
+**moved** (never deleted) into a timestamped backup directory:
+
+```text
+~/.local/share/vesma/backups/skills-prune-<UTC timestamp>/
+```
+
+The report prints every moved path and its destination. Anything not
+carrying a vesma stamp — your own skills, notes, unstamped `vesma-*`
+directories — stays untouched. A re-run with nothing left to prune is a
+safe no-op (no backup directory is even created), and `--dry-run`
+previews the moves without touching anything. Restoring is a manual move
+back from the backup directory.
 
 ### Native harness targets: Cursor, Claude Code, Codex, Windsurf
 
