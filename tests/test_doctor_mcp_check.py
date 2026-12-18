@@ -210,6 +210,10 @@ def test_vscode_editor_surface_is_seen(fake_home: Path, keygen: str) -> None:
             "NO `vesma integration` command reaches it while generic-copilot "
             "is undetected"
         ) in result.detail
+        # Phase 2 honesty: the healer NEVER removes MCP records (contract
+        # §5) — the note must say so instead of promising the heal.
+        assert "config files are forbidden to the healer" in result.detail
+        assert "Phase 2 heal" not in result.detail
         assert "run `vesma integration update` to remove" not in result.detail
         assert f"{editor_label}: vesma key" not in result.detail
         assert "not registered in any known harness" in result.detail
@@ -328,6 +332,9 @@ def test_registered_surfaces_produce_no_false_nag(fake_home: Path) -> None:
         "NO `vesma integration` command reaches it while generic-copilot "
         "is undetected"
     ) in result.detail
+    # Phase 2 honesty: the healer NEVER removes MCP records (contract §5).
+    assert "config files are forbidden to the healer" in result.detail
+    assert "Phase 2 heal" not in result.detail
     assert "copilot (harness): vesma key" in result.detail
 
 

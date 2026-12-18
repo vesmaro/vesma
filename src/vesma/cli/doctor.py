@@ -579,8 +579,11 @@ def _check_mcp_server() -> CheckResult:
                     "vscode-editor: stale vesma entry — single-carrier since 6.x; "
                     "NO `vesma integration` command reaches it while generic-copilot "
                     "is undetected (detect path ~/.config/Code/User/prompts missing) — "
-                    "removal lands with the Phase 2 heal; the surface is "
-                    "upstream-deprecated (editor removal announced Feb 2027)"
+                    "and `vesma doctor heal` does NOT remove MCP records either (config "
+                    "files are forbidden to the healer, HIM contract §5); the entry "
+                    "lives until upstream removal (editor removal announced Feb 2027) "
+                    "or manual removal — `vesma integration update --target "
+                    "generic-copilot` removes it once the target is detected"
                 )
         if seen is not None and _legacy_mcp_key_present(vscode_cfg, "vscode"):
             notes.append(

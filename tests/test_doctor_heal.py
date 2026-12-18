@@ -586,20 +586,77 @@ class TestTtl:
 
 
 def _patch_vendored_matrix(monkeypatch: pytest.MonkeyPatch, pack: Path) -> None:
-    """Point the CLI's vendored-matrix resolution at the fixture pack.
+    """Point the CLI's vendored-matrix resolution at the fixture pack AND
+    seal the MCP smoke probe behind the injectable seam.
 
     ``doctor heal`` builds its Healer against the vendored copy (resolve
     ladder, no CLI override — the matrix is release-pinned); tests patch
-    the same ``resolve_him_matrix`` seam the HIM-surface tests use.
+    the same ``resolve_him_matrix`` seam the HIM-surface tests use. The
+    probe patch is NOT cosmetic: ``--apply`` runs the composite verifier,
+    whose default leg-2 spawns a real ``vesma mcp-server`` subprocess —
+    a real server must NEVER spawn under tests (hermeticity discipline),
+    and its startup timing made the suite order-dependent (flake 2026-12-18).
     """
     monkeypatch.setattr(
         "vesma.cli.healer.him_reader.resolve_him_matrix",
         lambda pack_root=None: pack / "him.json",
     )
+    monkeypatch.setattr(
+        "vesma.cli.healer.probe_mcp_server",
+        lambda vesma_bin=None, timeout_s=15: McpProbeResult(
+            True, 3, "initialize ok, tools/list = 3 tool(s) (seam)"
+        ),
+    )
 
 
 class TestCli:
     """`vesma doctor heal`: dry-run DEFAULT, --apply executes, honest exits."""
+
+    def test_doctor_fix_never_heals_and_never_backs_up(
+        self, heal_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Zero hidden fix↔healer coupling: with heal candidates sitting on
+        the skills surfaces (and orphan rows in the pre-fix WARN detail),
+        `doctor fix` runs only its OWN legs — the deploy-map orphan gets
+        cleared by `update`, no backup directory and no heal journal ever
+        appears, and the skills surfaces themselves are left as they were.
+
+        NOTE: no STAMPED duplicate sits in ``~/.agents/skills`` here on
+        purpose — fix's ``update`` leg carries the ratified 6.23.3 carrier
+        sweep, which deletes stamped flat copies IN PLACE (unbacked;
+        that pre-existing demolish semantics is exactly the defect class
+        the healer repairs recoverably). The boundary under pin: fix
+        never RELOCATES anything into the healer's backups, foreign and
+        retired-surface content survives byte-identical.
+        """
+        home, _pack = heal_env
+        monkeypatch.setattr(Path, "home", lambda: home)
+        monkeypatch.setattr(
+            "vesma.cli.agent_wiring.DEFAULT_AGENTS_DIR", home / ".copilot" / "agents"
+        )
+        _install_vscode_carrier(home)
+        keeper = _seed_flat_skill(home, ".agents/skills/keeper/note.md", "user's own\n")
+        copilot_legacy = _seed_stamped(home, ".copilot/skills/vesma-legacy/SKILL.md")
+        keeper_before = keeper.read_text(encoding="utf-8")
+        copilot_before = copilot_legacy.read_text(encoding="utf-8")
+        ghost = home / ".copilot" / "instructions" / "vesma-ghost.md"
+        ghost.parent.mkdir(parents=True)
+        ghost.write_text(stamp_content("# ghost doc\n", "6.0.0"), encoding="utf-8")
+
+        result = runner.invoke(app, ["doctor", "fix"])
+
+        assert "Traceback" not in result.output
+        assert not (home / ".local" / "share" / "vesma" / "backups").exists(), (
+            "fix never creates the healer's backup root"
+        )
+        assert not (home / ".local" / "share" / "vesma" / "backups" / "heal-journal.jsonl").exists()
+        assert keeper.read_text(encoding="utf-8") == keeper_before, (
+            "the skills surface content is never moved/edited by fix"
+        )
+        assert copilot_legacy.read_text(encoding="utf-8") == copilot_before, (
+            "the retired surface is never touched by fix"
+        )
+        assert not ghost.exists(), "fix's own orphan leg still works (deploy-map scope)"
 
     def test_help_names_dry_run_default(self) -> None:
         result = runner.invoke(app, ["doctor", "heal", "--help"])
