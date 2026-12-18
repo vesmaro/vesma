@@ -31,10 +31,12 @@ targets:
       - path: "~/.copilot/skills"
     deploy:
       instructions: "~/.copilot/instructions/"
-      skills: "~/.copilot/skills/"
-      # Canon JSON Schemas (kind: schemas) — byte-identical copies plus a
-      # stamped sidecar manifest (vesma-schemas.manifest.json); consumers
-      # like the vesma-eyes Go validator read them straight from here.
+      # Skills deploy RETIRED here (amendment A2, archcom 2026-12-18 — the
+      # triple-surface closure): the plugin carrier (the vscode / copilot-store
+      # faces) owns the skills layer; existing stamped copies in
+      # ~/.copilot/skills are relocated by `vesma doctor heal --apply`
+      # (recoverable backups, mv-only). MCP config and instructions/schemas
+      # stay (MCP single-carrier unaffected).
       schemas: "~/.copilot/schemas/"
     format: copy
     precedence: overlay+mirror

@@ -524,6 +524,23 @@ def setup_cmd(
         )
         raise typer.Exit(1)
     if prune_duplicates:
+        # Honest flag accounting (P3-review tail): prune-only mode skips
+        # deploy/MCP/wiring entirely — an explicitly passed deploy-related
+        # flag is a silent no-op no longer, it gets one warning line.
+        ignored = [
+            flag
+            for flag, given in (
+                ("--no-mcp", no_mcp),
+                ("--wire-agents", wire_agents),
+                ("--precise", precise),
+            )
+            if given
+        ]
+        if ignored:
+            console.print(
+                f"[yellow]⚠ {' '.join(ignored)} ignored in prune-only mode "
+                "(no deploy, no MCP registration, no wiring happens).[/yellow]"
+            )
         _run_skill_prune(home=home, dry_run=dry_run)
         return
 

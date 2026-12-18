@@ -335,8 +335,10 @@ ZCODE_CARRIER_SKILLS_NOTE = (
 #: plugin surface makes the flat CLI copies the visible duplicate layer
 #: the owner demolished. The zcode target's own skills dir is read only
 #: by the zcode harness (the zcode-carrier gate already covers it), and
-#: the copilot target keeps its native ``~/.copilot/skills`` story (the
-#: vscode carrier gate there is MCP-only). CLI-only machines — no
+#: the copilot target no longer deploys skills at all (amendment A2, the
+#: Phase 2 triple-surface retire — the carrier owns
+#: ``~/.copilot/skills``, stamped leftovers heal via ``vesma doctor
+#: heal``). CLI-only machines — no
 #: carrier of either face — keep the flat-copy behavior unchanged.
 AGENTS_COMPAT_SKILLS_TARGETS = frozenset({"agents"})
 
@@ -1891,12 +1893,23 @@ class IntegrationManager:
         ours when ANY file inside it does (the nested ``<name>/SKILL.md``
         layout). Content is read with ``errors="replace"`` — an undecodable
         payload simply never matches the stamp, never crashes the scan.
+
+        Symlink guard (P3-review tail, security-class for the Phase 2
+        healer): the directory scan never descends THROUGH a symlinked
+        subdirectory — a ``vesma-x/link -> elsewhere`` pointing at stamped
+        content outside the entry must not make the entry "provably ours".
+        ``rglob`` follows directory symlinks on Python 3.12, so symlinked
+        children are filtered before the stamp read; the entry's own
+        top-level symlinked FILES still count (their payload is the link
+        target's content — a stamp there IS a stamp inside the entry).
         """
         if entry.is_file():
             content = entry.read_text(encoding="utf-8", errors="replace")
             return read_stamp(content) is not None
         if entry.is_dir():
             for path in entry.rglob("*"):
+                if path.is_symlink() and not path.is_file():
+                    continue  # symlinked DIRECTORY: never descend
                 if not path.is_file():
                     continue
                 if read_stamp(path.read_text(encoding="utf-8", errors="replace")) is not None:
