@@ -782,8 +782,12 @@ class DeployStatus(StrEnum):
 #: Sentinel ``source`` for verify results that refer to a stamped (ours)
 #: file no longer part of the shipped pack — the ORPHAN class doctor's HIM
 #: section classifies separately from in-pack staleness: ``integration
-#: update`` will NOT remove an orphan, so its prescription must never say
-#: «run update» (archcom 2026-12-18, HIM Phase 0).
+#: update`` REMOVES orphans for the detected targets it processes (verify
+#: and the orphan-removal leg scan the same destinations; the leg has been
+#: present since the v6.23.1 tree, live-verified 2026-12-18), so the
+#: prescription names update with its scope; surfaces of UNDETECTED
+#: targets stay unreachable by update until the Phase 2 heal
+#: (archcom 2026-12-18, HIM Phase 0).
 NOT_IN_PACK_SOURCE = Path("<not-in-pack>")
 
 
