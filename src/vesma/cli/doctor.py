@@ -861,8 +861,9 @@ def _check_him_surfaces(
       orphans for the detected targets it processes (verify and orphan
       removal scan the same destinations; live-verified 2026-12-18), so
       the wording names that command and its scope instead of a blanket
-      «update will not touch it» (which stopped being true when the
-      6.23.3 retire wave taught ``update`` the orphan-removal leg);
+      «update will not touch it» (which stopped being true when
+      ``update`` learned the orphan-removal leg — present since the
+      v6.23.1 tree, tag-verified 2026-12-18);
       surfaces of UNDETECTED targets stay unreachable by update — that
       removal class lands with the Phase 2 heal (mv into timestamped
       backups, TTL 14 days purged only by explicit healer/audit
