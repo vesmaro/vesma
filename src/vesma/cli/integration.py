@@ -1898,13 +1898,19 @@ class IntegrationManager:
         round 2026-12-18): the scan never descends THROUGH a symlink —
         neither a symlinked SUBDIRECTORY (``vesma-x/link -> elsewhere``
         pointing at stamped content outside the entry) nor an ENTRY that
-        is itself a symlink to a directory with a stamped payload (the
-        first branch reads through the link into foreign content; the
-        entry is never provably ours then). ``rglob`` follows directory
-        symlinks on Python 3.12, so symlinked children are filtered
-        before the stamp read; the entry's own top-level symlinked FILES
-        still count (their payload is the link target's content — a
-        stamp there IS a stamp inside the entry).
+        is itself a symlink to a directory with a stamped payload
+        (without the entry-level guard the ``is_dir()`` branch below
+        would read through the link into foreign content; the entry is
+        never provably ours then). Whether ``rglob`` follows directory
+        symlinks is interpreter-dependent (empirically it does NOT on
+        3.12/3.13-era CPython; the 3.13+ ``recurse_symlinks`` API makes
+        it a knob), so the child filter below stays ALWAYS-ON as
+        insurance: a no-op on interpreters that never follow, a hard
+        stop on any interpreter whose ``**`` starts following. The
+        entry's own top-level symlinked FILES still count — the
+        ``is_file()`` branch reads through a file symlink by design
+        (its payload is the link target's content — a stamp there IS a
+        stamp inside the entry).
         """
         if entry.is_symlink() and not entry.is_file():
             return False  # entry-level dir-symlink: never provably ours

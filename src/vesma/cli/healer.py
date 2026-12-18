@@ -172,12 +172,18 @@ def _tree_checksum(root: Path) -> str:
     """sha256 over a canonical manifest of the moved tree (journal proof).
 
     Sorted relative paths + per-file sha256 (payload bytes). Symlinked
-    DIRECTORIES are excluded entirely (P3-review symlink guard — their
-    contents are foreign and must not contribute); symlinked files and
-    unreadable files contribute a name-marker line instead of payload
-    bytes (the tree is checksummed as listed, deterministically across
-    runs — the checksum proves what was moved, byte-for-byte for
-    payloads).
+    DIRECTORIES are excluded on the current interpreters (empirically
+    ``rglob`` does not follow them on 3.12/3.13-era CPython; on an
+    interpreter whose ``**`` DOES follow — 3.11-style behaviour is the
+    historical case — their content would enter the digest too). That
+    divergence is honest, not a security hole, BY CONSTRUCTION: the
+    checksum is only ever compared against a fresh checksum of the SAME
+    tree (plan-time proof vs manifest/rollback re-reads — both sides
+    hash one body by whatever listing the running interpreter produces),
+    never against a foreign constant. Symlinked files and unreadable
+    files contribute a name-marker line instead of payload bytes (the
+    tree is checksummed as listed, deterministically across runs — the
+    checksum proves what was moved, byte-for-byte for payloads).
     """
     digest = hashlib.sha256()
     for path in sorted(p for p in root.rglob("*") if not p.is_symlink() or p.is_file()):
