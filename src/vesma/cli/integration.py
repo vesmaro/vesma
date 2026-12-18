@@ -590,6 +590,12 @@ CARRIER_DETECTORS: tuple[tuple[str, Callable[[Path], PluginCarrier | None]], ...
     ("copilot-store", find_copilot_store_carrier),
 )
 
+#: Every carrier face at once — the owning set for surfaces a hub plugin
+#: face serves regardless of which store it came from (the ``agents``
+#: compat layer is compat-read by every carrier-bearing harness face;
+#: the copilot harness's MCP skip fires on any face's carrier).
+ALL_CARRIER_FACES: frozenset[str] = frozenset(face for face, _ in CARRIER_DETECTORS)
+
 
 def discover_carriers(primary: Path | None = None) -> list[CarrierSighting]:
     """Run every carrier detector across every known home (read-only).
@@ -600,7 +606,9 @@ def discover_carriers(primary: Path | None = None) -> list[CarrierSighting]:
     class are machine-level, matching the ratified machine-level carrier
     gates (dual-surface retire, 6.23.3). Deterministic order: homes in
     :func:`known_homes` order, detectors in :data:`CARRIER_DETECTORS`
-    order.
+    order. TOCTOU (accepted residual, review 2026-12-18): the sighting
+    is a point-in-time probe — a carrier installed between the probe and
+    a write yields one flat duplicate that the next run's sweep removes.
     """
     sightings: list[CarrierSighting] = []
     for home in known_homes(primary):
@@ -1706,19 +1714,22 @@ class IntegrationManager:
                 # A1 redirect-refresh (Phase 1, 6.23.4): the skip is now
                 # the three-valued validator's SKIP_FRESH or
                 # REDIRECT_OWNER verdict — «не писать дубль ≠ не
-                # обновлять». A carrier OLDER than this release (or of
-                # unreadable freshness) redirects the refresh to the
-                # owning channel: a CarrierRedirect row rides the result
-                # and the CLI layer turns it into the live-gate report
-                # (exit 3). Nothing is ever auto-executed here.
-                sighting = self._freshest_carrier()
-                verdict = carrier_surface_verdict(
-                    sighting.carrier if sighting is not None else None, self.version
+                # обновлять». The verdict runs over the OWNING faces
+                # (review F2): the zcode surface is owned by the
+                # zcode-cache face, the agents COMPAT layer by every hub
+                # face — one stale/unknown owning face redirects, and the
+                # report gets a row PER redirecting face. Nothing is ever
+                # auto-executed here.
+                owning_faces = (
+                    ALL_CARRIER_FACES
+                    if target.name in AGENTS_COMPAT_SKILLS_TARGETS
+                    else frozenset({"zcode-cache"})
                 )
+                _, redirect_sightings = self._carrier_state_for_faces(owning_faces)
                 result.files.extend(
                     self._skip_carrier_skills(target, files, dest_dir, dry_run=dry_run)
                 )
-                if verdict is CarrierVerdict.REDIRECT_OWNER and sighting is not None:
+                for sighting in redirect_sightings:
                     result.redirects.append(self._carrier_redirect(target.name, "skills", sighting))
                 continue
 
@@ -1755,15 +1766,33 @@ class IntegrationManager:
             s.face == "zcode-cache" for s in discover_carriers(self.home)
         )
 
-    def _freshest_carrier(self) -> CarrierSighting | None:
-        """The freshest carrier sighting across every known home (A1).
+    def _carrier_state_for_faces(
+        self, faces: frozenset[str]
+    ) -> tuple[CarrierVerdict, list[CarrierSighting]]:
+        """Three-valued verdict over the OWNING carrier faces (review F2).
 
-        Machine-level freshness source for the three-valued validator:
-        the highest carrier version wins; ``None`` when no detector fires
-        on this machine (the served home plus its distrobox siblings plus
-        configured extras — :func:`discover_carriers`).
+        Mixed-face fleet honesty: the verdict runs per OWNING face — a
+        fresh sibling face must never hide a stale owning face behind a
+        machine-wide freshest (that was a false-clean skip with NO
+        redirect row). REDIRECT wins over SKIP: any stale/unknown owning
+        face redirects, and the returned sightings name EVERY such face
+        (one redirect row each, bounded by the detector count). Empty
+        face set or no owning sighting →
+        :attr:`CarrierVerdict.DEPLOY_SELF`. The verdict mechanics are
+        reused (:func:`carrier_surface_verdict`) — this is face-scoping
+        at the call site, not a redesign.
         """
-        return freshest_sighting(discover_carriers(self.home))
+        owning = [s for s in discover_carriers(self.home) if s.face in faces]
+        if not owning:
+            return CarrierVerdict.DEPLOY_SELF, []
+        states = [carrier_surface_verdict(s.carrier, self.version) for s in owning]
+        if any(state is CarrierVerdict.REDIRECT_OWNER for state in states):
+            return CarrierVerdict.REDIRECT_OWNER, [
+                s
+                for s, state in zip(owning, states, strict=True)
+                if state is CarrierVerdict.REDIRECT_OWNER
+            ]
+        return CarrierVerdict.SKIP_FRESH, []
 
     def _carrier_owns_skills(self, target: Target) -> bool:
         """True when a live vesma plugin carrier owns this target's skills surface.
@@ -1803,6 +1832,11 @@ class IntegrationManager:
         self-update re-deploy minted the flat layer back beside the live
         carrier on 2026-12-14). Files without the stamp are never ours and
         stay untouched — the same discipline as :meth:`_remove_orphans`.
+
+        TOCTOU note (accepted residual, review 2026-12-18): a carrier
+        installed between the probe and the write re-opens a flat
+        duplicate for one run — the next run's probe sees it and the
+        sweep removes it (stamped-only); no lock is taken by design.
         """
         results: list[FileResult] = []
         for src in files:
@@ -3526,15 +3560,20 @@ class IntegrationManager:
             result.mcp_note = note
             if note in (PLUGIN_CARRIER_MCP_NOTE, ZCODE_CARRIER_MCP_NOTE):
                 # Carrier-owned MCP surface (single-carrier skip). A1
-                # redirect-refresh: when the owning carrier is stale the
-                # skip is NOT silently fresh — a redirect row rides the
-                # result so the CLI layer gates with the owning-channel
-                # command (never auto-executed in Phase 1).
-                sighting = self._freshest_carrier()
-                verdict = carrier_surface_verdict(
-                    sighting.carrier if sighting is not None else None, self.version
+                # redirect-refresh: when an OWNING face is stale the skip
+                # is NOT silently fresh (review F2) — the zcode-family
+                # MCP surface is owned by the zcode-cache face, the
+                # copilot harness skip fires on any hub face — a
+                # redirect row rides the result per redirecting face so
+                # the CLI layer gates with the owning-channel command
+                # (never auto-executed in Phase 1).
+                owning_faces = (
+                    frozenset({"zcode-cache"})
+                    if note == ZCODE_CARRIER_MCP_NOTE
+                    else ALL_CARRIER_FACES
                 )
-                if verdict is CarrierVerdict.REDIRECT_OWNER and sighting is not None:
+                _, redirect_sightings = self._carrier_state_for_faces(owning_faces)
+                for sighting in redirect_sightings:
                     result.redirects.append(self._carrier_redirect(target_name, "mcp", sighting))
 
         # Single-carrier self-heal: a disabled target cleans the stale vesma

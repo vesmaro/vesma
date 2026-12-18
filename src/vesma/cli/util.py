@@ -37,6 +37,7 @@ from vesma.cli.integration import (
     DeployStatus,
     IntegrationManager,
     VerifyResult,
+    freshness_against,
     load_targets,
 )
 
@@ -367,23 +368,31 @@ def _report_carrier_redirects(results: list[DeployResult]) -> bool:
     """Print the A1 redirect-refresh report. True when any redirect exists.
 
     A1 redirect-refresh (6.23.4, Phase 1): a carrier-owned surface whose
-    owning carrier is OLDER than this release is never silently skipped —
-    the refresh belongs to the OWNING channel. This gate REPORTS the
-    exact command per redirect row and the caller exits 3 (loud,
-    non-auto-executing; auto-execution is a Phase 2 decision).
+    owning carrier needs a refresh is never silently skipped — the
+    refresh belongs to the OWNING channel. This gate REPORTS the exact
+    command per redirect row and the caller exits 3 (loud,
+    non-auto-executing; auto-execution is a Phase 2 decision). Row
+    freshness is per-row honest (review F1): a proven-stale carrier
+    reads «older than this release», an unknown-freshness one
+    (unreadable manifest or cross-scheme version line —
+    ``freshness_against``) reads «freshness unknown» — the header stays
+    neutral because the report never knows which rows it holds until it
+    renders them.
     """
     redirects = [row for result in results for row in result.redirects]
     if not redirects:
         return False
     console.print(
-        f"\n[red]⚠ {len(redirects)} carrier-owned surface(s) older than this release "
-        "— the refresh belongs to the owning channel (A1 redirect, NOT auto-executed):[/red]"
+        f"\n[red]⚠ {len(redirects)} carrier-owned surface(s) need a refresh through "
+        "their owning channel (A1 redirect, NOT auto-executed):[/red]"
     )
     for row in redirects:
         version = row.carrier_version or "unknown"
+        state = freshness_against(row.carrier_version, __version__)
+        freshness = "older than this release" if state == "stale" else "freshness unknown"
         console.print(
             f"  • {row.target}/{row.kind} — carrier v{version} "
-            f"(face {row.face}) in {row.carrier_home}"
+            f"({freshness}; face {row.face}) in {row.carrier_home}"
         )
         console.print(f"    [bold]refresh: {row.command}[/bold]")
     console.print(

@@ -38,7 +38,7 @@ from vesma.cli.main import app
 
 runner = CliRunner()
 
-STALE = "0.1.0"  # always older than any release under test
+STALE = "5.9.9"  # a same-line (CLI 6.x-era) stale version — never cross-scheme
 FRESH = "9999.0.0"  # always newer
 
 
@@ -309,6 +309,27 @@ class TestDeployLeg:
         assert not result.redirects
         assert not (home / ".zcode" / "skills").exists()
 
+    def test_mixed_fleet_stale_owning_face_redirects(
+        self, host_env: tuple[IntegrationManager, Path]
+    ) -> None:
+        """A fresh sibling face must not hide a stale owning face (F2).
+
+        The zcode surface is owned by the zcode-cache face ONLY: with a
+        stale zcode-cache carrier AND a fresh vscode-face carrier in the
+        sibling home, the machine-wide freshest read fresh (the
+        false-clean this pin kills — skip_fresh with NO redirect row);
+        the per-owning-face verdict redirects and the row names the
+        zcode-cache face.
+        """
+        mgr, home = host_env
+        self._sibling_zcode_carrier(home, STALE)
+        vscode = _sibling_home(home) / ".vscode" / "agent-plugins" / "vesma"
+        _write_manifest(vscode, FRESH)
+        result = mgr.deploy("zcode")
+        assert result.redirects, "stale owning face must redirect despite a fresh sibling"
+        assert [row.face for row in result.redirects] == ["zcode-cache"]
+        assert result.redirects[0].command == "plugin-sync install"
+
     def test_no_carrier_deploys_flat(self, host_env: tuple[IntegrationManager, Path]) -> None:
         mgr, home = host_env
         result = mgr.deploy("zcode")
@@ -335,6 +356,15 @@ class TestDeployLeg:
 
 
 class TestLiveGate:
+    @staticmethod
+    def _flat(result: object) -> str:
+        """Console output with line wraps normalized to single spaces.
+
+        The report header is longer than one rich line at the CliRunner
+        width — substring asserts must be wrap-immune.
+        """
+        return " ".join(str(getattr(result, "output", result)).split())
+
     def _prepare(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str) -> Path:
         """Fake primary home with a detected zcode target + sibling carrier."""
         home = tmp_path / "host-home"
@@ -363,8 +393,9 @@ class TestLiveGate:
             app, ["integration", "update", "--target", "zcode", "--home", str(home)]
         )
         assert result.exit_code == 3, result.output
-        assert "A1 redirect" in result.output
-        assert "plugin-sync install" in result.output
+        output = self._flat(result)
+        assert "A1 redirect" in output
+        assert "plugin-sync install" in output
 
     def test_update_fresh_carrier_passes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -394,6 +425,34 @@ class TestLiveGate:
             ],
         )
         assert result.exit_code == 3, result.output
-        assert "carrier-owned surface(s) older than this release" in result.output
-        assert "plugin-sync install" in result.output
-        assert "auto-execution is a Phase 2 decision" in result.output
+        output = self._flat(result)
+        # Neutral header (review F1) + the proven-stale row suffix.
+        assert "carrier-owned surface(s) need a refresh through their owning channel" in output
+        assert "older than this release" in output
+        assert "plugin-sync install" in output
+        assert "auto-execution is a Phase 2 decision" in output
+
+    def test_report_marks_unknown_freshness(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unknown-freshness row must NEVER read «older than this release».
+
+        Review F1 pin — the hole the P1 passed through: only the stale
+        branch was pinned, so the report header claimed «older than this
+        release» for a cross-scheme carrier (the hub marketplace 0.x
+        product line, verified live). The verdict still redirects
+        (fail-closed), but the row says «freshness unknown».
+        """
+        home = tmp_path / "host-home"
+        (home / ".agents").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(Path, "home", lambda: home)
+        carrier = _sibling_home(home) / ".copilot" / "installed-plugins" / "korrnals" / "vesma"
+        _write_manifest(carrier, "0.6.0")  # cross-scheme product line
+        result = runner.invoke(
+            app, ["integration", "update", "--target", "agents", "--home", str(home)]
+        )
+        assert result.exit_code == 3, result.output
+        output = self._flat(result)
+        assert "freshness unknown" in output
+        assert "older than this release" not in output
