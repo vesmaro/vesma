@@ -1,0 +1,11 @@
+# Provenance of the vendored HIM pin-copy (integrations/him.json).
+#
+# The file is a byte-identical snapshot of the agent-plugins hub source
+# of record (tools/him/him.json) at the commit named below; the sha256
+# pins the snapshot for review and tests/test_him_vendor.py enforces
+# file-vs-pin integrity. No runtime fetch, by design (contract B1).
+source: "Korrnals/agent-plugins:tools/him/him.json"
+hub_merge_sha: "fc06b7464bb39b11b336ef334cb45b8cd1aff4a2"
+snapshot_date: "2026-12-18"
+sha256: "17322f692ce72c0488a72dafb81083d3139c2412838eb7a945b870565a06afad"
+schema_version: 2

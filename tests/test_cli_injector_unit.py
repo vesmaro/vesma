@@ -9,7 +9,10 @@ loud (the opt-out must stay a deliberate flag, never an implicit
 default), ``--no-instance-pin`` generates an un-pinned unit, and a
 damaged id file fails loud instead of pinning garbage. Hermetic: the
 store home is redirected through ``VESMA_DATA_DIR``; no core, no
-systemd, no operator home is touched.
+systemd, no operator home is touched. Assertions are wrap-agnostic:
+the printed unit renders through rich, whose soft-wrap points track
+the ABSOLUTE length of the checkout path (the ExecStart binary path
+is part of the rendered line).
 """
 
 from __future__ import annotations
@@ -33,8 +36,11 @@ def _hermetic_store_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     monkeypatch.setenv("VESMA_DATA_DIR", str(data_dir))
     monkeypatch.delenv("VESMA_INSTANCE_ID", raising=False)
     monkeypatch.delenv("VESMA_CONFIG", raising=False)
-    # The refusal diagnosis must not crop or wrap its load-bearing phrases
-    # at the CliRunner's default 80 columns (rich reads COLUMNS per render).
+    # Deterministic rendering width (rich reads COLUMNS per render): the
+    # refusal diagnosis must not crop its load-bearing phrases mid-word.
+    # Assertions normalize whitespace anyway (see _run) — the generated
+    # unit wraps at this width and the wrap points track the checkout
+    # path length, so raw substring checks are path-length dependent.
     monkeypatch.setenv("COLUMNS", "250")
     return data_dir
 
@@ -51,7 +57,11 @@ def _run() -> str:
         ],
         catch_exceptions=False,
     )
-    return f"exit={result.exit_code}\n{result.output}"
+    # Whitespace-normalized: rich soft-wraps the rendered unit at the
+    # console width and the wrap points depend on the absolute checkout
+    # path length (wt/ checkouts wrap where shallow checkouts do not),
+    # so raw substring assertions silently flake on checkout depth.
+    return f"exit={result.exit_code}\n{' '.join(result.output.split())}"
 
 
 def test_unit_is_born_pinned_to_the_store_home_id(_hermetic_store_home: Path) -> None:
@@ -89,8 +99,9 @@ def test_no_instance_pin_generates_an_unpinned_unit(
         catch_exceptions=False,
     )
     assert result.exit_code == 0
-    assert "--expected-instance-id" not in result.output
-    assert "ExecStart=" in result.output  # a real unit was rendered
+    out = " ".join(result.output.split())  # wrap-agnostic, see _run
+    assert "--expected-instance-id" not in out
+    assert "ExecStart=" in out  # a real unit was rendered
 
 
 def test_damaged_id_file_fails_loud_never_pins_garbage(

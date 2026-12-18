@@ -499,6 +499,14 @@ class DeployStatus(StrEnum):
     SKIPPED = "skipped"
 
 
+#: Sentinel ``source`` for verify results that refer to a stamped (ours)
+#: file no longer part of the shipped pack — the ORPHAN class doctor's HIM
+#: section classifies separately from in-pack staleness: ``integration
+#: update`` will NOT remove an orphan, so its prescription must never say
+#: «run update» (archcom 2026-12-18, HIM Phase 0).
+NOT_IN_PACK_SOURCE = Path("<not-in-pack>")
+
+
 # ── Pack-root resolution ─────────────────────────────────────────────────────
 
 
@@ -1856,7 +1864,7 @@ class IntegrationManager:
                         # Stamped but not in pack — stale vesma file (removed from pack).
                         result.files.append(
                             FileResult(
-                                source=Path("<not-in-pack>"),
+                                source=NOT_IN_PACK_SOURCE,
                                 destination=path,
                                 status=DeployStatus.STALE,
                                 deployed_version=deployed_version,

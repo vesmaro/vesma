@@ -770,6 +770,207 @@ def _check_integration() -> CheckResult:
     )
 
 
+def _check_him_surfaces(
+    home: Path | None = None,
+    pack_root: Path | None = None,
+    matrix_root: Path | None = None,
+) -> CheckResult:
+    """Read-only «HIM surfaces» attribution — Phase 0 of the HIM contract.
+
+    Archcom 2026-12-18 (decision 585541ec + owner amendments A1/A2):
+    attribute every matrix surface present on this machine (path /
+    reader_face / owner_face / managed_by), mark dual-face surfaces,
+    classify every surface's state (``vendor_state`` vs
+    ``artifact_surface``), carry a FRESHNESS column for carrier-owned
+    surfaces, and classify vesma's own stale artifacts in-place:
+
+    - ``in-pack outdated`` — stamped, still in the pack: fixable by
+      ``vesma integration update`` (the prescription is correct here);
+    - ``orphan`` — stamped, no longer in the pack: ``update`` will NOT
+      remove it — honest uninstall/prune wording, never a misleading
+      «run update» (removal semantics land with the Phase 2 heal —
+      mv into timestamped backups, TTL 14 days purged only by explicit
+      healer/audit commands, never in the background, live surfaces
+      untouched — amendment A4, 2026-12-18);
+    - ``carrier-owned stale`` — the plugin carrier serving this machine
+      is older than this release: reported with the OWNING channel
+      command (A1 redirect — report only, never auto-executed).
+
+    Read-only by contract: installer behavior is untouched. A matrix
+    with an unsupported schema_version refuses the whole report
+    (fail-closed) without degrading anything else; an absent matrix is
+    SKIP (not vendored yet — hub pin pending), a corrupt one is WARN.
+    """
+    try:
+        from vesma.cli.integration import (
+            NOT_IN_PACK_SOURCE,
+            DeployStatus,
+            IntegrationManager,
+            _version_sort_key,
+            find_plugin_carrier,
+            find_zcode_plugin_carrier,
+            load_targets,
+        )
+        from vesma.him import reader as him_reader
+    except ImportError as exc:
+        return CheckResult("HIM surfaces", CheckStatus.FAIL, f"init failed: {exc}")
+
+    def _him_freshness_note(carrier_version: str | None, release: str) -> str:
+        """FRESHNESS wording for a plugin-carrier-owned surface (A1).
+
+        Carrier-owned surfaces are NOT refreshed by ``vesma integration
+        update`` — the honest report names the OWNING channel command
+        instead (redirect_owner = report + exact command, never auto-exec).
+        """
+        if carrier_version is None:
+            return (
+                "FRESHNESS: unknown — plugin carrier not detected in this home "
+                "(detection is home-scoped until cross-home detection lands)"
+            )
+        if _version_sort_key(carrier_version) >= _version_sort_key(release):
+            return f"FRESHNESS: fresh (carrier v{carrier_version})"
+        return (
+            f"FRESHNESS: stale (carrier v{carrier_version} < release v{release}) — "
+            "refresh via the owning plugin-hub channel (`plugin-sync install`); "
+            "`vesma integration update` will NOT refresh carrier-owned surfaces"
+        )
+
+    served_home = home if home is not None else Path.home()
+    if him_reader.resolve_him_matrix(matrix_root) is None:
+        return CheckResult(
+            "HIM surfaces",
+            CheckStatus.SKIP,
+            "him matrix not vendored (integrations/him.json) — hub pin pending; "
+            "no runtime fetch by design",
+        )
+    try:
+        matrix = him_reader.load_him_matrix(matrix_root)
+    except him_reader.HIMError as exc:
+        return CheckResult(
+            "HIM surfaces",
+            CheckStatus.WARN,
+            f"him matrix refused (fail-closed): {exc}",
+        )
+
+    try:
+        mgr = IntegrationManager(version=__version__, pack_root=pack_root, home=served_home)
+        cfg = load_targets(home=served_home)
+        detected = cfg.detected()
+    except Exception as exc:  # doctor reports, doesn't crash
+        return CheckResult("HIM surfaces", CheckStatus.FAIL, f"init failed: {exc}")
+
+    # Carrier freshness (machine-level): the highest version among the
+    # carrier detectors that fire in this home.
+    carrier_versions: list[tuple[tuple[int, ...], str]] = []
+    for detector in (find_zcode_plugin_carrier, find_plugin_carrier):
+        carrier = detector(served_home)
+        if carrier is not None and carrier.version:
+            carrier_versions.append((_version_sort_key(carrier.version), carrier.version))
+    carrier_version = max(carrier_versions)[1] if carrier_versions else None
+
+    # Surface rows: every matrix surface whose path exists in this home.
+    # Dual-face marking: the same path declared under more than one
+    # distinct reader face (cross-harness) or more than one face pair
+    # inside a single surface's discovery.
+    path_faces: dict[str, set[str]] = {}
+    for harness in matrix.harnesses:
+        for surface in harness.surfaces:
+            path_faces.setdefault(surface.path, set()).update(surface.faces)
+    surface_count = 0
+    rows: list[str] = []
+    carrier_stale: list[str] = []
+    for harness in matrix.harnesses:
+        for surface in harness.surfaces:
+            if not Path(surface.path).expanduser().exists():
+                continue
+            surface_count += 1
+            faces = surface.faces
+            owners = tuple(dict.fromkeys(d.owner_face for d in surface.discovery if d.owner_face))
+            row = (
+                f"  {surface.kind} {surface.path} — reads:{','.join(faces) or '?'} "
+                f"owns:{','.join(owners) or '?'} "
+                f"managed_by:{surface.managed_by or 'unattributed'} "
+                f"class:{surface.effective_state_class}"
+            )
+            if surface.mutability:
+                row += f" mut:{surface.mutability}"
+            if len(path_faces.get(surface.path, ())) > 1 or surface.is_dual_face:
+                row += " [dual-face]"
+            if surface.managed_by == "plugin":
+                row += " " + _him_freshness_note(carrier_version, __version__)
+                if carrier_version is not None and _version_sort_key(
+                    carrier_version
+                ) < _version_sort_key(__version__):
+                    carrier_stale.append(
+                        f"{surface.kind} {surface.path} — "
+                        f"{_him_freshness_note(carrier_version, __version__)}"
+                    )
+            if surface.effective_state_class == him_reader.VENDOR_STATE:
+                row += (
+                    " (vendor state — never edit manually; writes belong to "
+                    "the owning vendor channel)"
+                )
+            rows.append(row)
+
+    # Artifact classes: vesma's own deployed artifacts per detected target,
+    # classified off the verify engine (read-only reuse, no new write path).
+    inpack: list[str] = []
+    orphans: list[str] = []
+    for target in detected:
+        try:
+            result = mgr.verify(target.name)
+        except Exception as exc:  # one target failing shouldn't abort
+            rows.append(f"  {target.name}: verify failed ({exc})")
+            continue
+        for f in result.files:
+            if f.status != DeployStatus.STALE:
+                continue
+            if f.source == NOT_IN_PACK_SOURCE:
+                orphans.append(
+                    f"{target.name}: {f.destination} (v{f.deployed_version}) — stamped file "
+                    "no longer in the pack: `vesma integration update` will NOT remove it "
+                    "(uninstall/prune semantics arrive with the Phase 2 heal)"
+                )
+            else:
+                inpack.append(
+                    f"{target.name}: {f.destination} (v{f.deployed_version} < v{__version__}) — "
+                    "run `vesma integration update`"
+                )
+
+    if surface_count == 0 and not detected:
+        return CheckResult(
+            "HIM surfaces",
+            CheckStatus.PASS,
+            f"matrix v{matrix.schema_version}: no surfaces or targets present on this machine",
+        )
+
+    head = f"matrix v{matrix.schema_version}, {surface_count} surface(s) attributed"
+    classes: list[str] = []
+    if inpack:
+        classes.append("in-pack outdated")
+    if orphans:
+        classes.append("orphan")
+    if carrier_stale:
+        classes.append("carrier-owned stale")
+    status = CheckStatus.WARN if classes else CheckStatus.PASS
+    if classes:
+        detail = head + f" — stale classes: {', '.join(classes)}"
+    else:
+        detail = head + ", stale classes: none"
+    for title, items in (
+        ("in-pack outdated", inpack),
+        ("orphan", orphans),
+        ("carrier-owned stale", carrier_stale),
+    ):
+        if items:
+            detail += f"\n{title} ({len(items)}):\n" + _cap_listing(items)
+    if rows:
+        detail += "\nsurfaces:\n" + "\n".join(rows)
+    if matrix.warnings:
+        detail += "\n  matrix warnings: " + "; ".join(matrix.warnings)
+    return CheckResult("HIM surfaces", status, detail)
+
+
 def _check_completion() -> CheckResult:
     """Shell completion installation (custom ``vesma __complete`` engine).
 
@@ -1327,6 +1528,7 @@ def _run_all_checks() -> list[CheckResult]:
     for check in (
         _check_mcp_server,
         _check_integration,
+        _check_him_surfaces,
         _check_completion,
         _check_agent_wiring,
         _check_mcp_transport,
