@@ -545,7 +545,7 @@ def _check_mcp_server() -> CheckResult:
     # machine gets the honest "no command reaches it until the Phase 2
     # heal" wording instead of a lying «run update». A clean surface gets
     # NO vesma note at all — the file is still scanned for the legacy
-    # mnemos diagnostic. Scanned only when the file exists, so MCP-less
+    # pre-rebrand diagnostic. Scanned only when the file exists, so MCP-less
     # registries stay "n/a" green.
     from vesma.cli.memory_status import COPILOT_MCP_CONFIG, VSCODE_MCP_CONFIG
 
