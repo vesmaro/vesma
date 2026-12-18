@@ -832,9 +832,10 @@ class TestDeployEdgeCases:
         silently skip skills and prompts — no noisy SKIPPED rows.
 
         Not every target supports every artefact kind (e.g. generic-copilot
-        only has prompts, copilot has instructions+skills). Unsupported kinds
+        only has prompts; copilot has instructions+schemas — its skills kind
+        retired with the A2 amendment). Unsupported kinds
         are skipped silently with a debug log, not reported as SKIPPED in
-        the result (which made users think something was broken).
+        the result (which made users think something is broken).
         """
         pack = tmp_path / "integrations"
         (pack / "instructions").mkdir(parents=True)
@@ -4888,7 +4889,10 @@ class TestCopilotHarnessStructure:
     Canonical user-level locations are ``~/.copilot/*``: user MCP =
     ``~/.copilot/mcp-config.json`` (top-level ``mcpServers``, auto-discovery
     default-on), user skills = ``~/.copilot/skills/<name>/SKILL.md`` (the
-    official folder form). Single-carrier (owner-ratified 2026-12-08): the
+    official folder form). Skills deploy is RETIRED for this target as of
+    the A2 amendment (the plugin carrier owns the skills layer; stamped
+    copies heal via ``vesma doctor heal``), so no test here expects pack
+    skills under ``~/.copilot/skills`` anymore. Single-carrier (owner-ratified 2026-12-08): the
     editor-side "Local harness" surface (``~/.config/Code/User/mcp.json``,
     top-level ``servers``) is upstream-deprecated (removal Feb 2027) and is
     NOT written anymore — the generic-copilot target declares
@@ -4930,7 +4934,10 @@ class TestCopilotHarnessStructure:
         cfg = load_targets()
         copilot = cfg.get("copilot")
         assert copilot is not None
-        assert copilot.layout == "nested", "skills deploy in the official <name>/SKILL.md form"
+        assert copilot.layout == "nested", (
+            "layout retained as target metadata (the skills kind retired from the "
+            "deploy map — amendment A2; stamped copies heal via `vesma doctor heal`)"
+        )
         assert copilot.mcp_config is not None
         assert copilot.mcp_config.as_posix().endswith(".copilot/mcp-config.json")
         assert "~" not in str(copilot.mcp_config) and copilot.mcp_config.is_absolute()
@@ -5046,16 +5053,44 @@ class TestCopilotHarnessStructure:
 
     # ── Deploy shape ─────────────────────────────────────────────────────────
 
-    def test_copilot_skills_deploy_in_folder_form(self, copilot_env) -> None:
-        """Pack skills land as ``<name>/SKILL.md`` folders — never flat files."""
+    def test_copilot_skills_deploy_retired(self, copilot_env) -> None:
+        """Skills deploy RETIRED for the copilot target (amendment A2, the
+        triple-surface closure): setup("copilot") writes NO skills — the
+        plugin carrier (vscode / copilot-store faces) owns the layer —
+        while the rest of the deploy map is unaffected. Existing stamped
+        copies in ~/.copilot/skills are the Phase 2 healer's sample
+        (``vesma doctor heal --apply``), pinned in test_doctor_heal.py.
+        """
         mgr, home = copilot_env
-        mgr.deploy("copilot")
+        # Pre-existing stamped copies (the legacy deploy story) must NOT
+        # be resurrected by a setup run — and never swept unbacked here
+        # either: the surface left the deploy map, so setup ignores it.
         skills = home / ".copilot" / "skills"
-        nested = {p.parent.name for p in skills.rglob("SKILL.md")}
-        assert nested, "skills deploy as <name>/SKILL.md folders"
-        assert all("/" in p.relative_to(skills).as_posix() for p in skills.rglob("SKILL.md"))
-        flat_files = [p for p in skills.iterdir() if p.is_file()]
-        assert flat_files == [], "no flat vesma-*.md files are deployed anymore"
+        skills.mkdir(parents=True, exist_ok=True)
+        legacy = skills / "vesma-recall" / "SKILL.md"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(stamp_content("# legacy flat copy\n", "6.0.0"), encoding="utf-8")
+
+        result = mgr.setup("copilot", vesma_bin="/bin/vesma", register_mcp=False)
+
+        assert not [f for f in result.files if f.destination.is_relative_to(skills)], (
+            "no skills rows at all — the kind left the copilot deploy map"
+        )
+        assert legacy.exists(), "setup neither resurrects nor sweeps the retired surface"
+        # The rest of the copilot deploy map is unaffected.
+        assert (home / ".copilot" / "instructions").is_dir()
+        assert (home / ".copilot" / "schemas" / SCHEMAS_MANIFEST_NAME).is_file()
+
+        # Registry pin: the shipped copilot target has NO skills key left.
+        cfg = load_targets()
+        copilot = cfg.get("copilot")
+        assert copilot is not None
+        assert "skills" not in copilot.deploy_map, "skills deploy retired in the registry"
+        assert copilot.mcp_config is not None, "MCP single-carrier stays"
+
+        # MCP registration is untouched by the retire.
+        ok, note = mgr.register_mcp("copilot", vesma_bin="/bin/vesma")
+        assert ok, note
 
     # ── MCP registration ─────────────────────────────────────────────────────
 
@@ -5185,37 +5220,40 @@ class TestCopilotHarnessStructure:
         """Re-running setup removes stamped orphans the pack no longer deploys.
 
         The live-machine defect behind this wave: after a rename or a layout
-        switch (copilot skills flat → nested), old stamped files accumulated
-        forever because orphan removal lived only in update(). Safety
-        contract: ONLY current-generation stamped files outside the pack's
-        destinations are removed — user files and legacy mnemos-stamped
-        files are never touched; freshly deployed pack files are protected.
+        switch, old stamped files accumulated forever because orphan removal
+        lived only in update(). Safety contract: ONLY current-generation
+        stamped files outside the pack's destinations are removed — user
+        files and legacy mnemos-stamped files are never touched; freshly
+        deployed pack files are protected. (Surface: ``instructions`` —
+        the copilot skills kind left the deploy map with the A2 retire;
+        stamped duplicates on the retired surface belong to
+        ``vesma doctor heal``, not to setup.)
         """
         mgr, home = copilot_env
-        skills = home / ".copilot" / "skills"
-        skills.mkdir(parents=True, exist_ok=True)
+        instructions = home / ".copilot" / "instructions"
+        instructions.mkdir(parents=True, exist_ok=True)
         # Old flat layout, older vesma version — an orphan after the switch.
-        flat = skills / "vesma-recall.md"
-        flat.write_text("<!-- vesma-integration: v6.0.0 -->\n# old flat skill\n", encoding="utf-8")
-        # A stamped orphan FOLDER skill no longer in the pack.
-        orphan_dir = skills / "vesma-memory"
+        flat = instructions / "vesma-memory.md"
+        flat.write_text("<!-- vesma-integration: v6.0.0 -->\n# old flat doc\n", encoding="utf-8")
+        # A stamped orphan in a folder no longer in the pack.
+        orphan_dir = instructions / "vesma-legacy-folder"
         orphan_dir.mkdir()
-        orphan_skill = orphan_dir / "SKILL.md"
-        orphan_skill.write_text(
-            "<!-- vesma-integration: v0.0.0+unknown -->\n# orphan folder skill\n",
+        orphan_doc = orphan_dir / "vesma-legacy-doc.md"
+        orphan_doc.write_text(
+            "<!-- vesma-integration: v0.0.0+unknown -->\n# orphan folder doc\n",
             encoding="utf-8",
         )
         # A foreign/user file — never touched.
-        foreign = skills / "my-own-skill.md"
-        foreign.write_text("# user skill\n", encoding="utf-8")
+        foreign = instructions / "my-own-notes.md"
+        foreign.write_text("# user notes\n", encoding="utf-8")
         # A LEGACY mnemos-stamped file — not provably ours, never touched.
-        legacy = skills / "legacy-stamped.md"
+        legacy = instructions / "legacy-stamped.md"
         legacy.write_text("<!-- mnemos-integration: v5.5.0 -->\n# legacy\n", encoding="utf-8")
 
         result = mgr.setup("copilot", register_mcp=False)
 
         assert not flat.exists(), "old-layout stamped file removed by setup"
-        assert not orphan_skill.exists(), "stamped orphan folder skill removed"
+        assert not orphan_doc.exists(), "stamped orphan folder doc removed"
         assert not orphan_dir.exists(), "empty orphan folder cleaned up"
         assert foreign.exists(), "user file untouched"
         assert legacy.exists(), "legacy mnemos-stamped file untouched"
@@ -5224,23 +5262,31 @@ class TestCopilotHarnessStructure:
             for f in result.files
             if f.status is DeployStatus.UPDATED and "orphaned" in (f.note or "")
         }
-        assert {flat, orphan_skill} <= orphan_rows, "both orphans reported as removed rows"
-        deployed = {p.parent.name for p in skills.rglob("SKILL.md")}
-        assert deployed, "current pack skills deployed as <name>/SKILL.md folders"
+        assert {flat, orphan_doc} <= orphan_rows, "both orphans reported as removed rows"
+        deployed = [
+            p
+            for p in instructions.rglob("*.md")
+            if read_stamp(p.read_text(encoding="utf-8", errors="replace")) == "9.9.9"
+        ]
+        assert deployed, "current pack instructions deployed alongside the cleanup"
 
     def test_setup_never_touches_user_files_or_current_pack_files(self, copilot_env) -> None:
         """Second setup pass keeps user files and refreshed pack files intact."""
         mgr, home = copilot_env
         mgr.setup("copilot", register_mcp=False)  # first pass deploys the pack
-        skills = home / ".copilot" / "skills"
-        user_file = skills / "keep-me.md"
+        instructions = home / ".copilot" / "instructions"
+        user_file = instructions / "keep-me.md"
         user_file.write_text("# mine\n", encoding="utf-8")
 
         result = mgr.setup("copilot", register_mcp=False)  # idempotent re-run
 
         assert user_file.exists(), "user file survives re-setup"
-        deployed = {p.parent.name for p in skills.rglob("SKILL.md")}
-        assert deployed, "pack skills still deployed"
+        deployed = [
+            p
+            for p in instructions.rglob("*.md")
+            if read_stamp(p.read_text(encoding="utf-8", errors="replace")) == "9.9.9"
+        ]
+        assert deployed, "pack instructions still deployed"
         assert all(
             f.status is not DeployStatus.UPDATED or "orphaned" not in (f.note or "")
             for f in result.files
@@ -6061,6 +6107,57 @@ class TestAgentsSkillDuplicates:
         assert src == dup.parent and dup.exists(), "dry-run moves nothing"
         assert dest == result.backup_dir / "vesma-recall"
         assert not result.backup_dir.exists(), "dry-run never creates the backup dir"
+
+    # ── P3-review tails (0c678b3e) ────────────────────────────────────────────
+
+    def test_stamp_scan_never_descends_through_symlinked_dirs(self, agents_env) -> None:
+        """Symlink guard (security-class for the Phase 2 healer): a stamped
+        payload OUTSIDE the entry, reached only through a symlinked
+        subdirectory, never makes the entry «provably ours» — the plan
+        neither descends nor relocates the link."""
+        mgr, home = agents_env
+        skills = home / ".agents" / "skills"
+        outside = home / "outside-stash"
+        stamped = outside / "SKILL.md"
+        stamped.parent.mkdir(parents=True)
+        stamped.write_text(
+            stamp_content("# stamped outside the surface\n", "6.23.1"), encoding="utf-8"
+        )
+        entry = skills / "vesma-shadow"
+        entry.mkdir(parents=True)
+        (entry / "SKILL.md").write_text("# no stamp inside\n", encoding="utf-8")
+        link = entry / "elsewhere"
+        link.symlink_to(outside, target_is_directory=True)
+
+        assert not IntegrationManager._entry_is_stamped_vesma(entry), (
+            "a dir-symlink into stamped content does not prove ownership"
+        )
+        # Entry-level dir-symlink (review P2, fix round 2026-12-18): the
+        # ENTRY ITSELF being a symlink to a stamped directory outside the
+        # surface must read the same — never provably ours.
+        linked_entry = skills / "vesma-linked"
+        linked_entry.symlink_to(outside, target_is_directory=True)
+        assert not IntegrationManager._entry_is_stamped_vesma(linked_entry), (
+            "an entry that is a dir-symlink to stamped content is never ours"
+        )
+        result = mgr.prune_duplicate_skills()
+        assert result.moved == (), "the symlink-carrying entry is never planned"
+        assert entry.exists() and link.is_symlink(), "nothing is touched"
+
+    def test_empty_vscode_store_keeps_flat_deploy(self, agents_env) -> None:
+        """P3-review unpinned (b): an EMPTY ~/.vscode/agent-plugins store is
+        no carrier — the flat deploy continues (presence, not directory
+        existence, is the gate)."""
+        mgr, home = agents_env
+        (home / ".vscode" / "agent-plugins").mkdir(parents=True)
+        assert find_plugin_carrier(home) is None
+
+        result = mgr.setup("agents", vesma_bin="/bin/vesma")
+
+        skills_dir = mgr.targets.get("agents").deploy_map["skills"]
+        deployed = [p for p in sorted(skills_dir.rglob("*")) if p.is_file()]
+        assert deployed, "flat skills deploy with an empty store present"
+        assert not [r for r in result.files if r.note == ZCODE_CARRIER_SKILLS_NOTE]
 
     # ── CLI flag ──────────────────────────────────────────────────────────────
 

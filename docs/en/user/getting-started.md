@@ -299,13 +299,14 @@ Every check prints PASS / WARN / FAIL with a concrete fix hint.
 Exit codes: `0` — healthy, `1` — at least one FAIL, `2` — warnings only.
 `--json` emits the results for scripts and CI.
 
-Three subcommands:
+Four subcommands:
 
 | Command | Purpose |
 |---------|---------|
 | `vesma doctor fix` | Auto-repairs WARN-level findings: stale integration files → `integration update`, unwired agents → `integration setup`, missing MCP registration → registration. `--dry-run` previews what would be fixed without executing. FAIL-level checks are never auto-fixed |
 | `vesma doctor service` | Checks the service installation against the layout contract (DR-01…DR-13): rights and ownership of directories, venv integrity, user-site leaks, venv uniqueness, unit drift. Read-only: findings carry a ready fix command, but the doctor never executes anything itself |
 | `vesma doctor paths` | The paths table — where every artifact lives (config, data dir, DB, vault, cache, completion) — without running any checks |
+| `vesma doctor heal` | Moves OUR stamped duplicate artifacts (`vesma-*` + `vesma-integration` stamp) off the healable skill surfaces (`~/.agents/skills`, `~/.copilot/skills`) into a timestamped backup when a live plugin carrier owns the layer; runs a composite verification with automatic rollback. Dry-run preview by default — `--apply` executes. Read-only by design for `mcp.json` and every vendor-state surface |
 
 > **Legacy spelling.** The old `vesma doctor --fix` flag is still accepted but prints a
 > deprecation hint — since 5.6.2 the canon is `vesma doctor fix` (a subcommand).
@@ -314,6 +315,41 @@ The full developer gate (contributors only): clone the repository,
 `uv sync --extra dev`, then `make verify` — ruff + mypy `--strict` +
 bandit + pip-audit + the test suite. If `pip-audit` complains about a pinned CVE,
 see the [dependency update runbook](../admin/runbooks/dependency-updates.md).
+
+---
+
+## Self-heal (Phase 2)
+
+`vesma doctor heal` repairs one defect class: **stamped duplicates** — copies of
+Vesma's own skill artifacts (the `vesma-*` prefix carrying the
+`vesma-integration` ownership stamp) that ended up in the skills surfaces
+`~/.agents/skills` and `~/.copilot/skills` underneath a live plugin carrier.
+
+```bash
+vesma doctor heal            # preview the plan — zero mutations (default)
+vesma doctor heal --apply    # execute the plan
+```
+
+- **Dry-run is the default.** Without `--apply` the command prints the move plan
+  and changes nothing.
+- **Moves, never deletions.** Every duplicate is relocated with one atomic rename
+  into a timestamped backup — `~/.local/share/vesma/backups/skills-prune-<UTC>` —
+  so every heal stays reversible.
+- **Verification with auto-rollback.** After the moves a composite check runs; if
+  it fails, the whole batch moves back out of the backup automatically and the
+  defect is reported loudly.
+- **Backups expire in 14 days.** Timestamped backup directories older than that
+  are purged only during an explicit healer run — never in the background.
+- **Hard boundary.** `mcp.json` and any MCP/config files are forbidden to the
+  healer — always.
+- **Verify after restart.** Live harnesses may cache their skill lists; after a
+  heal the report marks affected surfaces "verify after restart" instead of
+  promising live freshness.
+
+The cross-tool self-heal interface contract (healing stamped artifacts inside
+another tool's carrier stores) lives separately in the
+[project seam document](../../project/him-seam-plugin-sync-heal.md) — vesma does
+not invoke or parse that tool in Phase 2.
 
 ---
 

@@ -579,8 +579,11 @@ def _check_mcp_server() -> CheckResult:
                     "vscode-editor: stale vesma entry — single-carrier since 6.x; "
                     "NO `vesma integration` command reaches it while generic-copilot "
                     "is undetected (detect path ~/.config/Code/User/prompts missing) — "
-                    "removal lands with the Phase 2 heal; the surface is "
-                    "upstream-deprecated (editor removal announced Feb 2027)"
+                    "and `vesma doctor heal` does NOT remove MCP records either (config "
+                    "files are forbidden to the healer, HIM contract §5); the entry "
+                    "lives until upstream removal (editor removal announced Feb 2027) "
+                    "or manual removal — `vesma integration update --target "
+                    "generic-copilot` removes it once the target is detected"
                 )
         if seen is not None and _legacy_mcp_key_present(vscode_cfg, "vscode"):
             notes.append(
@@ -840,6 +843,18 @@ def _check_integration() -> CheckResult:
     )
 
 
+#: HIM ``owner_face`` token → the carrier-detector face that detects the
+#: channel owning such surfaces (F2 residual fix, bug-pattern b236d930).
+#: Freshness for plugin-owned surfaces is judged per OWNING face through
+#: this mapping — NEVER by the machine-freshest sighting across all faces
+#: (a fresh sibling face must not hide a stale owning face). A token with
+#: no mapping here is reported as an honest «unknown» — the doctor never
+#: manufactures a stale/verdict from an unmapped name (the F1 lesson).
+HIM_OWNER_FACE_CARRIERS: dict[str, str] = {
+    "plugin-sync": "zcode-cache",
+}
+
+
 def _check_him_surfaces(
     home: Path | None = None,
     pack_root: Path | None = None,
@@ -847,36 +862,42 @@ def _check_him_surfaces(
 ) -> CheckResult:
     """Read-only «HIM surfaces» attribution — Phase 0 of the HIM contract.
 
-    Archcom 2026-12-18 (decision 585541ec + owner amendments A1/A2):
-    attribute every matrix surface present on this machine (path /
-    reader_face / owner_face / managed_by), mark dual-face surfaces,
-    classify every surface's state (``vendor_state`` vs
-    ``artifact_surface``), carry a FRESHNESS column for carrier-owned
-    surfaces, and classify vesma's own stale artifacts in-place:
+        Archcom 2026-12-18 (decision 585541ec + owner amendments A1/A2):
+        attribute every matrix surface present on this machine (path /
+        reader_face / owner_face / managed_by), mark dual-face surfaces,
+        classify every surface's state (``vendor_state`` vs
+        ``artifact_surface``), carry a FRESHNESS column for carrier-owned
+        surfaces, and classify vesma's own stale artifacts in-place:
 
-    - ``in-pack outdated`` — stamped, still in the pack: fixable by
-      ``vesma integration update`` (the prescription is correct here);
-    - ``orphan`` — stamped, no longer in the pack: the honest
-      prescription is per-target — ``vesma integration update`` REMOVES
-      orphans for the detected targets it processes (verify and orphan
-      removal scan the same destinations; live-verified 2026-12-18), so
-      the wording names that command and its scope instead of a blanket
-      «update will not touch it» (which stopped being true when
-      ``update`` learned the orphan-removal leg — present since the
-      v6.23.1 tree, tag-verified 2026-12-18);
-      surfaces of UNDETECTED targets stay unreachable by update — that
-      removal class lands with the Phase 2 heal (mv into timestamped
-      backups, TTL 14 days purged only by explicit healer/audit
-      commands, never in the background, live surfaces untouched —
-      amendment A4, 2026-12-18);
-    - ``carrier-owned stale`` — the plugin carrier serving this machine
-      is older than this release: reported with the OWNING channel
-      command (A1 redirect — report only, never auto-executed).
+        - ``in-pack outdated`` — stamped, still in the pack: fixable by
+          ``vesma integration update`` (the prescription is correct here);
+        - ``orphan`` — stamped, no longer in the pack: the honest
+          prescription is per-target — ``vesma integration update`` REMOVES
+          orphans for the detected targets it processes (verify and orphan
+          removal scan the same destinations; live-verified 2026-12-18), so
+          the wording names that command and its scope instead of a blanket
+          «update will not touch it» (which stopped being true when
+          ``update`` learned the orphan-removal leg — present since the
+          v6.23.1 tree, tag-verified 2026-12-18);
+          surfaces of UNDETECTED targets stay unreachable by update — the
+          Phase 2 heal now owns that removal class where the surface is
+          healable: ``vesma doctor heal`` (dry-run default) / ``vesma doctor
+          heal --apply`` relocates stamped duplicates into timestamped
+          backups (mv, never rm; TTL 14 days purged only by explicit
+          healer/audit commands, never in the background, live surfaces
+          untouched — amendment A4, 2026-12-18); healable surfaces are the
+          bounded table in ``vesma.cli.healer.HEALABLE_SURFACES``
+          (``~/.agents/skills``, ``~/.copilot/skills``) — stamped entries on
+          surfaces outside the table stay named as out-of-scope warnings;
+    (feat(doctor): explicit heal command, per-owning-face HIM freshness (F2), fix hint)
+        - ``carrier-owned stale`` — the plugin carrier serving this machine
+          is older than this release: reported with the OWNING channel
+          command (A1 redirect — report only, never auto-executed).
 
-    Read-only by contract: installer behavior is untouched. A matrix
-    with an unsupported schema_version refuses the whole report
-    (fail-closed) without degrading anything else; an absent matrix is
-    SKIP (not vendored yet — hub pin pending), a corrupt one is WARN.
+        Read-only by contract: installer behavior is untouched. A matrix
+        with an unsupported schema_version refuses the whole report
+        (fail-closed) without degrading anything else; an absent matrix is
+        SKIP (not vendored yet — hub pin pending), a corrupt one is WARN.
     """
     try:
         from vesma.cli.integration import (
@@ -884,8 +905,8 @@ def _check_him_surfaces(
             CarrierSighting,
             DeployStatus,
             IntegrationManager,
+            _version_sort_key,
             discover_carriers,
-            freshest_sighting,
             freshness_against,
             known_homes,
             load_targets,
@@ -898,7 +919,7 @@ def _check_him_surfaces(
     def _him_freshness_note(
         sighting: CarrierSighting | None, release: str, probed_homes: int
     ) -> str:
-        """FRESHNESS wording for a plugin-carrier-owned surface (A1).
+        """FRESHNESS wording for one plugin-carrier sighting (A1).
 
         Carrier-owned surfaces are NOT refreshed by ``vesma integration
         update`` — the honest report names the OWNING channel command
@@ -941,6 +962,48 @@ def _check_him_surfaces(
             "`vesma integration update` will NOT refresh carrier-owned surfaces"
         )
 
+    def _plugin_freshness_note(surface: Any, release: str, probed_homes: int) -> str:
+        """FRESHNESS judged per OWNING face (F2 residual, b236d930).
+
+        The old code fed the machine-FRESHEST sighting into every
+        plugin-owned row — a fresh sibling face hid a stale owning face
+        behind it (mixed-face blind spot). Now: the surface's own
+        ``owner_face`` tokens map through :data:`HIM_OWNER_FACE_CARRIERS`
+        to detector faces; among the owning sightings the LEAST provable
+        one wins the row (stale > unknown > fresh — REDIRECT-wins, the
+        same precedence as the CLI gate). An owner token without a
+        mapping is an honest «unknown» — never a manufactured verdict.
+        """
+        owner_tokens = tuple(dict.fromkeys(d.owner_face for d in surface.discovery if d.owner_face))
+        mapped = [HIM_OWNER_FACE_CARRIERS[t] for t in owner_tokens if t in HIM_OWNER_FACE_CARRIERS]
+        unmapped = [t for t in owner_tokens if t not in HIM_OWNER_FACE_CARRIERS]
+        if not mapped:
+            # EVERY unmapped token is named — an operator must see the
+            # full set of faces the mapping does not cover (review fix
+            # round 2026-12-18), never just the first.
+            names = ", ".join(unmapped) if unmapped else "?"
+            verb = "has" if len(unmapped) <= 1 else "have"
+            return f"FRESHNESS: unknown — owning face {names} {verb} no carrier-face mapping"
+        owning = [s for s in sightings if s.face in set(mapped)]
+        if not owning:
+            return (
+                f"FRESHNESS: n/a — no {'/'.join(sorted(set(mapped)))} carrier detected "
+                f"({probed_homes} home(s) probed)"
+            )
+        stale = [s for s in owning if freshness_against(s.carrier.version, release) == "stale"]
+        unknown = [s for s in owning if freshness_against(s.carrier.version, release) == "unknown"]
+        if stale:
+            worst = min(stale, key=lambda s: _version_sort_key(s.carrier.version or ""))
+            note = _him_freshness_note(worst, release, probed_homes)
+        elif unknown:
+            note = _him_freshness_note(unknown[0], release, probed_homes)
+        else:
+            best = max(owning, key=lambda s: _version_sort_key(s.carrier.version or ""))
+            note = _him_freshness_note(best, release, probed_homes)
+        for token in unmapped:
+            note += f"; owning face {token} has no carrier-face mapping"
+        return note
+
     served_home = home if home is not None else Path.home()
     if him_reader.resolve_him_matrix(matrix_root) is None:
         return CheckResult(
@@ -965,13 +1028,12 @@ def _check_him_surfaces(
     except Exception as exc:  # doctor reports, doesn't crash
         return CheckResult("HIM surfaces", CheckStatus.FAIL, f"init failed: {exc}")
 
-    # Carrier freshness (machine-level, Phase 1 cross-home probe): the
-    # freshest carrier across every known home of this machine (primary +
-    # distrobox siblings + configured extras); probed-home count surfaces
-    # the coverage so an operator can see when a carrier could sit
-    # outside it.
+    # Carrier freshness (machine-level, Phase 1 cross-home probe): every
+    # carrier sighting across all known homes of this machine (primary +
+    # distrobox siblings + configured extras); plugin-owned surfaces are
+    # judged per OWNING face (F2 fix) — never by one machine-wide
+    # freshest, which let a fresh sibling face hide a stale owning face.
     sightings = discover_carriers(served_home)
-    freshest = freshest_sighting(sightings)
     probed_homes = len(known_homes(served_home))
 
     # Surface rows: every matrix surface whose path exists in this home.
@@ -1003,15 +1065,10 @@ def _check_him_surfaces(
             if len(path_faces.get(surface.path, ())) > 1 or surface.is_dual_face:
                 row += " [dual-face]"
             if surface.managed_by == "plugin":
-                row += " " + _him_freshness_note(freshest, __version__, probed_homes)
-                if (
-                    freshest is not None
-                    and freshness_against(freshest.carrier.version, __version__) == "stale"
-                ):
-                    carrier_stale.append(
-                        f"{surface.kind} {surface.path} — "
-                        f"{_him_freshness_note(freshest, __version__, probed_homes)}"
-                    )
+                note = _plugin_freshness_note(surface, __version__, probed_homes)
+                row += " " + note
+                if "FRESHNESS: stale" in note:
+                    carrier_stale.append(f"{surface.kind} {surface.path} — {note}")
             if surface.effective_state_class == him_reader.VENDOR_STATE:
                 row += (
                     " (vendor state — never edit manually; writes belong to "
@@ -1037,7 +1094,9 @@ def _check_him_surfaces(
                     f"{target.name}: {f.destination} (v{f.deployed_version}) — stamped file "
                     "no longer in the pack: `vesma integration update` removes it for the "
                     "detected targets it processes (it clears what verify flags; "
-                    "live-verified 2026-12-18)"
+                    "live-verified 2026-12-18); an UNDETECTED target's duplicate copies on "
+                    "the healable surfaces (~/.agents/skills, ~/.copilot/skills) relocate "
+                    "now via `vesma doctor heal --apply` (recoverable backups, mv-only)"
                 )
             else:
                 inpack.append(
@@ -1892,6 +1951,15 @@ def _run_health_checks(*, json_output: bool, fix: bool = False, dry_run: bool = 
             new_results = _run_all_checks()
             results = new_results
 
+        # Orphan/duplicate hint (Phase 2 seam): the generic fix pass never
+        # touches the duplicate layer — `fix` has NO hidden coupling with
+        # the healer; at most this one line names the explicit command.
+        if any(r.status is CheckStatus.WARN and "orphan" in r.detail.lower() for r in results):
+            console.print(
+                "\n[dim]Duplicate layer detected: use `vesma doctor heal` "
+                "(dry-run by default) for recoverable duplicate relocation.[/dim]"
+            )
+
     if json_output:
         exit_code = _exit_code(results)
         payload: dict[str, Any] = {
@@ -2034,6 +2102,245 @@ def doctor_fix(
     without executing.
     """
     _run_health_checks(json_output=json_output, fix=True, dry_run=dry_run)
+
+
+def _serialize_plan(plan: Any) -> dict[str, Any]:
+    """Machine-readable projection of a HealPlan (for ``heal --json``)."""
+    return {
+        "matrix_schema_version": plan.matrix_schema_version,
+        "surfaces": [
+            {
+                "surface": surface.declared,
+                "carrier_present": surface.carrier_present,
+                "entries": [entry.source.as_posix() for entry in surface.entries],
+                "skipped": list(surface.skipped),
+            }
+            for surface in plan.surfaces
+        ],
+        "purges": [
+            {"path": str(purge.path), "age_days": purge.age_days, "proof": purge.proof}
+            for purge in plan.purges
+        ],
+        "refusals": list(plan.refusals),
+        "out_of_scope": list(plan.out_of_scope),
+        "kept_foreign": list(plan.kept_foreign),
+    }
+
+
+def _serialize_outcome(outcome: Any) -> dict[str, Any]:
+    """Machine-readable projection of a HealOutcome (for ``heal --json``)."""
+    return {
+        "moved": [[str(src), str(dest)] for src, dest in outcome.moved],
+        "purged": [str(path) for path in outcome.purged],
+        "skipped_rows": list(outcome.skipped_rows),
+        "verify_legs": dict(outcome.verify_legs),
+        "rolled_back": outcome.rolled_back,
+        "defect": outcome.defect,
+        "un_restored": [[str(src), str(dest)] for src, dest in outcome.un_restored],
+        "journal": str(outcome.journal_path) if outcome.journal_path else None,
+        "manifest": str(outcome.manifest_path) if outcome.manifest_path else None,
+        "restart_note": outcome.restart_note,
+    }
+
+
+def _run_heal(*, apply: bool, json_output: bool, home: Path | None) -> None:
+    """Run the Phase 2 healer (dry-run preview by default) and render it."""
+    try:
+        from vesma.cli.healer import RESTART_NOTE, Healer, HealerRefusedError
+        from vesma.him import reader as him_reader
+    except ImportError as exc:
+        console.print(f"[red]✗ heal unavailable: {exc}[/red]")
+        raise typer.Exit(1) from exc
+
+    served_home = home if home is not None else Path.home()
+    healer = Healer(served_home, version=__version__)
+    try:
+        plan = healer.plan()
+    except him_reader.HIMError as exc:
+        if json_output:
+            console.print_json(
+                json.dumps(
+                    {
+                        "mode": "apply" if apply else "dry-run",
+                        "error": str(exc),
+                        "exit_code": 1,
+                    }
+                )
+            )
+        else:
+            console.print(f"[red]✗ heal refused (fail-closed): {exc}[/red]")
+        raise typer.Exit(1) from exc
+
+    # Matrix provenance (review fix round 2026-12-18, defence in depth):
+    # a matrix resolved through the loader's CWD/ancestor fallback rungs
+    # is safe to READ but never safe to MUTATE by.
+    provenance_ok = healer.matrix_provenance() is not None
+    try:
+        outcome = healer.apply(plan) if apply else None
+    except HealerRefusedError as exc:
+        if json_output:
+            console.print_json(
+                json.dumps(
+                    {
+                        "mode": "apply",
+                        "error": str(exc),
+                        "exit_code": 1,
+                    }
+                )
+            )
+        else:
+            console.print(f"[red]✗ heal refused (mutation gate): {exc}[/red]")
+        raise typer.Exit(1) from exc
+    defect = (outcome.defect is not None or bool(outcome.un_restored)) if outcome else False
+    # Exit semantics (review fix round): "0 = clean" must not lie to
+    # scripts — an apply with honest skip rows (TOCTOU vanished, rename
+    # refused, TTL purge failed) is a WARNING run (2), never 0.
+    warnings = bool(plan.out_of_scope) or bool(outcome and outcome.skipped_rows)
+    exit_code = 1 if (plan.refusals or defect) else (2 if warnings else 0)
+
+    if json_output:
+        console.print_json(
+            json.dumps(
+                {
+                    "mode": "apply" if apply else "dry-run",
+                    "plan": _serialize_plan(plan),
+                    "outcome": _serialize_outcome(outcome) if outcome else None,
+                    "exit_code": exit_code,
+                }
+            )
+        )
+        raise typer.Exit(exit_code)
+
+    prefix = "[cyan][dry-run][/cyan] " if not apply else ""
+    verb = "Would heal" if not apply else "Healed"
+    console.print(f"{prefix}[bold]vesma doctor heal[/bold] — matrix v{plan.matrix_schema_version}")
+    if not provenance_ok:
+        console.print(
+            "  [yellow]⚠ matrix provenance unproven (resolved through the CWD/ancestor "
+            "loader rungs) — dry-run only; --apply refuses to mutate[/yellow]"
+        )
+    for surface in plan.surfaces:
+        # Only healable-table surfaces reach the plan (out-of-table ones
+        # are named in the out-of-scope rows below) — so this two-way
+        # state line can no longer lie about the CLI being the owner of
+        # a surface the table does not cover (review fix round).
+        state = (
+            "owning carrier present"
+            if surface.carrier_present
+            else "no owning carrier — the CLI layer IS the owner (nothing is a duplicate)"
+        )
+        console.print(f"  surface {surface.declared}: {state}")
+        for entry in surface.entries:
+            if outcome is not None:
+                moved = [dest for src, dest in outcome.moved if src == entry.source]
+                dest = moved[0].as_posix() if moved else "(skipped — see below)"
+            else:
+                dest = f"<home>/.local/share/vesma/backups/skills-prune-<UTC>/{entry.dest_name}"
+            console.print(f"    {entry.source.as_posix()} [dim]→[/dim] {dest}")
+        if surface.skipped:
+            console.print(f"    [dim]kept (not provably ours): {', '.join(surface.skipped)}[/dim]")
+    for row in plan.refusals:
+        console.print(f"  [red]✗ refusal: {row}[/red]")
+    for row in plan.out_of_scope:
+        console.print(f"  [yellow]⚠ out of scope: {row}[/yellow]")
+    for purge in plan.purges:
+        action = "would purge" if not apply else "purged"
+        console.print(
+            f"  [yellow]TTL {action}: {purge.path.name} "
+            f"(age {purge.age_days}d, {purge.proof})[/yellow]"
+        )
+    for row in plan.kept_foreign:
+        console.print(f"  [dim]kept: {row}[/dim]")
+    if outcome is not None:
+        for row in outcome.skipped_rows:
+            console.print(f"  [yellow]⚠ {row}[/yellow]")
+        for name, report in outcome.verify_legs.items():
+            style = "green" if report.startswith("OK") else "red"
+            console.print(f"  verify {name}: [{style}]{report}[/{style}]")
+        if outcome.rolled_back:
+            console.print(f"[red]✗ DEFECT: {outcome.defect}[/red]")
+            for missed_src, missed_dest in outcome.un_restored:
+                console.print(
+                    f"  [red]✗ NOT RESTORED: {missed_dest} → {missed_src} — "
+                    "manual recovery required[/red]"
+                )
+        elif outcome.moved:
+            console.print(
+                f"[green]✓ {verb} {len(outcome.moved)} duplicate(s); verify green.[/green]"
+            )
+        if outcome.purged:
+            console.print(
+                f"[green]✓ TTL purged {len(outcome.purged)} expired backup dir(s).[/green]"
+            )
+    else:
+        moved_total = sum(len(surface.entries) for surface in plan.surfaces)
+        if moved_total:
+            console.print(
+                f"{prefix}{verb} {moved_total} duplicate(s) — re-run with [bold]--apply[/bold]."
+            )
+        else:
+            console.print(
+                f"{prefix}Nothing to heal — no stamped duplicates under an owning carrier."
+            )
+    console.print(f"[dim]{RESTART_NOTE}[/dim]")
+    if exit_code == 1:
+        console.print("[red]✗ heal finished with refusals/defects — see above.[/red]")
+    elif exit_code == 2:
+        console.print(
+            "[yellow]⚠ warnings only — out-of-scope stamped entries left untouched.[/yellow]"
+        )
+    raise typer.Exit(exit_code)
+
+
+@doctor_app.command(name="heal")
+def doctor_heal(
+    apply: Annotated[
+        bool,
+        typer.Option(
+            "--apply",
+            help="Execute the heal (moves + TTL purge + verify). Default is a "
+            "dry-run preview: nothing moves, nothing is deleted.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit the plan/outcome as JSON (for scripting / CI).",
+        ),
+    ] = False,
+    home: Annotated[
+        Path | None,
+        typer.Option(
+            "--home",
+            help="Heal an alternate home directory (cross-environment installs, "
+            "e.g. another container's home). Matrix ~ paths resolve against it.",
+        ),
+    ] = None,
+) -> None:
+    """Preview the heal plan (dry-run by default); pass --apply to execute.
+
+    Phase 2 duplicate healer (archcom 2026-12-18 contract v1.1, amendments
+    A2/A4): relocates OUR stamped ``vesma-*`` duplicates off the healable
+    skill surfaces (``~/.agents/skills``, ``~/.copilot/skills``) into a
+    timestamped backup directory under ``~/.local/share/vesma/backups/``
+    — 100% move, 0 deletion, 0 edits of foreign content, ``mcp.json`` and
+    every vendor_state surface untouchable by design — then runs the
+    composite verifier (stamp inventory + MCP smoke probe + carrier
+    presence); any red leg rolls the batch back automatically. Expired
+    backup directories are purged on a 14-day TTL (A4) — explicit
+    command runs only, dry-run never deletes.
+
+    Exit codes: 0 = healed / clean / nothing to heal, with NO skips;
+    1 = refusals, verify defect or rolled-back batch; 2 = warnings only —
+    stamped entries on surfaces the bounded Phase 2 table does not cover
+    yet, OR an apply run with honest skip rows (an entry that vanished /
+    re-stamped between plan and apply, a rename the OS refused, a TTL
+    purge that failed — «0» must never lie to a script about a run that
+    did not fully complete). An unproven matrix provenance refuses the
+    mutation with 1. The «verify after restart» note always applies.
+    """
+    _run_heal(apply=apply, json_output=json_output, home=home)
 
 
 @doctor_app.command(name="paths")

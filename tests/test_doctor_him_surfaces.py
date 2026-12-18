@@ -178,7 +178,7 @@ class TestAttribution:
                                 mutability="read_only",
                                 ownership={"managed_by": "plugin"},
                                 discovery=[
-                                    {"reader_face": "zcode-cli", "owner_face": "zcode-carrier"}
+                                    {"reader_face": "zcode-cli", "owner_face": "plugin-sync"}
                                 ],
                             )
                         ]
@@ -214,15 +214,17 @@ class TestStaleClasses:
         monkeypatch.setenv("HOME", str(tmp_path))
         pack = tmp_path / "integrations"
         _write_matrix(pack, _matrix_payload({}))
-        skills = tmp_path / ".copilot" / "skills"
-        skills.mkdir(parents=True)
+        # Surface: instructions — the copilot skills kind left the deploy map
+        # with the A2 retire, so verify's stale scan no longer covers it.
+        instructions = tmp_path / ".copilot" / "instructions"
+        instructions.mkdir(parents=True)
         mgr = IntegrationManager(version=__version__, home=tmp_path)
         cfg = load_targets(home=tmp_path)
         target = cfg.get("copilot")
         assert target is not None
-        src = sorted(mgr._all_pack_files()[ArtefactKind.SKILLS])[0]
-        rel = src.relative_to(mgr.pack_root / "skills")
-        dest = target.dest_for("skills", rel)
+        src = sorted(mgr._all_pack_files()[ArtefactKind.INSTRUCTIONS])[0]
+        rel = src.relative_to(mgr.pack_root / "instructions")
+        dest = target.dest_for("instructions", rel)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(f"{make_stamp('6.0.0')}\ntest\n", encoding="utf-8")
         result = _check(tmp_path, pack)
@@ -239,16 +241,19 @@ class TestStaleClasses:
         targets only (the verify loop's scope), and `update` removes
         exactly those orphans (live-verified 2026-12-18) — so the
         prescription names `vesma integration update` with its scope,
-        never the stale blanket «update will NOT remove it».
+        never the stale blanket «update will NOT remove it». (Surface:
+        instructions — the copilot skills kind retired from the deploy
+        map with A2; stamped duplicates on that retired surface belong to
+        ``vesma doctor heal``, which plans them via the HIM matrix.)
         """
         from vesma.cli.integration import make_stamp
 
         monkeypatch.setenv("HOME", str(tmp_path))
         pack = tmp_path / "integrations"
         _write_matrix(pack, _matrix_payload({}))
-        ghost = tmp_path / ".copilot" / "skills" / "vesma-ghost"
-        ghost.mkdir(parents=True)
-        (ghost / "SKILL.md").write_text(f"{make_stamp('6.23.2')}\nretired\n", encoding="utf-8")
+        ghost = tmp_path / ".copilot" / "instructions" / "vesma-ghost.md"
+        ghost.parent.mkdir(parents=True)
+        ghost.write_text(f"{make_stamp('6.23.2')}\nretired\n", encoding="utf-8")
         result = _check(tmp_path, pack)
         assert result.status is CheckStatus.WARN
         assert "orphan" in result.detail
@@ -288,3 +293,126 @@ class TestStaleClasses:
         before = snapshot(tmp_path)
         _check(tmp_path, pack)
         assert snapshot(tmp_path) == before
+
+
+class TestPluginOwnedFreshness:
+    """F2 residual fix (bug-pattern b236d930): freshness per OWNING face.
+
+    The old code judged every plugin-owned row by the machine-FRESHEST
+    sighting across ALL faces — a fresh sibling face hid a stale owning
+    face behind it (stale zcode-cache + fresh vscode read as fresh). The
+    fix maps the surface's ``owner_face`` tokens through
+    ``HIM_OWNER_FACE_CARRIERS`` and judges the owning sightings; an
+    unmapped token is an honest «unknown», never a manufactured verdict.
+    """
+
+    def _plugin_surface(self, owner_face: str = "plugin-sync") -> dict:
+        return _surface(
+            kind="plugins",
+            path="~/.zcode/cli/plugins/cache/agent-plugins/",
+            state_class="artifact_surface",
+            mutability="writable",
+            ownership={"managed_by": "plugin"},
+            discovery=[{"reader_face": "zcode-cli", "owner_face": owner_face}],
+        )
+
+    @staticmethod
+    def _install_zcode_carrier(home: Path, version: str) -> None:
+        manifest = (
+            home
+            / ".zcode"
+            / "cli"
+            / "plugins"
+            / "cache"
+            / "agent-plugins"
+            / "vesma"
+            / (version)
+            / ".zcode-plugin"
+            / "plugin.json"
+        )
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"name": "vesma", "version": version}), encoding="utf-8")
+
+    @staticmethod
+    def _install_vscode_carrier(home: Path, version: str) -> None:
+        carrier = (
+            home
+            / ".vscode"
+            / "agent-plugins"
+            / "github.com"
+            / "Korrnals"
+            / "vscode-plugins"
+            / "plugins"
+            / "vesma"
+        )
+        carrier.mkdir(parents=True)
+        (carrier / "plugin.json").write_text(
+            json.dumps({"name": "vesma", "version": version}), encoding="utf-8"
+        )
+
+    def test_mixed_face_fleet_judges_owning_face(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stale zcode-cache + FRESH vscode: the plugin-owned row reads STALE —
+        the fresh sibling face no longer hides the stale owner (the F2 blind
+        spot), so the machine-freshest input is gone from this branch."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        self._install_zcode_carrier(tmp_path, "5.9.9")  # stale owning face
+        self._install_vscode_carrier(tmp_path, "9999.0.0")  # fresh sibling face
+        pack = tmp_path / "integrations"
+        _write_matrix(pack, _matrix_payload({"zcode-cli": {"surfaces": [self._plugin_surface()]}}))
+        (tmp_path / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins").mkdir(
+            parents=True, exist_ok=True
+        )
+
+        result = _check(tmp_path, pack)
+
+        assert result.status is CheckStatus.WARN
+        assert "carrier-owned stale" in result.detail
+        assert "FRESHNESS: stale" in result.detail
+
+    def test_mapped_face_absent_is_honest_na(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Owning face mapped but no such carrier anywhere → honest n/a with
+        the probe coverage; a fresh sibling face cannot fake freshness here."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        self._install_vscode_carrier(tmp_path, "9999.0.0")  # fresh NON-owning face
+        pack = tmp_path / "integrations"
+        _write_matrix(pack, _matrix_payload({"zcode-cli": {"surfaces": [self._plugin_surface()]}}))
+        (tmp_path / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins").mkdir(
+            parents=True, exist_ok=True
+        )
+
+        result = _check(tmp_path, pack)
+
+        assert "FRESHNESS: n/a — no zcode-cache carrier detected (1 home(s) probed)" in (
+            result.detail
+        )
+        assert "carrier-owned stale" not in result.detail
+        assert result.status is CheckStatus.PASS
+
+    def test_unknown_owner_token_is_honest_unknown(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An owner token without a carrier-face mapping is reported as an
+        honest unknown — NEVER a manufactured stale/fresh verdict (F1 lesson)."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        self._install_zcode_carrier(tmp_path, "5.9.9")
+        pack = tmp_path / "integrations"
+        _write_matrix(
+            pack,
+            _matrix_payload({"zcode-cli": {"surfaces": [self._plugin_surface("future-channel")]}}),
+        )
+        (tmp_path / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins").mkdir(
+            parents=True, exist_ok=True
+        )
+
+        result = _check(tmp_path, pack)
+
+        assert (
+            "FRESHNESS: unknown — owning face future-channel has no carrier-face mapping"
+            in result.detail
+        )
+        assert "carrier-owned stale" not in result.detail
+        assert result.status is CheckStatus.PASS

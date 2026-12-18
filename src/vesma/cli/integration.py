@@ -335,8 +335,10 @@ ZCODE_CARRIER_SKILLS_NOTE = (
 #: plugin surface makes the flat CLI copies the visible duplicate layer
 #: the owner demolished. The zcode target's own skills dir is read only
 #: by the zcode harness (the zcode-carrier gate already covers it), and
-#: the copilot target keeps its native ``~/.copilot/skills`` story (the
-#: vscode carrier gate there is MCP-only). CLI-only machines — no
+#: the copilot target no longer deploys skills at all (amendment A2, the
+#: Phase 2 triple-surface retire — the carrier owns
+#: ``~/.copilot/skills``, stamped leftovers heal via ``vesma doctor
+#: heal``). CLI-only machines — no
 #: carrier of either face — keep the flat-copy behavior unchanged.
 AGENTS_COMPAT_SKILLS_TARGETS = frozenset({"agents"})
 
@@ -1891,12 +1893,34 @@ class IntegrationManager:
         ours when ANY file inside it does (the nested ``<name>/SKILL.md``
         layout). Content is read with ``errors="replace"`` — an undecodable
         payload simply never matches the stamp, never crashes the scan.
+
+        Symlink guard (security-class for the Phase 2 healer; review fix
+        round 2026-12-18): the scan never descends THROUGH a symlink —
+        neither a symlinked SUBDIRECTORY (``vesma-x/link -> elsewhere``
+        pointing at stamped content outside the entry) nor an ENTRY that
+        is itself a symlink to a directory with a stamped payload
+        (without the entry-level guard the ``is_dir()`` branch below
+        would read through the link into foreign content; the entry is
+        never provably ours then). Whether ``rglob`` follows directory
+        symlinks is interpreter-dependent (empirically it does NOT on
+        3.12/3.13-era CPython; the 3.13+ ``recurse_symlinks`` API makes
+        it a knob), so the child filter below stays ALWAYS-ON as
+        insurance: a no-op on interpreters that never follow, a hard
+        stop on any interpreter whose ``**`` starts following. The
+        entry's own top-level symlinked FILES still count — the
+        ``is_file()`` branch reads through a file symlink by design
+        (its payload is the link target's content — a stamp there IS a
+        stamp inside the entry).
         """
+        if entry.is_symlink() and not entry.is_file():
+            return False  # entry-level dir-symlink: never provably ours
         if entry.is_file():
             content = entry.read_text(encoding="utf-8", errors="replace")
             return read_stamp(content) is not None
         if entry.is_dir():
             for path in entry.rglob("*"):
+                if path.is_symlink() and not path.is_file():
+                    continue  # symlinked DIRECTORY: never descend
                 if not path.is_file():
                     continue
                 if read_stamp(path.read_text(encoding="utf-8", errors="replace")) is not None:

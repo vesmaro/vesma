@@ -40,7 +40,7 @@ vesma [GLOBAL-OPTIONS] SUBCOMMAND [SUBCOMMAND-OPTIONS] [ARGS]
 | [`auth`](#auth) | API bearer tokens (`auth token`) and TOTP 2FA (`auth totp`) |
 | [`integration`](#integration) | Deploy / verify the integration layer (`setup` / `update` / `verify` / `detect` / `uninstall`; full guide: [integration-guide.md](integration-guide.md)) |
 | [`completion`](#completion) | Install shell completion (bash / zsh / fish) |
-| [`doctor`](#doctor) | Diagnose the installation (`fix` / `paths` / `service` subcommands; checks: config, database, vault, …) |
+| [`doctor`](#doctor) | Diagnose the installation (`fix` / `paths` / `service` / `heal` subcommands; checks: config, database, vault, …) |
 | [`service`](#service) | Vesma service (USER profile): `install` / `uninstall` + supervisor control (`status` / `health` / `start` / `stop` / `restart` / `logs` / `run`); lifecycle verbs take NAME or `--all` in topological order |
 | [`service components`](#component-commands) | Component registry: `install` / `update` / `configs` / `status` — the canonical home of the former top-level component verbs |
 | [`system`](#system) | SYSTEM profile (FHS, root): `install` / `update` / `uninstall` — plus `doctor` and `config` (`set --file` is the only conffile write) |
@@ -971,6 +971,7 @@ vesma doctor [OPTIONS]
 vesma doctor fix [--dry-run] [--json]
 vesma doctor paths [--json]
 vesma doctor service [--json]
+vesma doctor heal [--apply] [--json] [--home PATH]
 ```
 
 | Option | Default | Description |
@@ -1028,6 +1029,24 @@ vesma doctor --json
 ```
 
 > **Deprecated flag forms.** `vesma doctor --fix` and `vesma doctor --paths` still work (scripts may depend on them) but are hidden aliases of the `fix` / `paths` subcommands and print a one-line deprecation hint on stderr. Move to the subcommand spellings.
+
+### `doctor heal`
+
+Phase 2 self-heal: moves OUR stamped duplicate artifacts (`vesma-*` prefix + `vesma-integration` stamp) off the healable skill surfaces (`~/.agents/skills`, `~/.copilot/skills`) into a timestamped backup (`~/.local/share/vesma/backups/skills-prune-<UTC>`) when a live plugin carrier owns the layer. Dry-run preview by default — `--apply` executes the plan; `--json` emits the machine-readable plan/outcome; `--home` points the healer at an alternate home (cross-environment use). Hard boundaries: read-only by design for `mcp.json`, every MCP/config file and every vendor-state surface — a refusal there is a refusal, never an edit. Every report carries the "verify after restart" mark for surfaces live harnesses may have cached. Exit codes: `0` = healed, clean, or nothing-to-heal with no skips; `1` = refusals (mcp/config guard, fail-closed matrix, mutation provenance gate) or a verification defect with automatic rollback; `2` = warnings only — out-of-scope stamped entries, or honest skip lines under `--apply` (stamp re-read on TOCTOU / rename refusal).
+
+```bash
+# Preview the plan — zero mutations
+vesma doctor heal
+
+# Execute the plan
+vesma doctor heal --apply
+
+# CI: machine-readable plan/outcome
+vesma doctor heal --json
+
+# Alternate home (cross-environments)
+vesma doctor heal --home /path/to/alt-home
+```
 
 ---
 
