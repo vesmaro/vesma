@@ -5,7 +5,7 @@
 # pins the snapshot for review and tests/test_him_vendor.py enforces
 # file-vs-pin integrity. No runtime fetch, by design (contract B1).
 source: "Korrnals/agent-plugins:tools/him/him.json"
-hub_merge_sha: "fc06b7464bb39b11b336ef334cb45b8cd1aff4a2"
+hub_merge_sha: "7127772415889580173c5528b243314f30da0ed1"
 snapshot_date: "2026-12-18"
-sha256: "17322f692ce72c0488a72dafb81083d3139c2412838eb7a945b870565a06afad"
+sha256: "a6eafe40053ef0f7a774c5815d4e9705f6687aff02a2b05d32a26e5d55dc911d"
 schema_version: 2
