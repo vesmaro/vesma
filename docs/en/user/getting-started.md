@@ -299,13 +299,14 @@ Every check prints PASS / WARN / FAIL with a concrete fix hint.
 Exit codes: `0` — healthy, `1` — at least one FAIL, `2` — warnings only.
 `--json` emits the results for scripts and CI.
 
-Three subcommands:
+Four subcommands:
 
 | Command | Purpose |
 |---------|---------|
 | `vesma doctor fix` | Auto-repairs WARN-level findings: stale integration files → `integration update`, unwired agents → `integration setup`, missing MCP registration → registration. `--dry-run` previews what would be fixed without executing. FAIL-level checks are never auto-fixed |
 | `vesma doctor service` | Checks the service installation against the layout contract (DR-01…DR-13): rights and ownership of directories, venv integrity, user-site leaks, venv uniqueness, unit drift. Read-only: findings carry a ready fix command, but the doctor never executes anything itself |
 | `vesma doctor paths` | The paths table — where every artifact lives (config, data dir, DB, vault, cache, completion) — without running any checks |
+| `vesma doctor heal` | Moves OUR stamped duplicate artifacts (`vesma-*` + `vesma-integration` stamp) off the healable skill surfaces (`~/.agents/skills`, `~/.copilot/skills`) into a timestamped backup when a live plugin carrier owns the layer; runs a composite verification with automatic rollback. Dry-run preview by default — `--apply` executes. Read-only by design for `mcp.json` and every vendor-state surface |
 
 > **Legacy spelling.** The old `vesma doctor --fix` flag is still accepted but prints a
 > deprecation hint — since 5.6.2 the canon is `vesma doctor fix` (a subcommand).

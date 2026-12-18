@@ -41,7 +41,7 @@ vesma [GLOBAL-OPTIONS] SUBCOMMAND [SUBCOMMAND-OPTIONS] [ARGS]
 | [`auth`](#auth) | Bearer-токены (`auth token`) и TOTP 2FA (`auth totp`) |
 | [`integration`](#integration) | Развёртывание / проверка слоя интеграции (полный гайд: [integration-guide.md](integration-guide.md)) |
 | [`completion`](#completion) | Установка shell-автодополнения (bash / zsh / fish) |
-| [`doctor`](#doctor) | Диагностика установки (субкоманды `fix` / `paths` / `service`; проверки: конфиг, база, vault, …) |
+| [`doctor`](#doctor) | Диагностика установки (субкоманды `fix` / `paths` / `service` / `heal`; проверки: конфиг, база, vault, …) |
 | [`service`](#service) | Служба Vesma (ПОЛЬЗОВАТЕЛЬСКИЙ профиль): `install` / `uninstall` + управление супервизором (`status` / `health` / `start` / `stop` / `restart` / `logs` / `run`); глаголы жизненного цикла принимают NAME или `--all` в топологическом порядке |
 | [`service components`](#команды-компонентов) | Реестр компонентов: `install` / `update` / `configs` / `status` — канонический домен бывших топ-левел компонентных глаголов |
 | [`system`](#system) | СИСТЕМНЫЙ профиль (FHS, root): `install` / `update` / `uninstall` — плюс `doctor` и `config` (`set --file` — единственная запись в conffile) |
@@ -1023,6 +1023,7 @@ vesma doctor [OPTIONS]
 vesma doctor fix [--dry-run] [--json]
 vesma doctor paths [--json]
 vesma doctor service [--json]
+vesma doctor heal [--apply] [--json] [--home PATH]
 ```
 
 | Опция | По умолчанию | Описание |
@@ -1080,6 +1081,24 @@ vesma doctor --json
 ```
 
 > **Устаревшие формы флагов.** `vesma doctor --fix` и `vesma doctor --paths` продолжают работать (скрипты могут на них опираться), но стали скрытыми алиасами субкоманд `fix` / `paths` и печатают однострочное предупреждение об устаревании в stderr. Переходите на субкоманды.
+
+### `doctor heal`
+
+Самолечение (Phase 2): переносит НАШИ штампованные дубли-артефакты (префикс `vesma-*` + штамп `vesma-integration`) со skills-поверхностей (`~/.agents/skills`, `~/.copilot/skills`) в timestamp-бэкап (`~/.local/share/vesma/backups/skills-prune-<UTC>`), когда слоем владеет живой плагинный носитель. По умолчанию — dry-run-превью: `--apply` исполняет план; `--json` отдаёт машиночитаемые plan/outcome; `--home` направляет команду самолечения в альтернативный home (кросс-окружения). Жёсткие границы: `mcp.json`, любые MCP/конфиг-файлы и все vendor-state поверхности — только чтение по конструкции; отказ там — это отказ, а не правка. Каждый отчёт несёт пометку «verify after restart» для поверхностей, которые живые харнесы могли закэшировать. Коды выхода: `0` — healed / чисто / нечего лечить без пропусков; `1` — отказы (mcp/config-guard, fail-closed матрица, provenance-гейт мутации) либо дефект проверки с автоматическим откатом; `2` — только предупреждения: out-of-scope штампованные записи либо честные skip-строки под `--apply` (re-read штампа по TOCTOU / отказ rename).
+
+```bash
+# Превью плана — ноль мутаций
+vesma doctor heal
+
+# Исполнить план
+vesma doctor heal --apply
+
+# CI: машиночитаемые plan/outcome
+vesma doctor heal --json
+
+# Альтернативный home (кросс-окружения)
+vesma doctor heal --home /path/to/alt-home
+```
 
 ---
 
