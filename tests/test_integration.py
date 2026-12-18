@@ -6132,6 +6132,14 @@ class TestAgentsSkillDuplicates:
         assert not IntegrationManager._entry_is_stamped_vesma(entry), (
             "a dir-symlink into stamped content does not prove ownership"
         )
+        # Entry-level dir-symlink (review P2, fix round 2026-12-18): the
+        # ENTRY ITSELF being a symlink to a stamped directory outside the
+        # surface must read the same — never provably ours.
+        linked_entry = skills / "vesma-linked"
+        linked_entry.symlink_to(outside, target_is_directory=True)
+        assert not IntegrationManager._entry_is_stamped_vesma(linked_entry), (
+            "an entry that is a dir-symlink to stamped content is never ours"
+        )
         result = mgr.prune_duplicate_skills()
         assert result.moved == (), "the symlink-carrying entry is never planned"
         assert entry.exists() and link.is_symlink(), "nothing is touched"

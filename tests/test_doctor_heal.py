@@ -16,7 +16,12 @@ directories.
 
 Hermeticity: every test runs under a fake ``HOME`` (tmp), the extra-homes
 env is cleared so the cross-home probe cannot leave the fixture, and the
-MCP probe is ALWAYS the injectable seam (a real server is never spawned).
+MCP probe is sealed by an AUTOUSE fixture (``vesma.cli.healer
+.probe_mcp_server`` is replaced for every test in this module — a real
+``vesma mcp-server`` subprocess is never spawned, not even by CLI-level
+``--apply`` tests whose Healer is built without an explicit seam; the
+RED tests keep control through the CONSTRUCTOR seam, which overrides
+the sealed module default).
 """
 
 from __future__ import annotations
@@ -40,6 +45,27 @@ from vesma.cli.integration import (
     stamp_content,
 )
 from vesma.cli.main import app
+
+
+@pytest.fixture(autouse=True)
+def _seal_mcp_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seal the MCP smoke probe for EVERY test in this module (QA-F1).
+
+    ``doctor heal --apply`` runs the composite verifier, whose default
+    leg-2 spawns a real ``vesma mcp-server`` subprocess (Popen spy:
+    6 spawns over 3 suite runs — the installed release binary, not a
+    fixture). A real server must never spawn under tests; the module
+    default is replaced here, and a test that needs a RED probe injects
+    it through the Healer CONSTRUCTOR seam (which overrides the module
+    default), so RED tests stay RED-managed.
+    """
+    monkeypatch.setattr(
+        "vesma.cli.healer.probe_mcp_server",
+        lambda vesma_bin=None, timeout_s=15: McpProbeResult(
+            True, 3, "initialize ok, tools/list = 3 tool(s) (autouse seal)"
+        ),
+    )
+
 
 runner = CliRunner()
 
@@ -77,8 +103,7 @@ def _matrix(surfaces: dict[str, list[dict]]) -> dict:
     }
 
 
-@pytest.fixture
-def heal_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+def _build_heal_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     """A fake served home + a vendored matrix with the two healable surfaces."""
     home = tmp_path / "home"
     home.mkdir()
@@ -101,6 +126,11 @@ def heal_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
         encoding="utf-8",
     )
     return home, pack
+
+
+@pytest.fixture
+def heal_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    return _build_heal_env(tmp_path, monkeypatch)
 
 
 def _healer(home: Path, pack: Path, *, probe=_ok_probe) -> Healer:
@@ -327,11 +357,12 @@ class TestApplyMoveJournalManifest:
         assert moves[0]["dest"] == str(dest)
         assert moves[0]["checksum"], "the tree checksum rides the journal line"
         assert moves[0]["version"] == VERSION
-        # Manifest inside the backup dir.
-        manifest = dest.parent / "heal-run.manifest.json"
+        # Manifest inside the backup dir — name carries the run_id
+        # (two applies in one second must never overwrite each other).
+        manifest = dest.parent / f"heal-run-{moves[0]['run_id']}.manifest.json"
         payload = json.loads(manifest.read_text(encoding="utf-8"))
         assert payload["version"] == VERSION
-        assert payload["run_id"]
+        assert payload["run_id"] == moves[0]["run_id"]
         assert len(payload["moved"]) == 1
         assert payload["moved"][0]["checksum"] == moves[0]["checksum"]
         assert outcome.journal_path == journal
@@ -423,6 +454,11 @@ class TestExdev:
         assert a.exists(), "the entry stays in place when rename cannot run"
         assert "rename failed" in outcome.skipped_rows[0]
         assert "honest skip" in outcome.skipped_rows[0]
+        # (review fix round): the OS refusal carries errno/strerror, not
+        # just the exception class — an operator can grep the real cause.
+        import errno as errno_mod
+
+        assert f"errno {errno_mod.EXDEV}" in outcome.skipped_rows[0]
 
 
 class TestRollback:
@@ -536,6 +572,10 @@ class TestTtl:
         assert [str(p.path) for p in plan.purges] == [str(old)]
         assert plan.purges[0].proof == "stamped vesma-* content"
         assert foreign_named.exists(), "dry-run/plan deletes nothing"
+        assert old.exists(), (
+            "QA-F5: expired+proven dir survives the dry-run itself "
+            "(scheduled in plan.purges, nothing removed from disk)"
+        )
 
         outcome = healer.apply(plan)
 
@@ -586,26 +626,28 @@ class TestTtl:
 
 
 def _patch_vendored_matrix(monkeypatch: pytest.MonkeyPatch, pack: Path) -> None:
-    """Point the CLI's vendored-matrix resolution at the fixture pack AND
-    seal the MCP smoke probe behind the injectable seam.
+    """Point the CLI's vendored-matrix resolution at the fixture pack,
+    with the fixture standing in as a TRUSTED provenance root.
 
     ``doctor heal`` builds its Healer against the vendored copy (resolve
     ladder, no CLI override — the matrix is release-pinned); tests patch
     the same ``resolve_him_matrix`` seam the HIM-surface tests use. The
-    probe patch is NOT cosmetic: ``--apply`` runs the composite verifier,
-    whose default leg-2 spawns a real ``vesma mcp-server`` subprocess —
-    a real server must NEVER spawn under tests (hermeticity discipline),
-    and its startup timing made the suite order-dependent (flake 2026-12-18).
+    provenance gate (:func:`vesma.cli.healer._trusted_matrix_path`) is
+    patched along so the fixture pack acts as an explicit trusted root —
+    the production equivalent of ``--matrix-root``. Tests that pin the
+    gate itself patch ONLY ``resolve_him_matrix`` (see
+    TestMatrixProvenance): the real trusted-rung check then sees a
+    planted path and refuses.
+    (The MCP probe seal lives in the module-level AUTOUSE fixture — every
+    test here gets it without opting in.)
     """
     monkeypatch.setattr(
         "vesma.cli.healer.him_reader.resolve_him_matrix",
         lambda pack_root=None: pack / "him.json",
     )
     monkeypatch.setattr(
-        "vesma.cli.healer.probe_mcp_server",
-        lambda vesma_bin=None, timeout_s=15: McpProbeResult(
-            True, 3, "initialize ok, tools/list = 3 tool(s) (seam)"
-        ),
+        "vesma.cli.healer._trusted_matrix_path",
+        lambda matrix_root=None: pack / "him.json",
     )
 
 
@@ -758,3 +800,476 @@ class TestCli:
         moved_src, moved_dest = payload["outcome"]["moved"][0]
         assert moved_src == str(legacy.parent)
         assert Path(moved_dest, "SKILL.md").read_text(encoding="utf-8") == content
+
+
+class TestEntrySymlinks:
+    """P2 (review fix round 2026-12-18): an ENTRY that is itself a symlink
+    to a stamped directory is never provably ours — the plan-level guard,
+    the TOCTOU recheck and the TTL ownership proof all ride the same
+    ``_entry_is_stamped_vesma`` one-liner."""
+
+    def test_entry_symlink_to_stamped_dir_is_never_planned(
+        self, heal_env: tuple[Path, Path]
+    ) -> None:
+        home, pack = heal_env
+        _install_vscode_carrier(home)
+        stash = home / "outside-stash" / "vesma-real" / "SKILL.md"
+        stash.parent.mkdir(parents=True)
+        stash.write_text(stamp_content("# stamped outside\n", "6.23.1"), encoding="utf-8")
+        (home / ".agents" / "skills").mkdir(parents=True)
+        link = home / ".agents" / "skills" / "vesma-linked"
+        link.symlink_to(stash.parent, target_is_directory=True)
+
+        plan = _healer(home, pack).plan()
+        agents = {s.declared: s for s in plan.surfaces}["~/.agents/skills"]
+        assert agents.entries == (), "a dir-symlink entry is never planned"
+        assert "vesma-linked" in agents.skipped, "honestly named among the kept entries"
+
+        outcome = _healer(home, pack).apply(plan)
+
+        assert outcome.moved == []
+        assert outcome.defect is None
+        assert not (home / ".local" / "share" / "vesma" / "backups").exists(), (
+            "no backup directory is ever created for a symlink-only plan"
+        )
+        assert link.is_symlink() and stash.exists(), "nothing is touched"
+
+
+class TestPresenceNotFreshness:
+    """QA-F4: the duplicate predicate is PRESENCE, never freshness."""
+
+    def test_fresh_carrier_still_plans_the_transfer(self, heal_env: tuple[Path, Path]) -> None:
+        """A carrier at least as new as the release still OWNS the layer —
+        the flat copies are still duplicates and still relocate. A
+        regression that adds a freshness condition to the predicate (and
+        keeps stale duplicates alive under a fresh carrier) fails here."""
+        home, pack = heal_env
+        _install_vscode_carrier(home, version="9999.0.0")  # >= release 9.9.9
+        stamped = _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        plan = _healer(home, pack).plan()
+
+        agents = {s.declared: s for s in plan.surfaces}["~/.agents/skills"]
+        assert agents.carrier_present
+        assert [entry.source for entry in agents.entries] == [stamped.parent], (
+            "FRESH carrier — the transfer is still planned (presence, not freshness)"
+        )
+
+
+class TestMatrixProvenance:
+    """SecB/Sec (review fix round 2026-12-18): matrix PROVENANCE gates the
+    mutation — a matrix resolved through the loader's CWD/ancestor
+    fallback rungs is read-only-safe but never mutation-safe."""
+
+    def test_provenance_trusted_from_repo_source_tree(self) -> None:
+        """(18) In the normal layouts (this repo's source tree, or a
+        packaged install) the resolved matrix IS a trusted rung — the
+        gate never fires for an honest machine."""
+        from vesma.cli.healer import _trusted_matrix_path
+
+        trusted = _trusted_matrix_path(None)
+        assert trusted is not None, "the vendored matrix resolves to a trusted rung"
+        assert trusted.name == "him.json"
+        assert "integrations" in trusted.as_posix()
+
+    def test_explicit_matrix_root_is_trusted(self, heal_env: tuple[Path, Path]) -> None:
+        home, pack = heal_env
+        assert _healer(home, pack).matrix_provenance() == (pack / "him.json")
+
+    def test_apply_refuses_planted_cwd_matrix(self, tmp_path: Path) -> None:
+        """A CWD-planted him.json: dry-run may READ it, apply REFUSES."""
+        planted = tmp_path / "cwd" / "integrations" / "him.json"
+        planted.parent.mkdir(parents=True)
+        planted.write_text(json.dumps(_matrix({})), encoding="utf-8")
+        home = tmp_path / "home"
+        home.mkdir()
+
+        import vesma.cli.healer as healer_mod
+
+        monkey = pytest.MonkeyPatch()
+        monkey.setattr(
+            "vesma.cli.healer.him_reader.resolve_him_matrix",
+            lambda pack_root=None: planted,
+        )
+        try:
+            healer = healer_mod.Healer(home, version=VERSION)
+            plan = healer.plan()  # read-only: proceeds
+            assert plan.matrix_schema_version == 2
+            with pytest.raises(healer_mod.HealerRefusedError):
+                healer.apply(plan)
+        finally:
+            monkey.undo()
+
+    def test_cli_apply_refuses_planted_matrix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CLI-level SecB pin: --apply over a planted matrix → exit 1,
+        machine untouched; the dry-run of the SAME matrix renders with a
+        provenance warning line."""
+        planted = tmp_path / "integrations" / "him.json"
+        planted.parent.mkdir(parents=True)
+        planted.write_text(
+            json.dumps(_matrix({"vscode-copilot": [_surface("~/.agents/skills/")]})),
+            encoding="utf-8",
+        )
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / ".agents" / "skills").mkdir(parents=True)
+        _install_vscode_carrier(home)
+        _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+        monkeypatch.setattr(
+            "vesma.cli.healer.him_reader.resolve_him_matrix",
+            lambda pack_root=None: planted,
+        )
+        # NOTE: _trusted_matrix_path is deliberately NOT patched here —
+        # the real trusted-rung check must see the planted path.
+
+        dry = runner.invoke(app, ["doctor", "heal", "--home", str(home)])
+        assert dry.exit_code == 0, dry.output
+        assert "matrix provenance unproven" in dry.output
+
+        applied = runner.invoke(app, ["doctor", "heal", "--home", str(home), "--apply"])
+        assert applied.exit_code == 1
+        assert "mutation gate" in applied.output
+        assert not (home / ".local" / "share" / "vesma" / "backups").exists()
+
+
+class TestFsHardening:
+    """SecC (review fix round 2026-12-18): the healer's own state rides the
+    repo fs-hardening convention — backups root 0700, journal and manifest
+    0600 (``vesma.fs_hardening`` helpers, narrow-if-wider)."""
+
+    def test_backup_state_is_private(self, heal_env: tuple[Path, Path]) -> None:
+        home, pack = heal_env
+        _install_vscode_carrier(home)
+        _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        outcome = _healer(home, pack).apply(_healer(home, pack).plan())
+
+        assert outcome.moved
+        backups = home / ".local" / "share" / "vesma" / "backups"
+        assert backups.stat().st_mode & 0o777 == 0o700
+        assert (backups / "heal-journal.jsonl").stat().st_mode & 0o777 == 0o600
+        manifest = next(backups.glob("skills-prune-*/heal-run-*.manifest.json"))
+        assert manifest.stat().st_mode & 0o777 == 0o600
+
+
+class TestManifestOwnership:
+    """CR (review fix round): the per-run manifest name carries the run_id —
+    two applies never overwrite each other's record — and the TTL
+    ownership proof accepts BOTH the current and the legacy manifest
+    names."""
+
+    def test_proof_accepts_run_id_manifest_and_legacy_name(
+        self, heal_env: tuple[Path, Path]
+    ) -> None:
+        home, pack = heal_env
+        _install_vscode_carrier(home)
+        _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        outcome = _healer(home, pack).apply(_healer(home, pack).plan())
+
+        backup_dir = outcome.moved[0][1].parent
+        assert outcome.manifest_path is not None
+        assert outcome.manifest_path.name == (
+            f"heal-run-{json.loads(outcome.manifest_path.read_text(encoding='utf-8'))['run_id']}"
+            ".manifest.json"
+        )
+        healer = _healer(home, pack)
+        assert healer._ownership_proof(backup_dir) == "heal-run manifest present"
+        legacy = backup_dir / "heal-run.manifest.json"
+        outcome.manifest_path.rename(legacy)
+        assert healer._ownership_proof(backup_dir) == "heal-run manifest present", (
+            "older backups keep proving ownership via the legacy exact name"
+        )
+
+
+def _leg1_report(healer: Healer, resolved: Path, tolerated: set[str], moved) -> str:
+    from vesma.cli.healer import HealSurfacePlan
+
+    surface = HealSurfacePlan(
+        declared="~/.agents/skills",
+        resolved=resolved,
+        owning_faces=frozenset({"vscode"}),
+    )
+    return healer._verify_stamps(
+        run_id="pin-run",
+        healed_surfaces=(surface,),
+        tolerated={"~/.agents/skills": tolerated},
+        moved=moved,
+    )
+
+
+class TestVerifierLeg1Red:
+    def test_leftover_stamped_entry_is_red(self, heal_env: tuple[Path, Path]) -> None:
+        home, pack = heal_env
+        _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+        healer = _healer(home, pack)
+
+        report = _leg1_report(healer, home / ".agents" / "skills", set(), ())
+
+        assert report.startswith("RED"), report
+        assert "vesma-recall" in report
+
+    def test_missing_journal_line_is_red(self, heal_env: tuple[Path, Path]) -> None:
+        home, pack = heal_env
+        healer = _healer(home, pack)
+        ghost_dest = home / "nowhere" / "vesma-recall"
+
+        report = _leg1_report(
+            healer,
+            home / ".agents" / "skills",
+            set(),
+            ((home / ".agents" / "skills" / "vesma-recall", ghost_dest),),
+        )
+
+        assert report.startswith("RED"), report
+        assert "journal incomplete" in report
+
+    def test_clean_surface_and_full_journal_is_ok(self, heal_env: tuple[Path, Path]) -> None:
+        home, pack = heal_env
+        healer = _healer(home, pack)
+
+        report = _leg1_report(healer, home / ".agents" / "skills", set(), ())
+
+        assert report.startswith("OK"), report
+
+
+class TestTtlJournalAndForeignGrammar:
+    """CR (7) + QA-F2 (review fix round): the TTL purge journals the OUTCOME
+    (never a removal that did not happen), and the grammar regex is the
+    ONLY namespace gate — a parseable date suffix without the grammar
+    never gets purged."""
+
+    def test_failed_rmtree_journals_ttl_purge_failed(
+        self, heal_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home, pack = heal_env
+        backups = home / ".local" / "share" / "vesma" / "backups"
+        old_name = "skills-prune-" + (
+            datetime.now(UTC) - timedelta(days=HEALER_BACKUP_TTL_DAYS + 2)
+        ).strftime("%Y%m%dT%H%M%SZ")
+        old = self._make_backup(home, old_name, stamped=True)
+
+        import errno as errno_mod
+
+        import vesma.cli.healer as healer_mod
+
+        def refused_rmtree(path: object) -> None:
+            raise OSError(errno_mod.EACCES, "Permission denied")
+
+        monkeypatch.setattr(healer_mod.shutil, "rmtree", refused_rmtree)
+        outcome = _healer(home, pack).apply(_healer(home, pack).plan())
+
+        assert old.exists(), "the directory stays"
+        assert outcome.purged == []
+        assert any("ttl-purge-failed" in row for row in outcome.skipped_rows)
+        lines = [
+            json.loads(line)
+            for line in (backups / "heal-journal.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        assert [line["action"] for line in lines] == ["ttl-purge-failed"], (
+            "a failed purge never leaves a '<removed>' line behind"
+        )
+        assert lines[0]["dest"] == "<remained>"
+
+    def test_non_grammar_name_with_parseable_date_survives(
+        self, heal_env: tuple[Path, Path]
+    ) -> None:
+        """QA-F2: ``vacation-20250101T000000Z`` parses as a date but is NOT
+        our namespace grammar — it survives and is named in kept_foreign
+        (a regex regression toward date-only matching would purge it)."""
+        home, pack = heal_env
+        backups = home / ".local" / "share" / "vesma" / "backups"
+        vacation = backups / "vacation-20250101T000000Z"
+        vacation.mkdir(parents=True)
+        (vacation / "photo.txt").write_text("not ours\n", encoding="utf-8")
+
+        plan = _healer(home, pack).plan()
+
+        assert plan.purges == ()
+        assert any("vacation-20250101T000000Z" in row for row in plan.kept_foreign)
+        assert vacation.exists()
+
+    @staticmethod
+    def _make_backup(home: Path, name: str, *, stamped: bool) -> Path:
+        backup = home / ".local" / "share" / "vesma" / "backups" / name
+        backup.mkdir(parents=True)
+        if stamped:
+            skill = backup / "vesma-recall" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text(stamp_content("# pruned duplicate\n", "6.23.0"), encoding="utf-8")
+        return backup
+
+
+class TestCliExitSemantics:
+    """CR (9, review fix round): «0 = clean» never lies — an apply with
+    honest skip rows is a WARNING run (exit 2)."""
+
+    def test_apply_with_skipped_rows_exits_two(
+        self, heal_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import errno as errno_mod
+
+        import vesma.cli.healer as healer_mod
+
+        home, pack = heal_env
+        _patch_vendored_matrix(monkeypatch, pack)
+        _install_vscode_carrier(home)
+        _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        def exdev_rename(src: object, dst: object) -> None:
+            raise OSError(errno_mod.EXDEV, "Invalid cross-device link")
+
+        monkeypatch.setattr(healer_mod.os, "rename", exdev_rename)
+
+        result = runner.invoke(app, ["doctor", "heal", "--home", str(home), "--json", "--apply"])
+
+        assert result.exit_code == 2, result.output
+        payload = json.loads(result.output)
+        assert payload["exit_code"] == 2
+        assert payload["outcome"]["moved"] == []
+        assert payload["outcome"]["skipped_rows"], "the honest skip rides the JSON"
+        assert payload["outcome"]["defect"] is None, "a skip is a warning, not a defect"
+
+
+class TestPredicateScalesOnBigMatrix:
+    """R2 addendum (review fix round 2026-12-18, anti-regression over the
+    enriched matrix — 72 artifact_surface skills faces in main): the
+    state_class gate is only the DOOR to the exact-key table. Selection
+    of ELEMENTS stays stamp+prefix ONLY, on the two exact keys; every
+    other artifact_surface skills surface is out-of-scope rows and never
+    enters the plan."""
+
+    @staticmethod
+    def _big_matrix_payload() -> dict:
+        filler = [
+            {
+                "kind": "skills",
+                "path": f"~/.filler{i:02d}/skills",
+                "scope": "user",
+                "state_class": "artifact_surface",
+                "mutability": "writable",
+                "ownership": {"managed_by": "user"},
+                "discovery": [{"reader_face": f"harness-{i:02d}", "owner_face": "user"}],
+            }
+            for i in range(70)
+        ]
+        newface = {
+            "kind": "skills",
+            "path": "~/.newface/skills",
+            "scope": "user",
+            "state_class": "artifact_surface",
+            "mutability": "writable",
+            "ownership": {"managed_by": "plugin"},
+            "discovery": [{"reader_face": "new-harness", "owner_face": "new-unknown-face"}],
+        }
+        return _matrix(
+            {
+                "filler-harness": [*filler, newface],
+                "vscode-copilot": [_surface("~/.agents/skills/"), _surface("~/.copilot/skills/")],
+            }
+        )
+
+    def test_only_exact_keys_reach_the_plan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home, pack = _build_heal_env(tmp_path, monkeypatch)
+        (pack / "him.json").write_text(json.dumps(self._big_matrix_payload()), encoding="utf-8")
+        _install_vscode_carrier(home)
+        # Stamped duplicates on 5 fillers + the newface surface: named
+        # out-of-scope, never planned.
+        for i in range(5):
+            _seed_stamped(home, f".filler{i:02d}/skills/vesma-filler/SKILL.md")
+        _seed_stamped(home, ".newface/skills/vesma-newface/SKILL.md")
+        agents_dup = _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+        copilot_dup = _seed_stamped(home, ".copilot/skills/vesma-search/SKILL.md")
+
+        plan = _healer(home, pack).plan()
+
+        assert {s.declared for s in plan.surfaces} == {"~/.agents/skills", "~/.copilot/skills"}
+        by_surface = {s.declared: s for s in plan.surfaces}
+        assert [e.source for e in by_surface["~/.agents/skills"].entries] == [agents_dup.parent]
+        assert [e.source for e in by_surface["~/.copilot/skills"].entries] == [copilot_dup.parent]
+        assert len(plan.out_of_scope) == 6, "5 fillers + newface, each naming its stamped entry"
+        assert sum("filler" in row for row in plan.out_of_scope) == 5
+        assert sum("newface" in row for row in plan.out_of_scope) == 1
+
+    def test_unknown_new_owner_face_is_honest_in_doctor(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Doctor side of the R2 addendum: a plugin-managed surface whose
+        owner_face token is unknown to the mapping renders an honest
+        «unknown» — never a manufactured verdict on the enriched matrix."""
+        from vesma.cli.doctor import CheckStatus, _check_him_surfaces
+
+        home, pack = _build_heal_env(tmp_path, monkeypatch)
+        (pack / "him.json").write_text(json.dumps(self._big_matrix_payload()), encoding="utf-8")
+        (home / ".newface" / "skills").mkdir(parents=True)
+
+        result = _check_him_surfaces(home=home, matrix_root=pack)
+
+        assert result.status is CheckStatus.PASS
+        assert (
+            "FRESHNESS: unknown — owning face new-unknown-face has no carrier-face mapping"
+            in result.detail
+        )
+        assert "carrier-owned stale" not in result.detail
+
+
+class TestHostileDiscoveryFieldsIgnored:
+    """R2 addendum (review fix round 2026-12-18): the reader validates
+    path-safety on ``surface.path`` ONLY — ``discovery[].path`` and
+    ``version_source.path`` are forward-tolerated and never consumed. If
+    the healer EVER starts consuming those fields, this pin MUST fail
+    (hostile paths would flow into planning/moves)."""
+
+    @staticmethod
+    def _payload(hostile: bool) -> dict:
+        discovery = [
+            {
+                "reader_face": "vscode-copilot",
+                "owner_face": "user",
+                **({"path": "/abs/evil"} if hostile else {}),
+            },
+            {
+                "reader_face": "codex-agents",
+                "owner_face": "user",
+                **({"path": "../evil"} if hostile else {}),
+            },
+        ]
+        version_source = (
+            {"kind": "manifest", "path": "../../evil"} if hostile else {"kind": "manifest"}
+        )
+        surf = _surface("~/.agents/skills/")
+        surf["discovery"] = discovery
+        surf["version_source"] = version_source
+        return _matrix({"vscode-copilot": [surf]})
+
+    def test_hostile_fields_are_forward_tolerated_and_unused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dataclasses import asdict
+
+        from vesma.him import reader as him_reader
+
+        home, pack = _build_heal_env(tmp_path, monkeypatch)
+        _install_vscode_carrier(home)
+        stamped = _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        # The reader does NOT refuse the hostile shape (forward tolerance).
+        (pack / "him.json").write_text(json.dumps(self._payload(hostile=True)), encoding="utf-8")
+        matrix = him_reader.load_him_matrix(pack)
+        assert matrix.schema_version == 2
+
+        hostile_plan = _healer(home, pack).plan()
+
+        (pack / "him.json").write_text(json.dumps(self._payload(hostile=False)), encoding="utf-8")
+        benign_plan = _healer(home, pack).plan()
+
+        assert hostile_plan == benign_plan, "the healer does not consume discovery/source paths"
+        assert [e.source for e in hostile_plan.surfaces[0].entries] == [stamped.parent]
+        blob = json.dumps(asdict(hostile_plan), default=str)
+        assert "/abs/evil" not in blob and "../evil" not in blob, (
+            "hostile tokens must never reach the plan/outcome payload"
+        )
