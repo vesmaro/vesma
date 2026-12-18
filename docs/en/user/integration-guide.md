@@ -219,6 +219,11 @@ skill twice. The repair is one command:
 vesma integration setup --prune-duplicates
 ```
 
+Run this **before** the next full `setup`/`update`: under a live carrier
+a full setup removes the stamped copies outright — deleted, without a
+backup — and after that sweep there is nothing left for the prune to
+move.
+
 This is a **prune-only run**: no deploy, no MCP registration, no agent
 wiring. Every stamped `vesma-*` duplicate in `~/.agents/skills/` is
 **moved** (never deleted) into a timestamped backup directory:
