@@ -37,6 +37,7 @@ from vesma.cli.integration import (
     DeployStatus,
     IntegrationManager,
     VerifyResult,
+    freshness_against,
     load_targets,
 )
 
@@ -363,6 +364,43 @@ def detect_cmd(
     )
 
 
+def _report_carrier_redirects(results: list[DeployResult]) -> bool:
+    """Print the A1 redirect-refresh report. True when any redirect exists.
+
+    A1 redirect-refresh (6.23.4, Phase 1): a carrier-owned surface whose
+    owning carrier needs a refresh is never silently skipped — the
+    refresh belongs to the OWNING channel. This gate REPORTS the exact
+    command per redirect row and the caller exits 3 (loud,
+    non-auto-executing; auto-execution is a Phase 2 decision). Row
+    freshness is per-row honest (review F1): a proven-stale carrier
+    reads «older than this release», an unknown-freshness one
+    (unreadable manifest or cross-scheme version line —
+    ``freshness_against``) reads «freshness unknown» — the header stays
+    neutral because the report never knows which rows it holds until it
+    renders them.
+    """
+    redirects = [row for result in results for row in result.redirects]
+    if not redirects:
+        return False
+    console.print(
+        f"\n[red]⚠ {len(redirects)} carrier-owned surface(s) need a refresh through "
+        "their owning channel (A1 redirect, NOT auto-executed):[/red]"
+    )
+    for row in redirects:
+        version = row.carrier_version or "unknown"
+        state = freshness_against(row.carrier_version, __version__)
+        freshness = "older than this release" if state == "stale" else "freshness unknown"
+        console.print(
+            f"  • {row.target}/{row.kind} — carrier v{version} "
+            f"({freshness}; face {row.face}) in {row.carrier_home}"
+        )
+        console.print(f"    [bold]refresh: {row.command}[/bold]")
+    console.print(
+        "[dim]  nothing was written beside a carrier; auto-execution is a Phase 2 decision.[/dim]"
+    )
+    return True
+
+
 @integration_app.command(name="setup")
 def setup_cmd(
     target: Annotated[
@@ -468,6 +506,13 @@ def setup_cmd(
     ruling, board card ``vesma-integration-setup-default-all``). A failure
     on one target is reported loudly and never blocks the remaining
     targets (issue #448).
+
+    Exit codes: ``0`` success, ``1`` a target had issues, ``3`` the A1
+    redirect-refresh live gate — a live plugin carrier serving a surface
+    is OLDER than this release, so the refresh belongs to the owning
+    channel (``plugin-sync install`` / the hub release train); the gate
+    reports the exact command per surface and never auto-executes it
+    (Phase 2 decides auto-execution).
     """
     if wire_agents and no_wire_agents:
         console.print("[red]--wire-agents and --no-wire-agents are mutually exclusive.[/red]")
@@ -488,6 +533,7 @@ def setup_cmd(
 
     mgr = _manager(home=home)
     failed: list[str] = []
+    results: list[DeployResult] = []
 
     for name in targets:
         if dry_run:
@@ -506,6 +552,7 @@ def setup_cmd(
             console.print(f"[red]✗ Target {name}: {exc}[/red]")
             failed.append(name)
             continue
+        results.append(result)
         _print_deploy_result(result, dry_run=dry_run)
 
         if result.mcp_note and not result.mcp_registered and not no_mcp and not dry_run:
@@ -530,6 +577,14 @@ def setup_cmd(
                 _run_agent_wiring(to_wire, mode=mode, dry_run=dry_run)
             else:
                 console.print("[dim]All agents already wired (or skipped via tool_profile).[/dim]")
+
+    # A1 redirect-refresh live gate (6.23.4 Phase 1): stale carrier-owned
+    # surfaces must be refreshed through their owning channel — report +
+    # exit 3, never auto-executed. Takes precedence over the generic
+    # failure exit: the gate IS the reason this run's deploy contract
+    # did not complete.
+    if _report_carrier_redirects(results):
+        raise typer.Exit(3)
 
     if failed:
         console.print(
@@ -556,17 +611,26 @@ def update_cmd(
     """Update already-deployed files to the current package version.
 
     Uses the version stamp to detect stale files. Only files carrying an
-    outdated vesma-integration stamp are touched.
+    outdated vesma-integration stamp are touched. Exits ``3`` when a live
+    plugin carrier serving a surface is OLDER than this release (the A1
+    redirect-refresh gate: the refresh belongs to the owning channel —
+    the report names the exact command; nothing is auto-executed).
     """
     targets = _resolve_targets(target, home)
     if not targets:
         return
 
     mgr = _manager(home=home)
+    results: list[DeployResult] = []
     for name in targets:
         console.print(f"Updating target: [bold]{name}[/bold]")
         result = mgr.update(name, dry_run=dry_run)
+        results.append(result)
         _print_deploy_result(result, dry_run=dry_run)
+
+    # A1 redirect-refresh live gate (6.23.4 Phase 1) — report + exit 3.
+    if _report_carrier_redirects(results):
+        raise typer.Exit(3)
 
     # cli-audit 2026-10-08 (P3): a dry run must not claim completion.
     if dry_run:

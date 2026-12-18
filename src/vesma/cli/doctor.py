@@ -484,8 +484,6 @@ def _check_mcp_server() -> CheckResult:
     from vesma.cli.integration import (
         MCP_SERVER_KEY,
         ZCODE_CARRIER_TARGETS,
-        find_plugin_carrier,
-        find_zcode_plugin_carrier,
         load_targets,
         read_stamp,
     )
@@ -541,10 +539,14 @@ def _check_mcp_server() -> CheckResult:
     # registration carrier: the Copilot harness config below is the only
     # user-level one. A vesma key found here is a STALE entry left by older
     # releases or the legacy script; it is reported as informational,
-    # non-blocking wording pointing at `vesma integration update` (setup and
-    # update remove it). A clean surface gets NO vesma note at all — the
-    # file is still scanned for the legacy mnemos diagnostic. Scanned only
-    # when the file exists, so MCP-less registries stay "n/a" green.
+    # non-blocking wording whose prescription is CONDITIONAL on the
+    # generic-copilot target being detected (6.23.4 doctor-honesty wave):
+    # the cleanup leg only runs for a detected target, so an undetected
+    # machine gets the honest "no command reaches it until the Phase 2
+    # heal" wording instead of a lying «run update». A clean surface gets
+    # NO vesma note at all — the file is still scanned for the legacy
+    # pre-rebrand diagnostic. Scanned only when the file exists, so MCP-less
+    # registries stay "n/a" green.
     from vesma.cli.memory_status import COPILOT_MCP_CONFIG, VSCODE_MCP_CONFIG
 
     vscode_cfg = VSCODE_MCP_CONFIG.expanduser()
@@ -559,10 +561,27 @@ def _check_mcp_server() -> CheckResult:
         elif MCP_SERVER_KEY in seen:
             # Stale single-carrier data, not a registration: never sets
             # vesma_seen (the harness config below decides the verdict).
-            notes.append(
-                "vscode-editor: stale vesma entry — single-carrier since 6.x; "
-                "run `vesma integration update` to remove"
-            )
+            # Honest prescription (6.23.4 doctor-honesty wave): the entry
+            # is removed by the generic-copilot cleanup leg, which only
+            # runs for a DETECTED generic-copilot target — the default
+            # `update` (all detected) and an explicit `--target` are both
+            # skipped for an undetected target, so the prescription is
+            # conditional instead of blanket-lying.
+            gc_target = cfg.get("generic-copilot")
+            if gc_target is not None and gc_target.is_detected():
+                notes.append(
+                    "vscode-editor: stale vesma entry — single-carrier since 6.x; "
+                    "run `vesma integration update --target generic-copilot` to remove "
+                    "(the target is detected on this machine)"
+                )
+            else:
+                notes.append(
+                    "vscode-editor: stale vesma entry — single-carrier since 6.x; "
+                    "NO `vesma integration` command reaches it while generic-copilot "
+                    "is undetected (detect path ~/.config/Code/User/prompts missing) — "
+                    "removal lands with the Phase 2 heal; the surface is "
+                    "upstream-deprecated (editor removal announced Feb 2027)"
+                )
         if seen is not None and _legacy_mcp_key_present(vscode_cfg, "vscode"):
             notes.append(
                 "vscode-editor (Local harness; upstream removal Feb 2027): "
@@ -592,20 +611,33 @@ def _check_mcp_server() -> CheckResult:
             notes.append("copilot (harness): stale legacy mnemos key — no longer supported")
             legacy_seen = True
 
-    # Plugin carrier (owner-ratified bootstrap-plugin design, 2026-12-08):
-    # when a vesma plugin carrier is installed under ~/.vscode/agent-plugins/,
-    # the plugin IS the MCP carrier — the CLI does not write a duplicate
-    # user-config entry alongside it. Report-only: an informational note
-    # here, the verdict above unchanged (the harness config still decides);
-    # a host carrying BOTH the carrier and a user entry is flagged for
-    # reconciliation — non-blocking, the entry is never auto-removed here
-    # (reconciliation semantics belong to the wrapper/bootstrap contract).
-    carrier = find_plugin_carrier(Path.home())
-    if carrier is not None:
-        version = f", v{carrier.version}" if carrier.version else ""
+    # Plugin carriers (owner-ratified bootstrap-plugin design, 2026-12-08;
+    # Phase 1 cross-home probe, 6.23.4): when a vesma plugin carrier is
+    # installed ANYWHERE on this machine (any known home, any store face),
+    # the plugin IS the MCP carrier for its faces — the CLI does not write
+    # duplicate user-config entries alongside it. Report-only: an
+    # informational note here, the verdict above unchanged (the harness
+    # config still decides); a host carrying BOTH the carrier and a user
+    # entry is flagged for reconciliation — non-blocking, the entry is
+    # never auto-removed here (reconciliation semantics belong to the
+    # wrapper/bootstrap contract). Machine-level since the cross-home
+    # probe: a carrier in a distrobox sibling home is named WITH its home
+    # so the note cannot be mistaken for a local one.
+    from vesma.cli.integration import discover_carriers
+
+    sightings = discover_carriers(Path.home())
+    carrier_homes = {str(Path.home())}
+
+    def _where(home: Path) -> str:
+        return "" if str(home) in carrier_homes else f" in {home}"
+
+    vscode_carriers = [s for s in sightings if s.face == "vscode"]
+    if vscode_carriers:
+        s = vscode_carriers[0]
+        version = f", v{s.carrier.version}" if s.carrier.version else ""
         notes.append(
-            f"copilot: plugin carrier detected (agent-plugins/vesma{version}) "
-            "— user MCP not written"
+            f"copilot: plugin carrier detected (agent-plugins/vesma{version}"
+            f"{_where(s.home)}) — user MCP not written"
         )
         if copilot_cfg.exists() and MCP_SERVER_KEY in (_mcp_keys_seen(copilot_cfg, "agents") or ()):
             notes.append(
@@ -613,18 +645,28 @@ def _check_mcp_server() -> CheckResult:
                 "`vesma integration update` reconciliation"
             )
 
+    copilot_store_carriers = [s for s in sightings if s.face == "copilot-store"]
+    if copilot_store_carriers:
+        s = copilot_store_carriers[0]
+        version = f", v{s.carrier.version}" if s.carrier.version else ""
+        notes.append(
+            f"copilot (harness store): plugin carrier detected "
+            f"(installed-plugins/vesma{version}{_where(s.home)}) — user MCP not written"
+        )
+
     # zcode-family carrier (one-organism wave, 2026-12-11): the hub plugin in
     # the zcode harness cache owns MCP registration for the zcode and agents
     # targets — any vesma record in their harness configs is the vestige class
     # of the zcode dedup (incident 9e3d363f). Report-only, same semantics as
     # the copilot carrier note above: presence + a reconciliation flag when a
     # stale harness entry coexists with the carrier. Never auto-removed here.
-    zcode_carrier = find_zcode_plugin_carrier(Path.home())
-    if zcode_carrier is not None:
-        zversion = f", v{zcode_carrier.version}" if zcode_carrier.version else ""
+    zcode_carriers = [s for s in sightings if s.face == "zcode-cache"]
+    if zcode_carriers:
+        s = zcode_carriers[0]
+        zversion = f", v{s.carrier.version}" if s.carrier.version else ""
         notes.append(
-            f"zcode: plugin carrier detected (agent-plugins/vesma{zversion}) "
-            "— harness MCP not written"
+            f"zcode: plugin carrier detected (agent-plugins/vesma{zversion}"
+            f"{_where(s.home)}) — harness MCP not written"
         )
         zcode_cfg = (
             zcode_cfg_path
@@ -721,11 +763,21 @@ def _check_integration() -> CheckResult:
 
     # Aggregate verify across all detected targets, keeping the concrete
     # missing/stale file paths so the report names WHERE to look, not just
-    # how many files are affected.
+    # how many files are affected. Stale files split by the SAME classes
+    # the HIM surfaces section uses (6.23.4 doctor-honesty wave) — the
+    # prescriptions differ per class and each one must be operationally
+    # TRUE: in-pack outdated files are refreshed by `update`; orphans
+    # (stamped, no longer in the pack) are REMOVED by `update` for the
+    # detected targets it processes (verify and orphan removal scan the
+    # same destinations — live-verified 2026-12-18), so the honest orphan
+    # prescription names the per-target command, never a blanket claim.
+    from vesma.cli.integration import NOT_IN_PACK_SOURCE
+
     total_stale = 0
     total_missing = 0
     missing_lines: list[str] = []
-    stale_lines: list[str] = []
+    inpack_lines: list[str] = []
+    orphan_lines: list[str] = []
     target_notes: list[str] = []
     for target in detected:
         target_notes.append(f"{target.name} ({target.precedence})")
@@ -738,15 +790,21 @@ def _check_integration() -> CheckResult:
                 for f in result.files
                 if f.status == DeployStatus.MISSING
             )
-            stale_lines.extend(
+            inpack_lines.extend(
                 f"{target.name}: {f.destination}"
                 for f in result.files
-                if f.status == DeployStatus.STALE
+                if f.status == DeployStatus.STALE and f.source != NOT_IN_PACK_SOURCE
+            )
+            orphan_lines.extend(
+                f"{target.name}: {f.destination}"
+                for f in result.files
+                if f.status == DeployStatus.STALE and f.source == NOT_IN_PACK_SOURCE
             )
         except Exception as exc:  # one target failing shouldn't abort
             logger.warning("integration verify failed for target %s: %s", target.name, exc)
             total_missing += 1
 
+    stale_listings = _cap_listing(inpack_lines) + _cap_listing(orphan_lines)
     if total_missing > 0:
         return CheckResult(
             "Integration",
@@ -754,14 +812,26 @@ def _check_integration() -> CheckResult:
             f"installed v{__version__}, targets: {', '.join(target_notes)}, "
             f"{total_missing} missing file(s) — run `vesma integration setup`"
             + _cap_listing(missing_lines)
-            + _cap_listing(stale_lines),
+            + stale_listings,
         )
     if total_stale > 0:
+        classes: list[str] = []
+        if inpack_lines:
+            classes.append(
+                f"{len(inpack_lines)} in-pack outdated — `vesma integration update` refreshes them"
+            )
+        if orphan_lines:
+            classes.append(
+                f"{len(orphan_lines)} orphan (stamped, no longer in the pack) — "
+                "`vesma integration update` removes them for the detected targets "
+                "it processes (it clears what verify flags)"
+            )
         return CheckResult(
             "Integration",
             CheckStatus.WARN,
             f"installed v{__version__}, targets: {', '.join(target_notes)}, "
-            f"{total_stale} stale — run `vesma integration update`" + _cap_listing(stale_lines),
+            + "; ".join(classes)
+            + stale_listings,
         )
     return CheckResult(
         "Integration",
@@ -786,12 +856,18 @@ def _check_him_surfaces(
 
     - ``in-pack outdated`` — stamped, still in the pack: fixable by
       ``vesma integration update`` (the prescription is correct here);
-    - ``orphan`` — stamped, no longer in the pack: ``update`` will NOT
-      remove it — honest uninstall/prune wording, never a misleading
-      «run update» (removal semantics land with the Phase 2 heal —
-      mv into timestamped backups, TTL 14 days purged only by explicit
-      healer/audit commands, never in the background, live surfaces
-      untouched — amendment A4, 2026-12-18);
+    - ``orphan`` — stamped, no longer in the pack: the honest
+      prescription is per-target — ``vesma integration update`` REMOVES
+      orphans for the detected targets it processes (verify and orphan
+      removal scan the same destinations; live-verified 2026-12-18), so
+      the wording names that command and its scope instead of a blanket
+      «update will not touch it» (which stopped being true when the
+      6.23.3 retire wave taught ``update`` the orphan-removal leg);
+      surfaces of UNDETECTED targets stay unreachable by update — that
+      removal class lands with the Phase 2 heal (mv into timestamped
+      backups, TTL 14 days purged only by explicit healer/audit
+      commands, never in the background, live surfaces untouched —
+      amendment A4, 2026-12-18);
     - ``carrier-owned stale`` — the plugin carrier serving this machine
       is older than this release: reported with the OWNING channel
       command (A1 redirect — report only, never auto-executed).
@@ -804,34 +880,63 @@ def _check_him_surfaces(
     try:
         from vesma.cli.integration import (
             NOT_IN_PACK_SOURCE,
+            CarrierSighting,
             DeployStatus,
             IntegrationManager,
-            _version_sort_key,
-            find_plugin_carrier,
-            find_zcode_plugin_carrier,
+            discover_carriers,
+            freshest_sighting,
+            freshness_against,
+            known_homes,
             load_targets,
+            owning_channel_command,
         )
         from vesma.him import reader as him_reader
     except ImportError as exc:
         return CheckResult("HIM surfaces", CheckStatus.FAIL, f"init failed: {exc}")
 
-    def _him_freshness_note(carrier_version: str | None, release: str) -> str:
+    def _him_freshness_note(
+        sighting: CarrierSighting | None, release: str, probed_homes: int
+    ) -> str:
         """FRESHNESS wording for a plugin-carrier-owned surface (A1).
 
         Carrier-owned surfaces are NOT refreshed by ``vesma integration
         update`` — the honest report names the OWNING channel command
         instead (redirect_owner = report + exact command, never auto-exec).
+        Machine-level since the Phase 1 cross-home probe (6.23.4): a
+        carrier in ANY probed home of this machine (primary + distrobox
+        siblings + configured extras) counts; ``probed_homes`` names the
+        probe coverage so an operator can see when a carrier could be
+        hiding outside it (the documented fallback: run update only from
+        the carrier home).
         """
-        if carrier_version is None:
+        if sighting is None:
             return (
-                "FRESHNESS: unknown — plugin carrier not detected in this home "
-                "(detection is home-scoped until cross-home detection lands)"
+                "FRESHNESS: n/a — no plugin carrier detected on this machine "
+                f"({probed_homes} home(s) probed)"
             )
-        if _version_sort_key(carrier_version) >= _version_sort_key(release):
-            return f"FRESHNESS: fresh (carrier v{carrier_version})"
+        version = sighting.carrier.version
+        command = owning_channel_command(sighting)
+        state = freshness_against(version, release)
+        if state == "fresh":
+            return f"FRESHNESS: fresh (carrier v{version})"
+        if state == "stale":
+            return (
+                f"FRESHNESS: stale (carrier v{version} < release v{release}) — "
+                f"refresh via the owning channel ({command}); "
+                "`vesma integration update` will NOT refresh carrier-owned surfaces"
+            )
+        # Unknown freshness: an unreadable manifest, or a CROSS-SCHEME
+        # version line (the hub marketplace plugin carries its own product
+        # line, e.g. 0.6.0, distinct from the CLI 6.x release line — a
+        # dotted compare would manufacture a false «stale»). The verdict
+        # still fail-closes to redirect_owner (never write beside an
+        # unproven carrier) but the report never claims «older than the
+        # release» without proof.
         return (
-            f"FRESHNESS: stale (carrier v{carrier_version} < release v{release}) — "
-            "refresh via the owning plugin-hub channel (`plugin-sync install`); "
+            f"FRESHNESS: unknown — carrier present ({sighting.face} face"
+            + (f", v{version}" if version is not None else "")
+            + ", version line not comparable with the release line"
+            + f") — refresh via the owning channel ({command}); "
             "`vesma integration update` will NOT refresh carrier-owned surfaces"
         )
 
@@ -859,14 +964,14 @@ def _check_him_surfaces(
     except Exception as exc:  # doctor reports, doesn't crash
         return CheckResult("HIM surfaces", CheckStatus.FAIL, f"init failed: {exc}")
 
-    # Carrier freshness (machine-level): the highest version among the
-    # carrier detectors that fire in this home.
-    carrier_versions: list[tuple[tuple[int, ...], str]] = []
-    for detector in (find_zcode_plugin_carrier, find_plugin_carrier):
-        carrier = detector(served_home)
-        if carrier is not None and carrier.version:
-            carrier_versions.append((_version_sort_key(carrier.version), carrier.version))
-    carrier_version = max(carrier_versions)[1] if carrier_versions else None
+    # Carrier freshness (machine-level, Phase 1 cross-home probe): the
+    # freshest carrier across every known home of this machine (primary +
+    # distrobox siblings + configured extras); probed-home count surfaces
+    # the coverage so an operator can see when a carrier could sit
+    # outside it.
+    sightings = discover_carriers(served_home)
+    freshest = freshest_sighting(sightings)
+    probed_homes = len(known_homes(served_home))
 
     # Surface rows: every matrix surface whose path exists in this home.
     # Dual-face marking: the same path declared under more than one
@@ -897,13 +1002,14 @@ def _check_him_surfaces(
             if len(path_faces.get(surface.path, ())) > 1 or surface.is_dual_face:
                 row += " [dual-face]"
             if surface.managed_by == "plugin":
-                row += " " + _him_freshness_note(carrier_version, __version__)
-                if carrier_version is not None and _version_sort_key(
-                    carrier_version
-                ) < _version_sort_key(__version__):
+                row += " " + _him_freshness_note(freshest, __version__, probed_homes)
+                if (
+                    freshest is not None
+                    and freshness_against(freshest.carrier.version, __version__) == "stale"
+                ):
                     carrier_stale.append(
                         f"{surface.kind} {surface.path} — "
-                        f"{_him_freshness_note(carrier_version, __version__)}"
+                        f"{_him_freshness_note(freshest, __version__, probed_homes)}"
                     )
             if surface.effective_state_class == him_reader.VENDOR_STATE:
                 row += (
@@ -928,8 +1034,9 @@ def _check_him_surfaces(
             if f.source == NOT_IN_PACK_SOURCE:
                 orphans.append(
                     f"{target.name}: {f.destination} (v{f.deployed_version}) — stamped file "
-                    "no longer in the pack: `vesma integration update` will NOT remove it "
-                    "(uninstall/prune semantics arrive with the Phase 2 heal)"
+                    "no longer in the pack: `vesma integration update` removes it for the "
+                    "detected targets it processes (it clears what verify flags; "
+                    "live-verified 2026-12-18)"
                 )
             else:
                 inpack.append(

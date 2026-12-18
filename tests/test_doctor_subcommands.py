@@ -284,8 +284,40 @@ def test_integration_check_lists_stale_files(
 
     result = _check_integration()
     assert result.status == CheckStatus.WARN
-    assert "2 stale" in result.detail
+    # 6.23.4 class-split: in-pack staleness carries the refresh
+    # prescription (the class wording matches the HIM surfaces section).
+    assert "2 in-pack outdated" in result.detail
+    assert "`vesma integration update` refreshes them" in result.detail
     assert f"cursor: {tmp_path / 'stale0.md'}" in result.detail
+
+
+def test_integration_check_splits_orphan_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stamped files no longer in the pack get the ORPHAN class wording.
+
+    6.23.4 honesty pin: the orphan prescription names the per-target
+    removal truth (`update` removes orphans for the detected targets it
+    processes), never the stale blanket «N stale — run update».
+    """
+    from vesma.cli.doctor import _check_integration
+    from vesma.cli.integration import NOT_IN_PACK_SOURCE
+
+    files = [
+        FileResult(
+            source=NOT_IN_PACK_SOURCE,
+            destination=tmp_path / f"ghost{i}.md",
+            status=DeployStatus.STALE,
+            deployed_version="6.0.0",
+        )
+        for i in range(2)
+    ]
+    _stub_integration(monkeypatch, files)
+
+    result = _check_integration()
+    assert result.status == CheckStatus.WARN
+    assert "2 orphan (stamped, no longer in the pack)" in result.detail
+    assert "removes them for the detected targets it processes" in result.detail
 
 
 def test_cap_listing_pure_function() -> None:

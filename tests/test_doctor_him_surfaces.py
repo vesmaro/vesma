@@ -4,8 +4,12 @@ Phase 0 (archcom 2026-12-18): the section attributes surfaces via the
 vendored matrix, marks dual-face, carries the FRESHNESS column for
 carrier-owned surfaces and classifies vesma stale artifacts
 (in-pack outdated / orphan / carrier-owned) with honest prescriptions —
-orphans never get «run update». Strictly read-only: no fixture home
-path is mutated by the check (pinned by the read-only pin below).
+each prescription names the command that ACTUALLY performs it (6.23.4
+honesty wave: `update` does remove orphans for the detected targets it
+processes, live-verified 2026-12-18, so the orphan wording names that
+per-target command; undetected-target surfaces stay unreachable until
+the Phase 2 heal). Strictly read-only: no fixture home path is mutated
+by the check (pinned by the read-only pin below).
 """
 
 from __future__ import annotations
@@ -226,9 +230,17 @@ class TestStaleClasses:
         assert "in-pack outdated" in result.detail
         assert "run `vesma integration update`" in result.detail
 
-    def test_orphan_gets_honest_non_update_prescription(
+    def test_orphan_gets_per_target_update_prescription(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """Orphan wording names the command that ACTUALLY removes it.
+
+        6.23.4 honesty wave: the orphan class is reported for DETECTED
+        targets only (the verify loop's scope), and `update` removes
+        exactly those orphans (live-verified 2026-12-18) — so the
+        prescription names `vesma integration update` with its scope,
+        never the stale blanket «update will NOT remove it».
+        """
         from vesma.cli.integration import make_stamp
 
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -240,7 +252,11 @@ class TestStaleClasses:
         result = _check(tmp_path, pack)
         assert result.status is CheckStatus.WARN
         assert "orphan" in result.detail
-        assert "will NOT remove it" in result.detail
+        assert (
+            "no longer in the pack: `vesma integration update` removes it for the "
+            "detected targets it processes"
+        ) in result.detail
+        assert "will NOT remove it" not in result.detail
 
     def test_read_only_no_fixture_home_mutation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

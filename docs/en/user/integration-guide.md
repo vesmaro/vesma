@@ -203,6 +203,29 @@ both are deployed, the memory store is the same, so nothing conflicts.
 > of either face retires the flat layer. MCP registration and the
 > per-channel agent tool naming stay keyed on the zcode carrier only.
 
+> **Carrier detection across homes (6.23.4):** the carrier probe covers
+> EVERY known home of this machine — your primary home, the distrobox
+> convention siblings (`~/.distrobox/*/home`), and any extra homes listed
+> in the `VESMA_INTEGRATION_EXTRA_HOMES` environment variable
+> (colon-separated). The store layouts are detected too: the VS Code
+> synced customizations store (`~/.config/Code/agentPlugins/…-vesma`) and
+> the Copilot harness store
+> (`~/.copilot/installed-plugins/<marketplace>/vesma`), matched by
+> directory-name tail like plugin-sync. Each carrier-owned surface gets a
+> three-valued verdict per run: **deploy_self** (no carrier anywhere —
+> the CLI deploys flat as before), **skip_fresh** (a live carrier owns
+> the surface and is at least as new as this release — nothing written,
+> nothing to refresh), or **redirect_owner** (a live carrier owns the
+> surface but is OLDER than this release — `setup`/`update` print the
+> exact refresh command of the OWNING channel: `plugin-sync install` for
+> the zcode harness cache, the agent-plugins hub release train for the
+> synced stores — and exit with code 3; nothing is auto-executed). The
+> earlier blanket advice to avoid `integration update` on multi-home
+> machines is LIFTED for probe-covered homes; it only remains for a
+> carrier living OUTSIDE every probed home — run `update` from that home
+> (or point `--home` / `VESMA_INTEGRATION_EXTRA_HOMES` at it) so the
+> probe can see the carrier.
+
 The `agents` target works for **any harness** that reads the AGENTS.md
 standard locations (ZCode, Claude Code, Codex, Cursor, …) — one install,
 every tool. The MCP merge is additive: existing servers, plugins, and a
