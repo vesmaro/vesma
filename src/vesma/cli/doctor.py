@@ -862,42 +862,42 @@ def _check_him_surfaces(
 ) -> CheckResult:
     """Read-only «HIM surfaces» attribution — Phase 0 of the HIM contract.
 
-    Archcom 2026-12-18 (decision 585541ec + owner amendments A1/A2):
-    attribute every matrix surface present on this machine (path /
-    reader_face / owner_face / managed_by), mark dual-face surfaces,
-    classify every surface's state (``vendor_state`` vs
-    ``artifact_surface``), carry a FRESHNESS column for carrier-owned
-    surfaces, and classify vesma's own stale artifacts in-place:
+        Archcom 2026-12-18 (decision 585541ec + owner amendments A1/A2):
+        attribute every matrix surface present on this machine (path /
+        reader_face / owner_face / managed_by), mark dual-face surfaces,
+        classify every surface's state (``vendor_state`` vs
+        ``artifact_surface``), carry a FRESHNESS column for carrier-owned
+        surfaces, and classify vesma's own stale artifacts in-place:
 
-    - ``in-pack outdated`` — stamped, still in the pack: fixable by
-      ``vesma integration update`` (the prescription is correct here);
-    - ``orphan`` — stamped, no longer in the pack: the honest
-      prescription is per-target — ``vesma integration update`` REMOVES
-      orphans for the detected targets it processes (verify and orphan
-      removal scan the same destinations; live-verified 2026-12-18), so
-      the wording names that command and its scope instead of a blanket
-      «update will not touch it» (which stopped being true when
-      ``update`` learned the orphan-removal leg — present since the
-      v6.23.1 tree, tag-verified 2026-12-18);
-      surfaces of UNDETECTED targets stay unreachable by update — the
-      Phase 2 heal now owns that removal class where the surface is
-      healable: ``vesma doctor heal`` (dry-run default) / ``vesma doctor
-      heal --apply`` relocates stamped duplicates into timestamped
-      backups (mv, never rm; TTL 14 days purged only by explicit
-      healer/audit commands, never in the background, live surfaces
-      untouched — amendment A4, 2026-12-18); healable surfaces are the
-      bounded table in ``vesma.cli.healer.HEALABLE_SURFACES``
-      (``~/.agents/skills``, ``~/.copilot/skills``) — stamped entries on
-      surfaces outside the table stay named as out-of-scope warnings;
-(feat(doctor): explicit heal command, per-owning-face HIM freshness (F2), fix hint)
-    - ``carrier-owned stale`` — the plugin carrier serving this machine
-      is older than this release: reported with the OWNING channel
-      command (A1 redirect — report only, never auto-executed).
+        - ``in-pack outdated`` — stamped, still in the pack: fixable by
+          ``vesma integration update`` (the prescription is correct here);
+        - ``orphan`` — stamped, no longer in the pack: the honest
+          prescription is per-target — ``vesma integration update`` REMOVES
+          orphans for the detected targets it processes (verify and orphan
+          removal scan the same destinations; live-verified 2026-12-18), so
+          the wording names that command and its scope instead of a blanket
+          «update will not touch it» (which stopped being true when
+          ``update`` learned the orphan-removal leg — present since the
+          v6.23.1 tree, tag-verified 2026-12-18);
+          surfaces of UNDETECTED targets stay unreachable by update — the
+          Phase 2 heal now owns that removal class where the surface is
+          healable: ``vesma doctor heal`` (dry-run default) / ``vesma doctor
+          heal --apply`` relocates stamped duplicates into timestamped
+          backups (mv, never rm; TTL 14 days purged only by explicit
+          healer/audit commands, never in the background, live surfaces
+          untouched — amendment A4, 2026-12-18); healable surfaces are the
+          bounded table in ``vesma.cli.healer.HEALABLE_SURFACES``
+          (``~/.agents/skills``, ``~/.copilot/skills``) — stamped entries on
+          surfaces outside the table stay named as out-of-scope warnings;
+    (feat(doctor): explicit heal command, per-owning-face HIM freshness (F2), fix hint)
+        - ``carrier-owned stale`` — the plugin carrier serving this machine
+          is older than this release: reported with the OWNING channel
+          command (A1 redirect — report only, never auto-executed).
 
-    Read-only by contract: installer behavior is untouched. A matrix
-    with an unsupported schema_version refuses the whole report
-    (fail-closed) without degrading anything else; an absent matrix is
-    SKIP (not vendored yet — hub pin pending), a corrupt one is WARN.
+        Read-only by contract: installer behavior is untouched. A matrix
+        with an unsupported schema_version refuses the whole report
+        (fail-closed) without degrading anything else; an absent matrix is
+        SKIP (not vendored yet — hub pin pending), a corrupt one is WARN.
     """
     try:
         from vesma.cli.integration import (
