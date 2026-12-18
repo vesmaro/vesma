@@ -788,7 +788,10 @@ def _check_him_surfaces(
       ``vesma integration update`` (the prescription is correct here);
     - ``orphan`` — stamped, no longer in the pack: ``update`` will NOT
       remove it — honest uninstall/prune wording, never a misleading
-      «run update» (removal semantics land with the Phase 2 heal);
+      «run update» (removal semantics land with the Phase 2 heal —
+      mv into timestamped backups, TTL 14 days purged only by explicit
+      healer/audit commands, never in the background, live surfaces
+      untouched — amendment A4, 2026-12-18);
     - ``carrier-owned stale`` — the plugin carrier serving this machine
       is older than this release: reported with the OWNING channel
       command (A1 redirect — report only, never auto-executed).

@@ -10,6 +10,11 @@ schema_version guard (fail-closed), and the doctor's read-only
 
 HIM features refuse, fail-closed, on any guard condition; installer
 behavior never depends on the matrix and never degrades.
+
+Phase 2 healer semantics build on this reader (mv-into-timestamped-
+backup with a 14-day TTL, purged only by explicit healer/audit
+commands — never in the background; amendment A4, 2026-12-18); Phase 0
+ships read-only.
 """
 
 from vesma.him.reader import (
