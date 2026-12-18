@@ -35,11 +35,13 @@ def _surface(**overrides: object) -> dict:
     base: dict = {
         "kind": "skills",
         "path": "~/.zcode/skills",
-        "reader_face": "zcode",
-        "owner_face": "vesma-integration",
-        "precedence": 10,
+        "scope": "user",
         "state_class": "artifact_surface",
-        "managed_by": "integration",
+        "mutability": "writable",
+        "ownership": {"managed_by": "integration", "note": "CLI deploys"},
+        "discovery": [
+            {"reader_face": "zcode-cli", "owner_face": "vesma-integration", "precedence": 10}
+        ],
         "version_source": "stamp",
     }
     base.update(overrides)
@@ -48,7 +50,7 @@ def _surface(**overrides: object) -> dict:
 
 def _matrix_payload(harnesses: object) -> dict:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "revision": "2026-12-18",
         "harnesses": harnesses,
     }
@@ -72,7 +74,9 @@ class TestLoad:
         assert s.kind == "skills"
         assert s.state_class == ARTIFACT_SURFACE
         assert s.effective_state_class == ARTIFACT_SURFACE
-        assert s.is_dual_face is True
+        assert s.managed_by == "integration"
+        assert s.faces == ("zcode-cli",)
+        assert s.is_dual_face is False
 
     def test_list_form_harnesses_accepted(self, tmp_path: Path) -> None:
         _write(
@@ -86,19 +90,6 @@ class TestLoad:
         matrix = load_him_matrix(pack_root=tmp_path)
         assert matrix.harnesses[0].name == "zcode-cli"
 
-    def test_owner_face_defaults_to_reader_face(self, tmp_path: Path) -> None:
-        _write(
-            tmp_path,
-            _matrix_payload(
-                {
-                    "zcode-cli": {"surfaces": [_surface(owner_face=None)]},
-                }
-            ),
-        )
-        s = load_him_matrix(pack_root=tmp_path).harnesses[0].surfaces[0]
-        assert s.owner_face == "zcode"
-        assert s.is_dual_face is False
-
     def test_unknown_fields_ignored(self, tmp_path: Path) -> None:
         payload = _matrix_payload(
             {
@@ -111,7 +102,10 @@ class TestLoad:
         assert matrix.warnings == ()
         assert matrix.harnesses[0].surfaces[0].kind == "skills"
 
-    def test_absent_matrix_raises_unavailable(self, tmp_path: Path) -> None:
+    def test_absent_matrix_raises_unavailable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("vesma.him.reader.resolve_him_matrix", lambda pack_root=None: None)
         with pytest.raises(HIMUnavailableError, match=r"not vendored"):
             load_him_matrix(pack_root=tmp_path)
 
@@ -203,7 +197,7 @@ class TestDefaults:
             tmp_path,
             _matrix_payload(
                 {
-                    "zcode-cli": {"surfaces": [_surface(managed_by="who-knows")]},
+                    "zcode-cli": {"surfaces": [_surface(ownership={"managed_by": "who-knows"})]},
                 }
             ),
         )
@@ -213,7 +207,7 @@ class TestDefaults:
         assert any("unknown managed_by" in w for w in matrix.warnings)
 
     def test_missing_required_fields_raise(self, tmp_path: Path) -> None:
-        for drop in ("kind", "path", "reader_face"):
+        for drop in ("kind", "path"):
             surface = dict(_surface())
             del surface[drop]
             payload = _matrix_payload({"zcode-cli": {"surfaces": [surface]}})
@@ -222,3 +216,12 @@ class TestDefaults:
             (pack / "him.json").write_text(json.dumps(payload), encoding="utf-8")
             with pytest.raises(HIMUnavailableError, match=drop):
                 load_him_matrix(pack_root=pack)
+        no_face = _surface(discovery=[{"owner_face": "user"}])
+        pack = tmp_path / "pack-noreader"
+        pack.mkdir()
+        (pack / "him.json").write_text(
+            json.dumps(_matrix_payload({"zcode-cli": {"surfaces": [no_face]}})),
+            encoding="utf-8",
+        )
+        with pytest.raises(HIMUnavailableError, match="reader_face"):
+            load_him_matrix(pack_root=pack)

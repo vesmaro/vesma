@@ -27,11 +27,12 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-#: The one matrix schema version this build positively knows. Reader and
-#: vendored copy ship in the same release; any other value (higher =
-#: semantics this build cannot interpret, lower/unknown = corruption or
-#: tampering) refuses fail-closed.
-KNOWN_SCHEMA_MAJOR = 1
+#: The one matrix schema version this build positively knows — v2, the
+#: hub's amendment round (state_class, ownership, discovery faces,
+#: mutability). Reader and vendored copy ship in the same release; any
+#: other value (higher = semantics this build cannot interpret,
+#: lower/unknown = corruption or tampering) refuses fail-closed.
+KNOWN_SCHEMA_MAJOR = 2
 
 #: Closed ``state_class`` list (amendment A2): ``vendor_state`` surfaces
 #: are read-only forever (only the owning vendor channel may write); an
@@ -46,6 +47,10 @@ MANAGED_BY = frozenset({"integration", "plugin", "external", "user"})
 
 #: ``tool_naming`` tokens per face (amendment round, per-face v0 field).
 TOOL_NAMING = frozenset({"bare", "plugin_prefixed"})
+
+#: ``mutability`` tokens (v2): read_only = vendor writes only, forever;
+#: writable = artifact surface. Unknown tokens warn, reported verbatim.
+MUTABILITY = frozenset({"read_only", "writable"})
 
 
 class HIMError(Exception):
@@ -69,10 +74,23 @@ class HIMSchemaGuardError(HIMError, ValueError):
 
 @dataclass(frozen=True)
 class HimSource:
-    """Off-docs provenance of a harness entry (contract §3)."""
+    """Off-docs provenance of a harness entry (contract §3).
+
+    ``extra_urls`` from the hub shape is deliberately not modeled —
+    unknown fields stay forward-tolerant and unused.
+    """
 
     url: str
-    checked: str
+    verified: str
+
+
+@dataclass(frozen=True)
+class HimDiscovery:
+    """One face pair of a surface: who READS it and who OWNS it (§3)."""
+
+    reader_face: str
+    owner_face: str | None
+    precedence: int | None
 
 
 @dataclass(frozen=True)
@@ -86,11 +104,12 @@ class HimSurface:
 
     kind: str
     path: str
-    reader_face: str
-    owner_face: str
-    precedence: int | None
+    scope: str | None
     state_class: str
+    mutability: str | None
     managed_by: str | None
+    ownership_note: str | None
+    discovery: tuple[HimDiscovery, ...]
     version_source: str | None
     tool_naming: str | None
 
@@ -100,9 +119,17 @@ class HimSurface:
         return self.state_class if self.state_class in STATE_CLASSES else VENDOR_STATE
 
     @property
+    def faces(self) -> tuple[str, ...]:
+        """Distinct reader faces declared by this surface's discovery."""
+        seen: dict[str, None] = {}
+        for d in self.discovery:
+            seen.setdefault(d.reader_face, None)
+        return tuple(seen)
+
+    @property
     def is_dual_face(self) -> bool:
-        """True when the reading face and the owning face differ."""
-        return self.reader_face != self.owner_face
+        """True when more than one distinct reader face is declared."""
+        return len(self.faces) > 1
 
 
 @dataclass(frozen=True)
@@ -201,46 +228,100 @@ def _parse_state_class(value: object, what: str, warnings: list[str]) -> str:
 
 
 def _parse_surface(harness: str, index: int, entry: object, warnings: list[str]) -> HimSurface:
+    """Parse one surface in the hub's v2 shape (ownership + discovery)."""
     if not isinstance(entry, dict):
         raise HIMUnavailableError(f"harness {harness!r} surface #{index} must be an object")
     what = f"{harness}.surfaces[{index}]"
     kind = _require_str(entry.get("kind"), f"{what}.kind")
     path = _require_str(entry.get("path"), f"{what}.path")
     _check_path_safety(path, what)
-    reader_face = _require_str(entry.get("reader_face"), f"{what}.reader_face")
-    raw_owner = entry.get("owner_face")
-    owner_face = _opt_str(raw_owner, f"{what}.owner_face") or reader_face
-    raw_precedence = entry.get("precedence")
-    if raw_precedence is not None and (
-        isinstance(raw_precedence, bool) or not isinstance(raw_precedence, int)
-    ):
-        raise HIMUnavailableError(f"matrix field {what}.precedence must be an integer when present")
-    raw_managed = entry.get("managed_by")
-    if raw_managed is not None:
-        if not isinstance(raw_managed, str) or not raw_managed:
-            raise HIMUnavailableError(
-                f"matrix field {what}.managed_by must be a string when present"
+
+    raw_ownership = entry.get("ownership")
+    managed_by: str | None = None
+    ownership_note: str | None = None
+    if raw_ownership is not None:
+        if not isinstance(raw_ownership, dict):
+            raise HIMUnavailableError(f"matrix field {what}.ownership must be an object")
+        raw_managed = raw_ownership.get("managed_by")
+        if raw_managed is not None:
+            if not isinstance(raw_managed, str) or not raw_managed:
+                raise HIMUnavailableError(
+                    f"matrix field {what}.ownership.managed_by must be a string"
+                )
+            if raw_managed not in MANAGED_BY:
+                warnings.append(f"{what}: unknown managed_by {raw_managed!r} — reported verbatim")
+            managed_by = raw_managed
+        raw_note = raw_ownership.get("note")
+        if raw_note is not None and (not isinstance(raw_note, str)):
+            raise HIMUnavailableError(f"matrix field {what}.ownership.note must be a string")
+        ownership_note = raw_note
+
+    discovery: list[HimDiscovery] = []
+    raw_discovery = entry.get("discovery")
+    if raw_discovery is not None:
+        if not isinstance(raw_discovery, list):
+            raise HIMUnavailableError(f"matrix field {what}.discovery must be a list")
+        for d_index, d_entry in enumerate(raw_discovery):
+            if not isinstance(d_entry, dict):
+                raise HIMUnavailableError(
+                    f"matrix field {what}.discovery[{d_index}] must be an object"
+                )
+            reader_face = _require_str(
+                d_entry.get("reader_face"), f"{what}.discovery[{d_index}].reader_face"
             )
-        if raw_managed not in MANAGED_BY:
-            warnings.append(f"{what}: unknown managed_by {raw_managed!r} — reported verbatim")
-    raw_tool_naming = entry.get("tool_naming")
-    if raw_tool_naming is not None:
-        if not isinstance(raw_tool_naming, str) or not raw_tool_naming:
-            raise HIMUnavailableError(
-                f"matrix field {what}.tool_naming must be a string when present"
+            owner_face = _opt_str(
+                d_entry.get("owner_face"), f"{what}.discovery[{d_index}].owner_face"
             )
-        if raw_tool_naming not in TOOL_NAMING:
-            warnings.append(f"{what}: unknown tool_naming {raw_tool_naming!r} — reported verbatim")
+            d_what = f"{what}.discovery[{d_index}]"
+            raw_prec = d_entry.get("precedence")
+            if raw_prec is not None and (
+                isinstance(raw_prec, bool) or not isinstance(raw_prec, int)
+            ):
+                raise HIMUnavailableError(
+                    f"matrix field {d_what}.precedence must be an integer when present"
+                )
+            discovery.append(
+                HimDiscovery(reader_face=reader_face, owner_face=owner_face, precedence=raw_prec)
+            )
+
+    raw_version_source = entry.get("version_source")
+    version_source: str | None
+    if raw_version_source is None:
+        version_source = None
+    elif isinstance(raw_version_source, str):
+        version_source = raw_version_source or None
+    elif isinstance(raw_version_source, dict):
+        # Hub v2 shape: a typed descriptor like {"kind": "none"} — record
+        # its kind token, ignore the rest (forward-tolerant).
+        raw_kind = raw_version_source.get("kind")
+        version_source = raw_kind if isinstance(raw_kind, str) and raw_kind else None
+        if version_source is None:
+            warnings.append(f"{what}: version_source object without a 'kind' — ignored")
+    else:
+        raise HIMUnavailableError(
+            f"matrix field {what}.version_source must be a string or an object"
+        )
+
+    raw_mutability = entry.get("mutability")
+    if raw_mutability is not None:
+        if not isinstance(raw_mutability, str) or not raw_mutability:
+            raise HIMUnavailableError(
+                f"matrix field {what}.mutability must be a string when present"
+            )
+        if raw_mutability not in MUTABILITY:
+            warnings.append(f"{what}: unknown mutability {raw_mutability!r} — reported verbatim")
+
     return HimSurface(
         kind=kind,
         path=path,
-        reader_face=reader_face,
-        owner_face=owner_face,
-        precedence=raw_precedence,
+        scope=_opt_str(entry.get("scope"), f"{what}.scope"),
         state_class=_parse_state_class(entry.get("state_class"), f"{what}.state_class", warnings),
-        managed_by=raw_managed if isinstance(raw_managed, str) else None,
-        version_source=_opt_str(entry.get("version_source"), f"{what}.version_source"),
-        tool_naming=raw_tool_naming if isinstance(raw_tool_naming, str) else None,
+        mutability=raw_mutability if isinstance(raw_mutability, str) else None,
+        managed_by=managed_by,
+        ownership_note=ownership_note,
+        discovery=tuple(discovery),
+        version_source=version_source,
+        tool_naming=_opt_str(entry.get("tool_naming"), f"{what}.tool_naming"),
     )
 
 
@@ -269,9 +350,14 @@ def _parse_harnesses(value: object, warnings: list[str]) -> list[HimHarness]:
         if raw_source is not None:
             if not isinstance(raw_source, dict):
                 raise HIMUnavailableError(f"harness {name!r} source must be an object")
+            verified = raw_source.get("verified") or raw_source.get("checked")
+            if not isinstance(verified, str) or not verified:
+                raise HIMUnavailableError(
+                    f"harness {name!r} source needs a non-empty 'verified' date"
+                )
             source = HimSource(
                 url=_require_str(raw_source.get("url"), f"{name}.source.url"),
-                checked=_require_str(raw_source.get("checked"), f"{name}.source.checked"),
+                verified=verified,
             )
         raw_revision = entry.get("revision")
         if raw_revision is not None and not isinstance(raw_revision, str):

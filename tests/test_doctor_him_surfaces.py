@@ -24,17 +24,18 @@ def _write_matrix(pack: Path, payload: dict) -> None:
 
 
 def _matrix_payload(harnesses: object) -> dict:
-    return {"schema_version": 1, "revision": "2026-12-18", "harnesses": harnesses}
+    return {"schema_version": 2, "revision": "2026-12-18", "harnesses": harnesses}
 
 
 def _surface(**overrides: object) -> dict:
     base: dict = {
         "kind": "skills",
         "path": "~/.zcode/skills",
-        "reader_face": "zcode",
-        "owner_face": "vesma-integration",
+        "scope": "user",
         "state_class": "artifact_surface",
-        "managed_by": "integration",
+        "mutability": "writable",
+        "ownership": {"managed_by": "integration"},
+        "discovery": [{"reader_face": "zcode-cli", "owner_face": "vesma-integration"}],
     }
     base.update(overrides)
     return base
@@ -45,15 +46,18 @@ def _check(home: Path, matrix_root: Path) -> object:
 
 
 class TestRefusals:
-    def test_matrix_absent_skips(self, tmp_path: Path) -> None:
+    def test_matrix_absent_skips(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("vesma.him.reader.resolve_him_matrix", lambda pack_root=None: None)
         result = _check(tmp_path, tmp_path / "integrations")
         assert result.status is CheckStatus.SKIP
         assert "not vendored" in result.detail
 
     def test_guard_newer_schema_warns_fail_closed(self, tmp_path: Path) -> None:
+        from vesma.him import KNOWN_SCHEMA_MAJOR
+
         pack = tmp_path / "integrations"
         payload = _matrix_payload({})
-        payload["schema_version"] = 2
+        payload["schema_version"] = KNOWN_SCHEMA_MAJOR + 1
         _write_matrix(pack, payload)
         result = _check(tmp_path, pack)
         assert result.status is CheckStatus.WARN
@@ -86,10 +90,38 @@ class TestAttribution:
         result = _check(tmp_path, pack)
         assert result.status is CheckStatus.PASS
         assert "1 surface(s) attributed" in result.detail
-        assert "reads:zcode" in result.detail
+        assert "reads:zcode-cli" in result.detail
         assert "owns:vesma-integration" in result.detail
         assert "managed_by:integration" in result.detail
         assert "class:artifact_surface" in result.detail
+
+    def test_dual_face_marked_across_harnesses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        pack = tmp_path / "integrations"
+        shared = "~/.agents/skills"
+        _write_matrix(
+            pack,
+            _matrix_payload(
+                {
+                    "vscode-copilot": {
+                        "surfaces": [
+                            _surface(path=shared, discovery=[{"reader_face": "vscode-copilot"}])
+                        ],
+                    },
+                    "codex-agents": {
+                        "surfaces": [
+                            _surface(path=shared, discovery=[{"reader_face": "codex-agents"}])
+                        ],
+                    },
+                }
+            ),
+        )
+        (tmp_path / ".agents" / "skills").mkdir(parents=True)
+        result = _check(tmp_path, pack)
+        assert result.status is CheckStatus.PASS
+        assert "2 surface(s) attributed" in result.detail
         assert "[dual-face]" in result.detail
 
     def test_vendor_state_row_carries_never_edit_hint(
@@ -106,10 +138,10 @@ class TestAttribution:
                             _surface(
                                 kind="mcp",
                                 path="~/.config/Code/User/mcp.json",
-                                reader_face="vscode-editor",
-                                owner_face="vscode-editor",
                                 state_class="vendor_state",
-                                managed_by="external",
+                                mutability="read_only",
+                                ownership={"managed_by": "external"},
+                                discovery=[{"reader_face": "vscode-editor"}],
                             )
                         ]
                     },
@@ -138,10 +170,12 @@ class TestAttribution:
                             _surface(
                                 kind="mcp",
                                 path="~/.zcode/cli/config.json",
-                                reader_face="zcode",
-                                owner_face="zcode-carrier",
-                                managed_by="plugin",
                                 state_class="vendor_state",
+                                mutability="read_only",
+                                ownership={"managed_by": "plugin"},
+                                discovery=[
+                                    {"reader_face": "zcode-cli", "owner_face": "zcode-carrier"}
+                                ],
                             )
                         ]
                     },

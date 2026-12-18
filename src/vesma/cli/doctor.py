@@ -866,6 +866,13 @@ def _check_him_surfaces(
     carrier_version = max(carrier_versions)[1] if carrier_versions else None
 
     # Surface rows: every matrix surface whose path exists in this home.
+    # Dual-face marking: the same path declared under more than one
+    # distinct reader face (cross-harness) or more than one face pair
+    # inside a single surface's discovery.
+    path_faces: dict[str, set[str]] = {}
+    for harness in matrix.harnesses:
+        for surface in harness.surfaces:
+            path_faces.setdefault(surface.path, set()).update(surface.faces)
     surface_count = 0
     rows: list[str] = []
     carrier_stale: list[str] = []
@@ -874,12 +881,17 @@ def _check_him_surfaces(
             if not Path(surface.path).expanduser().exists():
                 continue
             surface_count += 1
+            faces = surface.faces
+            owners = tuple(dict.fromkeys(d.owner_face for d in surface.discovery if d.owner_face))
             row = (
-                f"  {surface.kind} {surface.path} — reads:{surface.reader_face} "
-                f"owns:{surface.owner_face} managed_by:{surface.managed_by or 'unattributed'} "
+                f"  {surface.kind} {surface.path} — reads:{','.join(faces) or '?'} "
+                f"owns:{','.join(owners) or '?'} "
+                f"managed_by:{surface.managed_by or 'unattributed'} "
                 f"class:{surface.effective_state_class}"
             )
-            if surface.is_dual_face:
+            if surface.mutability:
+                row += f" mut:{surface.mutability}"
+            if len(path_faces.get(surface.path, ())) > 1 or surface.is_dual_face:
                 row += " [dual-face]"
             if surface.managed_by == "plugin":
                 row += " " + _him_freshness_note(carrier_version, __version__)
