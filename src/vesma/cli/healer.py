@@ -70,7 +70,7 @@ import json
 import os
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404 - fixed argv MCP smoke probe, no shell (contract §3 verifier leg 2)
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -387,7 +387,7 @@ def probe_mcp_server(
     if resolved is None:
         return McpProbeResult(False, 0, "vesma binary not found on PATH")
     try:
-        completed = subprocess.run(
+        completed = subprocess.run(  # nosec B603 - fixed argv [vesma_bin, mcp-server], no shell, operator-PATH trust, hard timeout
             [resolved, "mcp-server"],
             input=_probe_request_lines().encode("utf-8"),
             capture_output=True,
