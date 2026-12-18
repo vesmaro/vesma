@@ -1894,15 +1894,20 @@ class IntegrationManager:
         layout). Content is read with ``errors="replace"`` — an undecodable
         payload simply never matches the stamp, never crashes the scan.
 
-        Symlink guard (P3-review tail, security-class for the Phase 2
-        healer): the directory scan never descends THROUGH a symlinked
-        subdirectory — a ``vesma-x/link -> elsewhere`` pointing at stamped
-        content outside the entry must not make the entry "provably ours".
-        ``rglob`` follows directory symlinks on Python 3.12, so symlinked
-        children are filtered before the stamp read; the entry's own
-        top-level symlinked FILES still count (their payload is the link
-        target's content — a stamp there IS a stamp inside the entry).
+        Symlink guard (security-class for the Phase 2 healer; review fix
+        round 2026-12-18): the scan never descends THROUGH a symlink —
+        neither a symlinked SUBDIRECTORY (``vesma-x/link -> elsewhere``
+        pointing at stamped content outside the entry) nor an ENTRY that
+        is itself a symlink to a directory with a stamped payload (the
+        first branch reads through the link into foreign content; the
+        entry is never provably ours then). ``rglob`` follows directory
+        symlinks on Python 3.12, so symlinked children are filtered
+        before the stamp read; the entry's own top-level symlinked FILES
+        still count (their payload is the link target's content — a
+        stamp there IS a stamp inside the entry).
         """
+        if entry.is_symlink() and not entry.is_file():
+            return False  # entry-level dir-symlink: never provably ours
         if entry.is_file():
             content = entry.read_text(encoding="utf-8", errors="replace")
             return read_stamp(content) is not None

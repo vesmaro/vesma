@@ -20,10 +20,20 @@ both). Selection discipline (double ownership proof + duplicate predicate):
   on this machine — without it the CLI's flat layer IS the owning channel
   and nothing is a duplicate (a CLI-only machine never loses its skills);
 - ``mcp.json`` and every MCP/config file are FORBIDDEN to the healer
-  (contract §5 verdict): the sample is skills DIRECTORIES only, and the
-  hard guard refuses any matrix surface whose path names an MCP/config
-  file even if the matrix lies about its classification (defence in
-  depth, pinned by tests);
+  (contract §5 verdict): the sample is the stamped TOP-LEVEL ENTRIES of
+  a healable surface — whole artifact directories and legacy flat skill
+  files alike — and the hard guard refuses any matrix SURFACE whose
+  path names an MCP/config file even if the matrix lies about its
+  classification (defence in depth, pinned by tests; the guard is
+  surface-level and deliberately NOT re-scanned per entry — entries
+  live inside an already-cleared surface, and a per-entry rescan would
+  re-parse every file for no added safety);
+- matrix PROVENANCE gates the mutation: a matrix resolved through the
+  CWD fallback rung of the loader ladder (a planted file, a broken
+  install layout) is fine to READ (dry-run renders it with a warning)
+  but ``apply`` REFUSES — a machine must not be healed by a matrix it
+  cannot prove came with the release (:meth:`Healer.apply` raises
+  :class:`HealerRefusedError`, pinned by tests);
 - TOCTOU discipline (CWE-367, contract §5): the stamp is RE-READ at move
   time, the transfer is an atomic ``os.rename`` of whole artifact
   directories within one filesystem (an ``EXDEV`` fallback is refused per
@@ -73,6 +83,7 @@ from vesma.cli.integration import (
     IntegrationManager,
     discover_carriers,
 )
+from vesma.fs_hardening import ensure_private_dir, harden_file
 from vesma.him import reader as him_reader
 
 __all__ = [
@@ -87,6 +98,7 @@ __all__ = [
     "HealPlan",
     "HealSurfacePlan",
     "Healer",
+    "HealerRefusedError",
     "McpProbeResult",
     "TtlPurgePlan",
     "probe_mcp_server",
@@ -105,8 +117,11 @@ BACKUPS_ROOT_PARTS: tuple[str, ...] = (".local", "share", "vesma", "backups")
 #: move / rollback / TTL purge. Never rewritten, never truncated.
 HEAL_JOURNAL_NAME = "heal-journal.jsonl"
 
-#: Per-run manifest written INSIDE the run's backup directory (the
-#: P3-review tail: a partial batch always leaves a complete record).
+#: LEGACY exact manifest name (kept so older backups' provenance keeps
+#: matching in :meth:`Healer._ownership_proof`). Current runs write the
+#: collision-proof ``heal-run-<run_id>.manifest.json`` (review fix round
+#: 2026-12-18 — two applies must never overwrite each other's record);
+#: the proof check globs ``heal-run*.manifest.json``, covering both.
 HEAL_RUN_MANIFEST_NAME = "heal-run.manifest.json"
 
 #: A4 namespace grammar for OUR backup directories
@@ -117,7 +132,7 @@ _PRUNE_DIR_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*-prune-\d{8}T\d{6}Z$")
 #: ``artifact_surface`` skills paths → the carrier faces that OWN the
 #: layer when live (the duplicate predicate). ``~/.agents/skills`` is the
 #: compat layer every hub face compat-reads (deploy-gate parity:
-#: ``AGENTS_COMPAT_SKILL_TARGETS`` rides ALL_CARRIER_FACES);
+#: ``AGENTS_COMPAT_SKILLS_TARGETS`` rides ALL_CARRIER_FACES);
 #: ``~/.copilot/skills`` is the copilot-harness native story — the A2
 #: triple-surface retire: the two vscode-copilot plugin-store faces own it.
 HEALABLE_SURFACES: dict[str, frozenset[str]] = {
@@ -156,9 +171,13 @@ def _is_forbidden_surface_path(resolved: Path, declared: str) -> str | None:
 def _tree_checksum(root: Path) -> str:
     """sha256 over a canonical manifest of the moved tree (journal proof).
 
-    Sorted relative paths + per-file sha256 (payload bytes); directory
-    symlinks are NOT descended (P3-review symlink guard) and broken
-    entries contribute only their name. Deterministic across runs.
+    Sorted relative paths + per-file sha256 (payload bytes). Symlinked
+    DIRECTORIES are excluded entirely (P3-review symlink guard — their
+    contents are foreign and must not contribute); symlinked files and
+    unreadable files contribute a name-marker line instead of payload
+    bytes (the tree is checksummed as listed, deterministically across
+    runs — the checksum proves what was moved, byte-for-byte for
+    payloads).
     """
     digest = hashlib.sha256()
     for path in sorted(p for p in root.rglob("*") if not p.is_symlink() or p.is_file()):
@@ -206,7 +225,15 @@ class TtlPurgePlan:
 
 @dataclass(frozen=True)
 class HealSurfacePlan:
-    """Plan for one healable surface: entries, skips, carrier verdict."""
+    """Plan for one HEALABLE surface: entries, skips, carrier verdict.
+
+    Only surfaces inside the bounded :data:`HEALABLE_SURFACES` table
+    appear here; matrix-marked artifact surfaces outside the table are
+    named in :attr:`HealPlan.out_of_scope` rows and never reach the
+    plan, the report's surface section or any mutation (review fix
+    round 2026-12-18: the class gate is only the door to the exact-key
+    table — element selection stays stamp+prefix only).
+    """
 
     declared: str
     resolved: Path
@@ -241,6 +268,47 @@ RESTART_NOTE = (
     "verify after restart: live harnesses may cache skill listings — "
     "process detection is impossible by design (ps is forbidden)"
 )
+
+
+class HealerRefusedError(Exception):
+    """The healer refuses to mutate (fail-closed), machine untouched.
+
+    Raised by :meth:`Healer.apply` when matrix PROVENANCE cannot be
+    proven (the resolved matrix came through the loader's CWD/ancestor
+    fallback rungs instead of a packaged/source-tree rung): a broken or
+    tampered install layout must not be healed by a matrix nobody can
+    vouch for. Read-only reporting may still proceed with a warning.
+    """
+
+
+def _trusted_matrix_path(matrix_root: Path | None) -> Path | None:
+    """The resolved matrix path IF it sits on a trusted provenance rung.
+
+    Trusted (mirrors the loader ladder minus its CWD fallbacks):
+    an EXPLICIT root (the caller resolved it — tests, embedded use),
+    the source-tree rung of this repo, or the importlib packaged rung
+    (``files("vesma")/integrations/him.json``). The loader's remaining
+    rungs — the parent-dir walk and ``Path.cwd()/integrations`` — can
+    pick up a planted file or a broken layout; such a resolution is
+    read-only-safe but never mutation-safe. Returns ``None`` when the
+    resolved path is not provably packaged.
+    """
+    resolved = him_reader.resolve_him_matrix(matrix_root)
+    if resolved is None:
+        return None
+    trusted: list[Path] = []
+    if matrix_root is not None:
+        trusted.append((matrix_root / "him.json").resolve())
+    here = Path(__file__).resolve()
+    trusted.append((here.parents[3] / "integrations" / "him.json").resolve())
+    try:
+        from importlib.resources import files
+
+        trusted.append(Path(str(files("vesma") / "integrations" / "him.json")).resolve())
+    except (ImportError, ModuleNotFoundError, FileNotFoundError):
+        pass
+    resolved = resolved.resolve()
+    return resolved if resolved in trusted else None
 
 
 @dataclass
@@ -409,11 +477,12 @@ class Healer:
             "checksum": checksum,
             "version": self.version,
         }
-        self.backups_root.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.backups_root)
         with self.journal_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        harden_file(self.journal_path)
 
     # ── plan (dry-run) ───────────────────────────────────────────────────────
 
@@ -455,15 +524,12 @@ class Healer:
                 owning_faces = HEALABLE_SURFACES.get(key)
                 if owning_faces is None:
                     # Honest Phase 2 boundary: matrix-marked artifact
-                    # surfaces OUTSIDE the bounded healable table — their
-                    # stamped entries are named, never touched.
+                    # surfaces OUTSIDE the bounded healable table never
+                    # enter the plan at all — their stamped entries are
+                    # NAMED in out-of-scope rows (with the entries on
+                    # disk enumerated read-only for the naming), and no
+                    # surface row is produced for them.
                     out_of_scope.extend(self._out_of_scope_rows(key, resolved))
-                    surfaces[key] = HealSurfacePlan(
-                        declared=key,
-                        resolved=resolved,
-                        owning_faces=frozenset(),
-                        carrier_present=False,
-                    )
                     continue
                 carrier_present = bool(faces_seen & owning_faces)
                 if carrier_present:
@@ -541,11 +607,24 @@ class Healer:
     def apply(self, plan: HealPlan) -> HealOutcome:
         """Execute the plan: TTL purge → move batch → manifest → verify.
 
-        Any red verifier leg rolls the whole batch back (reverse-order
-        ``os.rename``), journals the rollback and returns a LOUD defect —
-        the caller must treat the machine as untouched-but-defective and
-        exit non-zero (contract §4: smoke green or auto-rollback).
+        Refuses to mutate (raises :class:`HealerRefusedError`, machine
+        untouched) when matrix PROVENANCE is unproven — the resolved
+        matrix came through the loader's CWD/ancestor fallback rungs,
+        so nobody can vouch it came with the release. Any red verifier
+        leg rolls the whole batch back (reverse-order ``os.rename``),
+        journals the rollback and returns a LOUD defect — the caller
+        must treat the machine as untouched-but-defective and exit
+        non-zero (contract §4: smoke green or auto-rollback).
+
+        Raises:
+            HealerRefusedError: unproven matrix provenance (mutation gate).
         """
+        if _trusted_matrix_path(self.matrix_root) is None:
+            raise HealerRefusedError(
+                "matrix provenance unproven — the resolved him.json did not come from a "
+                "packaged/source-tree rung (loader fell through to CWD/ancestors); "
+                "refusing to MUTATE (read-only runs may proceed with a warning)"
+            )
         outcome = HealOutcome(journal_path=self.journal_path)
         self._apply_ttl_purges(plan, outcome)
         total_entries = sum(len(surface.entries) for surface in plan.surfaces)
@@ -554,7 +633,7 @@ class Healer:
 
         run_id = f"heal-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
         backup_dir = self._backup_dir()
-        backup_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(backup_dir)
 
         healed_surfaces = [surface for surface in plan.surfaces if surface.entries]
         tolerated_by_surface: dict[str, set[str]] = {}
@@ -572,9 +651,12 @@ class Healer:
                     os.rename(entry.source, dest)
                 except OSError as exc:
                     tolerated_by_surface[surface.declared].add(entry.dest_name)
+                    detail = type(exc).__name__
+                    if exc.errno is not None:
+                        detail += f" (errno {exc.errno}: {exc.strerror})"
                     outcome.skipped_rows.append(
                         f"{surface.declared}: '{entry.dest_name}' NOT moved — rename failed "
-                        f"({type(exc).__name__}); entry left in place (honest skip, no crash)"
+                        f"({detail}); entry left in place (honest skip, no crash)"
                     )
                     continue
                 self._journal_append(
@@ -635,6 +717,15 @@ class Healer:
             )
         return None
 
+    def matrix_provenance(self) -> Path | None:
+        """The resolved matrix path when provably packaged, else ``None``.
+
+        ``None`` = the loader fell through to a CWD/ancestor rung: safe to
+        READ (a dry-run renders the plan with a warning row), never safe
+        to mutate (:meth:`apply` refuses).
+        """
+        return _trusted_matrix_path(self.matrix_root)
+
     def _write_manifest(
         self,
         backup_dir: Path,
@@ -644,7 +735,13 @@ class Healer:
         skipped: list[str],
     ) -> Path:
         """The per-run record INSIDE the backup dir (P3-review tail: a
-        partial batch always leaves a complete record of what moved)."""
+        partial batch always leaves a complete record of what moved).
+
+        The filename carries the run_id (``heal-run-<run_id>.manifest.json``):
+        two applies landing in the same second create separate backup
+        directories anyway, and within one directory the run_id suffix
+        makes the record collision-proof by construction.
+        """
         manifest = {
             "run_id": run_id,
             "version": self.version,
@@ -656,8 +753,9 @@ class Healer:
             ],
             "skipped": skipped,
         }
-        path = backup_dir / HEAL_RUN_MANIFEST_NAME
+        path = backup_dir / f"heal-run-{run_id}.manifest.json"
         path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        harden_file(path)
         return path
 
     # ── composite verifier (contract §3, binding) ─────────────────────────────
@@ -837,7 +935,7 @@ class Healer:
             return None
         if not children:
             return "empty backup shell"
-        if (candidate / HEAL_RUN_MANIFEST_NAME).is_file():
+        if any(candidate.glob("heal-run*.manifest.json")):
             return "heal-run manifest present"
         for child in children:
             if child.name.startswith(VESMA_SKILL_PREFIX) and (
@@ -874,11 +972,41 @@ class Healer:
         return tuple(rows)
 
     def _apply_ttl_purges(self, plan: HealPlan, outcome: HealOutcome) -> None:
-        """Execute the scheduled purges: journal line FIRST, then rmtree."""
+        """Execute the scheduled purges, journaling the OUTCOME, not the intent.
+
+        Journal semantics (append-only, chosen in the review fix round
+        2026-12-18): a purge is journalled as ``action="ttl-purge"`` with
+        ``dest="<removed>"`` only AFTER a successful ``rmtree`` — a
+        journalled line must never claim a removal that did not happen.
+        A FAILED purge journals ``action="ttl-purge-failed"`` with
+        ``dest="<remained>"`` and the error detail (the directory stays).
+        The crash window (purged but not yet journalled) is accepted: the
+        purged tree was expired-and-proven for deletion, and the original
+        transfer lines inside the journal remain untouched.
+        """
         if not plan.purges:
             return
         run_id = f"ttl-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
         for purge in plan.purges:
+            try:
+                shutil.rmtree(purge.path)
+            except OSError as exc:
+                detail = type(exc).__name__
+                if exc.errno is not None:
+                    detail += f" (errno {exc.errno}: {exc.strerror})"
+                self._journal_append(
+                    run_id=run_id,
+                    action="ttl-purge-failed",
+                    surface="<backups-root>",
+                    source=str(purge.path),
+                    dest="<remained>",
+                    checksum=f"age={purge.age_days}d; proof={purge.proof}; error={detail}",
+                )
+                outcome.skipped_rows.append(
+                    f"TTL purge of {purge.path.name} failed ({detail}) — "
+                    "journalled as ttl-purge-failed, directory left in place"
+                )
+                continue
             self._journal_append(
                 run_id=run_id,
                 action="ttl-purge",
@@ -887,12 +1015,4 @@ class Healer:
                 dest="<removed>",
                 checksum=f"age={purge.age_days}d; proof={purge.proof}",
             )
-            try:
-                shutil.rmtree(purge.path)
-            except OSError as exc:
-                outcome.skipped_rows.append(
-                    f"TTL purge of {purge.path.name} failed ({type(exc).__name__}) — "
-                    "journalled, directory left in place"
-                )
-                continue
             outcome.purged.append(purge.path)

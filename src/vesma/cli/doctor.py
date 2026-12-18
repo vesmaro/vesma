@@ -978,8 +978,12 @@ def _check_him_surfaces(
         mapped = [HIM_OWNER_FACE_CARRIERS[t] for t in owner_tokens if t in HIM_OWNER_FACE_CARRIERS]
         unmapped = [t for t in owner_tokens if t not in HIM_OWNER_FACE_CARRIERS]
         if not mapped:
-            token = unmapped[0] if unmapped else "?"
-            return f"FRESHNESS: unknown — owning face {token} has no carrier-face mapping"
+            # EVERY unmapped token is named — an operator must see the
+            # full set of faces the mapping does not cover (review fix
+            # round 2026-12-18), never just the first.
+            names = ", ".join(unmapped) if unmapped else "?"
+            verb = "has" if len(unmapped) <= 1 else "have"
+            return f"FRESHNESS: unknown — owning face {names} {verb} no carrier-face mapping"
         owning = [s for s in sightings if s.face in set(mapped)]
         if not owning:
             return (
@@ -2142,7 +2146,7 @@ def _serialize_outcome(outcome: Any) -> dict[str, Any]:
 def _run_heal(*, apply: bool, json_output: bool, home: Path | None) -> None:
     """Run the Phase 2 healer (dry-run preview by default) and render it."""
     try:
-        from vesma.cli.healer import RESTART_NOTE, Healer
+        from vesma.cli.healer import RESTART_NOTE, Healer, HealerRefusedError
         from vesma.him import reader as him_reader
     except ImportError as exc:
         console.print(f"[red]✗ heal unavailable: {exc}[/red]")
@@ -2167,9 +2171,32 @@ def _run_heal(*, apply: bool, json_output: bool, home: Path | None) -> None:
             console.print(f"[red]✗ heal refused (fail-closed): {exc}[/red]")
         raise typer.Exit(1) from exc
 
-    outcome = healer.apply(plan) if apply else None
+    # Matrix provenance (review fix round 2026-12-18, defence in depth):
+    # a matrix resolved through the loader's CWD/ancestor fallback rungs
+    # is safe to READ but never safe to MUTATE by.
+    provenance_ok = healer.matrix_provenance() is not None
+    try:
+        outcome = healer.apply(plan) if apply else None
+    except HealerRefusedError as exc:
+        if json_output:
+            console.print_json(
+                json.dumps(
+                    {
+                        "mode": "apply",
+                        "error": str(exc),
+                        "exit_code": 1,
+                    }
+                )
+            )
+        else:
+            console.print(f"[red]✗ heal refused (mutation gate): {exc}[/red]")
+        raise typer.Exit(1) from exc
     defect = (outcome.defect is not None or bool(outcome.un_restored)) if outcome else False
-    exit_code = 1 if (plan.refusals or defect) else (2 if plan.out_of_scope else 0)
+    # Exit semantics (review fix round): "0 = clean" must not lie to
+    # scripts — an apply with honest skip rows (TOCTOU vanished, rename
+    # refused, TTL purge failed) is a WARNING run (2), never 0.
+    warnings = bool(plan.out_of_scope) or bool(outcome and outcome.skipped_rows)
+    exit_code = 1 if (plan.refusals or defect) else (2 if warnings else 0)
 
     if json_output:
         console.print_json(
@@ -2187,11 +2214,20 @@ def _run_heal(*, apply: bool, json_output: bool, home: Path | None) -> None:
     prefix = "[cyan][dry-run][/cyan] " if not apply else ""
     verb = "Would heal" if not apply else "Healed"
     console.print(f"{prefix}[bold]vesma doctor heal[/bold] — matrix v{plan.matrix_schema_version}")
+    if not provenance_ok:
+        console.print(
+            "  [yellow]⚠ matrix provenance unproven (resolved through the CWD/ancestor "
+            "loader rungs) — dry-run only; --apply refuses to mutate[/yellow]"
+        )
     for surface in plan.surfaces:
+        # Only healable-table surfaces reach the plan (out-of-table ones
+        # are named in the out-of-scope rows below) — so this two-way
+        # state line can no longer lie about the CLI being the owner of
+        # a surface the table does not cover (review fix round).
         state = (
             "owning carrier present"
             if surface.carrier_present
-            else ("no owning carrier — the CLI layer IS the owner (nothing is a duplicate)")
+            else "no owning carrier — the CLI layer IS the owner (nothing is a duplicate)"
         )
         console.print(f"  surface {surface.declared}: {state}")
         for entry in surface.entries:
@@ -2295,10 +2331,14 @@ def doctor_heal(
     backup directories are purged on a 14-day TTL (A4) — explicit
     command runs only, dry-run never deletes.
 
-    Exit codes: 0 = healed / clean / nothing to heal; 1 = refusals,
-    verify defect or rolled-back batch; 2 = warnings only (stamped
-    entries on surfaces the bounded Phase 2 table does not cover yet).
-    The «verify after restart» note always applies.
+    Exit codes: 0 = healed / clean / nothing to heal, with NO skips;
+    1 = refusals, verify defect or rolled-back batch; 2 = warnings only —
+    stamped entries on surfaces the bounded Phase 2 table does not cover
+    yet, OR an apply run with honest skip rows (an entry that vanished /
+    re-stamped between plan and apply, a rename the OS refused, a TTL
+    purge that failed — «0» must never lie to a script about a run that
+    did not fully complete). An unproven matrix provenance refuses the
+    mutation with 1. The «verify after restart» note always applies.
     """
     _run_heal(apply=apply, json_output=json_output, home=home)
 
