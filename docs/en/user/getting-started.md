@@ -317,6 +317,41 @@ see the [dependency update runbook](../admin/runbooks/dependency-updates.md).
 
 ---
 
+## Self-heal (Phase 2)
+
+`vesma doctor heal` repairs one defect class: **stamped duplicates** — copies of
+Vesma's own skill artifacts (the `vesma-*` prefix carrying the
+`vesma-integration` ownership stamp) that ended up in the skills surfaces
+`~/.agents/skills` and `~/.copilot/skills` underneath a live plugin carrier.
+
+```bash
+vesma doctor heal            # preview the plan — zero mutations (default)
+vesma doctor heal --apply    # execute the plan
+```
+
+- **Dry-run is the default.** Without `--apply` the command prints the move plan
+  and changes nothing.
+- **Moves, never deletions.** Every duplicate is relocated with one atomic rename
+  into a timestamped backup — `~/.local/share/vesma/backups/skills-prune-<UTC>` —
+  so every heal stays reversible.
+- **Verification with auto-rollback.** After the moves a composite check runs; if
+  it fails, the whole batch moves back out of the backup automatically and the
+  defect is reported loudly.
+- **Backups expire in 14 days.** Timestamped backup directories older than that
+  are purged only during an explicit healer run — never in the background.
+- **Hard boundary.** `mcp.json` and any MCP/config files are forbidden to the
+  healer — always.
+- **Verify after restart.** Live harnesses may cache their skill lists; after a
+  heal the report marks affected surfaces "verify after restart" instead of
+  promising live freshness.
+
+The cross-tool self-heal interface contract (healing stamped artifacts inside
+another tool's carrier stores) lives separately in the
+[project seam document](../../project/him-seam-plugin-sync-heal.md) — vesma does
+not invoke or parse that tool in Phase 2.
+
+---
+
 ## Health check
 
 Where `vesma doctor` answers "is the installation intact", `vesma health check`
