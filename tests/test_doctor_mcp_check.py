@@ -200,11 +200,17 @@ def test_vscode_editor_surface_is_seen(fake_home: Path, keygen: str) -> None:
     if keygen == "vesma":
         # Stale single-carrier data — informational wording, never a green
         # verdict (the harness carrier is not registered on this host).
+        # Honest conditional prescription (6.23.4): generic-copilot is NOT
+        # detected in this fixture (no prompts/), so NO `vesma integration`
+        # command reaches the stale entry — the text says so instead of
+        # lying «run update to remove».
         assert result.status == CheckStatus.WARN
         assert (
             "vscode-editor: stale vesma entry — single-carrier since 6.x; "
-            "run `vesma integration update` to remove"
+            "NO `vesma integration` command reaches it while generic-copilot "
+            "is undetected"
         ) in result.detail
+        assert "run `vesma integration update` to remove" not in result.detail
         assert f"{editor_label}: vesma key" not in result.detail
         assert "not registered in any known harness" in result.detail
     else:
@@ -314,11 +320,40 @@ def test_registered_surfaces_produce_no_false_nag(fake_home: Path) -> None:
     result = _check_mcp_server()
     assert result.status == CheckStatus.PASS
     assert "config without a vesma entry" not in result.detail
+    # Honest conditional prescription (6.23.4): generic-copilot is NOT
+    # detected in this fixture (no prompts/) — the wording names that
+    # instead of the lying blanket «run update to remove».
     assert (
         "vscode-editor: stale vesma entry — single-carrier since 6.x; "
-        "run `vesma integration update` to remove"
+        "NO `vesma integration` command reaches it while generic-copilot "
+        "is undetected"
     ) in result.detail
     assert "copilot (harness): vesma key" in result.detail
+
+
+def test_vscode_editor_prescription_when_generic_copilot_detected(fake_home: Path) -> None:
+    """The detected-target branch names the working per-target command.
+
+    6.23.4 honesty pin, the OTHER branch of the conditional: with
+    ``~/.config/Code/User/prompts`` present the generic-copilot target IS
+    detected, so the cleanup leg runs and the prescription truthfully
+    names ``vesma integration update --target generic-copilot``.
+    """
+    editor = fake_home / ".config" / "Code" / "User" / "mcp.json"
+    editor.parent.mkdir(parents=True)
+    editor.write_text(
+        json.dumps({"servers": {"vesma": {"command": "vesma", "args": ["mcp-server"]}}}),
+        encoding="utf-8",
+    )
+    (fake_home / ".config" / "Code" / "User" / "prompts").mkdir()
+
+    result = _check_mcp_server()
+    assert (
+        "vscode-editor: stale vesma entry — single-carrier since 6.x; "
+        "run `vesma integration update --target generic-copilot` to remove "
+        "(the target is detected on this machine)"
+    ) in result.detail
+    assert "NO `vesma integration` command reaches it" not in result.detail
 
 
 def test_registry_without_mcp_surfaces_is_not_applicable(
