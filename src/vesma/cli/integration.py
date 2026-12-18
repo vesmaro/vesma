@@ -54,7 +54,7 @@ import os
 import re
 import shutil
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -245,6 +245,35 @@ PLUGIN_CARRIER_MANIFEST = "plugin.json"
 #: depth 5; deeper trees are not traversed.
 PLUGIN_CARRIER_MAX_DEPTH = 5
 
+#: Store roots scanned for the vscode-face plugin carrier (Phase 1
+#: cross-store detection, 6.23.4): the legacy ``~/.vscode/agent-plugins``
+#: install dir plus the synced-customization store VS Code maintains at
+#: ``~/.config/Code/agentPlugins`` — its layout is
+#: ``vscode-synced-customization-agent-host-copilotcli-vesma/plugin.json``,
+#: i.e. the carrier directory is NOT a flat ``vesma`` dir; it is matched
+#: by directory-name tail (:func:`_is_carrier_dir_name`), the same
+#: convention plugin-sync uses.
+PLUGIN_CARRIER_STORE_ROOTS = (".vscode/agent-plugins", ".config/Code/agentPlugins")
+
+#: The Copilot harness's own plugin store (Phase 1 store layout): hub
+#: plugins installed through the Copilot harness live at
+#: ``~/.copilot/installed-plugins/<marketplace>/<plugin>`` — scanned with
+#: the same tail-matching discipline as the vscode-face stores.
+COPILOT_STORE_ROOT = ".copilot/installed-plugins"
+
+#: Distrobox home convention: sibling homes of the primary home live at
+#: ``<home>/.distrobox/*/home``. The cross-home carrier probe (Phase 1)
+#: scans these siblings bounded — read-only existence checks only, never
+#: a write surface.
+DISTROBOX_HOMES_GLOB = ".distrobox/*/home"
+
+#: Environment-configurable list of EXTRA homes the cross-home carrier
+#: probe covers beyond the primary home and its distrobox siblings
+#: (colon-separated paths). Machine operators whose homes sit outside the
+#: distrobox convention set this instead of patching code — machine
+#: topology is configuration, never a hardcoded path list.
+CARRIER_EXTRA_HOMES_ENV = "VESMA_INTEGRATION_EXTRA_HOMES"
+
 #: The Copilot harness user MCP config (``~/.copilot/mcp-config.json``) —
 #: the ONLY user-level carrier (single-carrier, owner-ratified 2026-12-08)
 #: and the write the plugin-carrier skip guards: when a vesma bootstrap
@@ -361,20 +390,28 @@ class PluginCarrier:
     version: str | None
 
 
-def find_plugin_carrier(home: Path) -> PluginCarrier | None:
-    """Locate an installed vesma plugin carrier under this home.
+def _is_carrier_dir_name(name: str) -> bool:
+    """Tail-match a carrier directory name (the plugin-sync convention).
 
-    Scans ``<home>/`` + :data:`PLUGIN_CARRIER_ROOT` recursively (bounded
-    depth, :data:`PLUGIN_CARRIER_MAX_DEPTH`) for a directory named
-    :data:`PLUGIN_CARRIER_DIR_NAME` containing a :data:`PLUGIN_CARRIER_MANIFEST`
-    manifest — covering both the published skills-only carrier layout and
-    any future agent-plugins hub layout. Cheap by contract: pure
-    filesystem, no network, early-exit on the first hit (deterministic
-    order). A ``vesma`` directory WITHOUT the manifest is not a carrier
-    and the scan keeps descending (a deeper carrier still counts); an
-    unreadable subtree is skipped, never fatal for a presence scan.
+    The exact carrier name covers the flat layouts (``agent-plugins/vesma``,
+    the zcode cache); the ``-vesma`` tail covers store layouts that
+    namespace the plugin into a longer directory name
+    (``vscode-synced-customization-agent-host-copilotcli-vesma``). A
+    directory whose name merely CONTAINS ``vesma`` is not a carrier.
     """
-    root = home / PLUGIN_CARRIER_ROOT
+    return name == PLUGIN_CARRIER_DIR_NAME or name.endswith(f"-{PLUGIN_CARRIER_DIR_NAME}")
+
+
+def _scan_store_for_carrier(root: Path) -> PluginCarrier | None:
+    """Bounded depth-first scan of one store root for a carrier directory.
+
+    A carrier directory tail-matches the carrier name
+    (:func:`_is_carrier_dir_name`) AND carries a
+    :data:`PLUGIN_CARRIER_MANIFEST` manifest. Cheap by contract: pure
+    filesystem, no network, early-exit on the first hit (deterministic
+    order); an unreadable subtree is skipped, never fatal for a presence
+    scan.
+    """
     if not root.is_dir():
         return None
     stack: list[tuple[Path, int]] = [(root, 0)]
@@ -388,10 +425,29 @@ def find_plugin_carrier(home: Path) -> PluginCarrier | None:
             if not child.is_dir():
                 continue
             manifest = child / PLUGIN_CARRIER_MANIFEST
-            if child.name == PLUGIN_CARRIER_DIR_NAME and manifest.is_file():
+            if _is_carrier_dir_name(child.name) and manifest.is_file():
                 return PluginCarrier(root=child, version=_read_plugin_version(manifest))
             if depth + 1 < PLUGIN_CARRIER_MAX_DEPTH:
                 stack.append((child, depth + 1))
+    return None
+
+
+def find_plugin_carrier(home: Path) -> PluginCarrier | None:
+    """Locate an installed vesma plugin carrier under this home (vscode face).
+
+    Scans every :data:`PLUGIN_CARRIER_STORE_ROOTS` root under ``<home>/``
+    (bounded depth, :data:`PLUGIN_CARRIER_MAX_DEPTH`) for a directory
+    that tail-matches the carrier name and carries a
+    :data:`PLUGIN_CARRIER_MANIFEST` manifest — covering the legacy
+    ``.vscode/agent-plugins`` flat layout AND the synced-customization
+    store ``.config/Code/agentPlugins`` (Phase 1 store layouts, 6.23.4).
+    A carrier directory WITHOUT the manifest is not a carrier and the
+    scan keeps descending (a deeper carrier still counts).
+    """
+    for store_root in PLUGIN_CARRIER_STORE_ROOTS:
+        carrier = _scan_store_for_carrier(home / store_root)
+        if carrier is not None:
+            return carrier
     return None
 
 
@@ -459,6 +515,222 @@ def _read_plugin_version(manifest: Path) -> str | None:
         return None
     version = data.get("version") if isinstance(data, dict) else None
     return version if isinstance(version, str) and version else None
+
+
+def find_copilot_store_carrier(home: Path) -> PluginCarrier | None:
+    """Locate a vesma plugin carrier in the Copilot harness's own store.
+
+    Scans ``<home>/`` + :data:`COPILOT_STORE_ROOT` — the layout the
+    Copilot harness produces when the hub ``agent-plugins`` marketplace
+    installs the plugin (``installed-plugins/<marketplace>/<plugin>/``,
+    the plugin directory tail-matching the carrier name and carrying a
+    ``plugin.json`` manifest; Phase 1 store layout, 6.23.4). Same bounded
+    scan and presence contract as the vscode face: the manifest's
+    presence is the carrier signal, its readable version is display
+    metadata.
+    """
+    return _scan_store_for_carrier(home / COPILOT_STORE_ROOT)
+
+
+# ── Cross-home carrier probe (Phase 1, 6.23.4) ───────────────────────────────
+
+
+def known_homes(primary: Path | None = None) -> list[Path]:
+    """Homes of this machine the carrier probe covers (bounded, read-only).
+
+    Order: the primary (served) home first, then its distrobox-convention
+    siblings (:data:`DISTROBOX_HOMES_GLOB`), then the
+    :data:`CARRIER_EXTRA_HOMES_ENV` configured extras (colon-separated).
+    Duplicates and non-existent paths are dropped — the probe is a set of
+    cheap read-only existence checks, never a write surface. The ops rule
+    «run update only from the carrier home» stays the documented fallback
+    for a carrier living outside every probed home (probe-uncovered
+    machine topology).
+    """
+    home = primary if primary is not None else Path.home()
+    homes: list[Path] = [home]
+    try:
+        siblings = sorted(home.glob(DISTROBOX_HOMES_GLOB))
+    except OSError:
+        siblings = []
+    for candidate in siblings:
+        if candidate.is_dir() and candidate not in homes:
+            homes.append(candidate)
+    for chunk in os.environ.get(CARRIER_EXTRA_HOMES_ENV, "").split(os.pathsep):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        candidate = Path(chunk).expanduser()
+        if candidate.is_dir() and candidate not in homes:
+            homes.append(candidate)
+    return homes
+
+
+@dataclass(frozen=True)
+class CarrierSighting:
+    """One carrier detection event: which store face, in which home.
+
+    ``face`` is one of the :data:`CARRIER_DETECTORS` faces (``vscode``,
+    ``zcode-cache``, ``copilot-store``) — the owning channel of a refresh
+    is keyed on it (A1 redirect report).
+    """
+
+    face: str
+    home: Path
+    carrier: PluginCarrier
+
+
+#: Every carrier detector keyed by its store face. The face names the
+#: OWNING CHANNEL for the A1 redirect report: ``zcode-cache`` →
+#: :data:`ZCODE_CARRIER_REDIRECT_COMMAND`; the synced stores (``vscode``,
+#: ``copilot-store``) are fed by the agent-plugins hub release train.
+CARRIER_DETECTORS: tuple[tuple[str, Callable[[Path], PluginCarrier | None]], ...] = (
+    ("vscode", find_plugin_carrier),
+    ("zcode-cache", find_zcode_plugin_carrier),
+    ("copilot-store", find_copilot_store_carrier),
+)
+
+
+def discover_carriers(primary: Path | None = None) -> list[CarrierSighting]:
+    """Run every carrier detector across every known home (read-only).
+
+    Phase 1 cross-home probe (6.23.4): a carrier installed in ANY home of
+    this machine (primary + distrobox siblings + configured extras)
+    counts — the validator's freshness verdict and doctor's carrier-owned
+    class are machine-level, matching the ratified machine-level carrier
+    gates (dual-surface retire, 6.23.3). Deterministic order: homes in
+    :func:`known_homes` order, detectors in :data:`CARRIER_DETECTORS`
+    order.
+    """
+    sightings: list[CarrierSighting] = []
+    for home in known_homes(primary):
+        for face, detector in CARRIER_DETECTORS:
+            carrier = detector(home)
+            if carrier is not None:
+                sightings.append(CarrierSighting(face=face, home=home, carrier=carrier))
+    return sightings
+
+
+def freshest_sighting(sightings: Iterable[CarrierSighting]) -> CarrierSighting | None:
+    """The sighting with the highest carrier version (unreadable sorts low).
+
+    Ties keep the FIRST sighting — deterministic given the
+    :func:`discover_carriers` order (primary home first, detector order
+    stable), so an equally-fresh carrier in the served home wins over a
+    sibling-home one.
+    """
+    best: CarrierSighting | None = None
+    best_key: tuple[int, ...] | None = None
+    for item in sightings:
+        key = _version_sort_key(item.carrier.version or "")
+        if best_key is None or key > best_key:
+            best, best_key = item, key
+    return best
+
+
+class CarrierVerdict(StrEnum):
+    """Three-valued per-surface validator verdict (A1 redirect-refresh).
+
+    ``deploy_self`` — no carrier owns the surface: the CLI's flat layer
+    IS the owning channel (deploy/refresh locally as before).
+
+    ``skip_fresh`` — a live carrier owns the surface AND is at least as
+    new as this release: keep not writing the duplicate. This is the
+    OLD ``skip`` semantics made honest — the carrier is fresh, there is
+    nothing to refresh («не писать дубль» AND «нечего обновлять»).
+
+    ``redirect_owner`` — a live carrier owns the surface but is OLDER
+    than this release (or its manifest version is unreadable): «не
+    писать дубль ≠ не обновлять» — the refresh belongs to the OWNING
+    channel and is REPORTED with the exact command, never auto-executed
+    in Phase 1 (the live write path refuses with the redirect report —
+    exit code 3; auto-execution is a separate Phase 2 decision).
+    """
+
+    DEPLOY_SELF = "deploy_self"
+    SKIP_FRESH = "skip_fresh"
+    REDIRECT_OWNER = "redirect_owner"
+
+
+def freshness_against(carrier_version: str | None, release_version: str) -> str:
+    """Three-state freshness of a carrier version against the release line.
+
+    ``fresh`` / ``stale`` — a proven same-scheme comparison
+    (dotted-numeric). ``unknown`` — the carrier does not PROVE its
+    version line: an unreadable manifest, or a CROSS-SCHEME version
+    (verified live 2026-12-18: the hub marketplace plugin in the Copilot
+    harness store carries its OWN product line, ``0.6.0``, distinct from
+    the CLI release line ``6.x`` — a dotted compare across the schemes
+    would manufacture a false «stale» forever). Consumers treat
+    ``unknown`` as redirect_owner — never write beside a carrier whose
+    freshness is unproven — while the report says «freshness unknown»
+    and NEVER claims «older than the release».
+    """
+    if carrier_version is None:
+        return "unknown"
+    carrier_key = _version_sort_key(carrier_version)
+    release_key = _version_sort_key(release_version)
+    if carrier_key[0] <= 0 or release_key[0] <= 0:
+        return "unknown"
+    return "fresh" if carrier_key >= release_key else "stale"
+
+
+def carrier_surface_verdict(carrier: PluginCarrier | None, release_version: str) -> CarrierVerdict:
+    """Three-valued validator for one carrier-owned surface (A1, binding).
+
+    No carrier → :attr:`CarrierVerdict.DEPLOY_SELF`. A carrier that
+    cannot PROVE freshness (:meth:`freshness_against` — unreadable
+    manifest or cross-scheme version line) fail-closes to
+    :attr:`CarrierVerdict.REDIRECT_OWNER`: an unproven carrier never
+    re-opens the vestige-mint window, and claiming ``skip_fresh``
+    without evidence would lie about freshness. A proven-fresh carrier
+    → :attr:`CarrierVerdict.SKIP_FRESH`; a proven-stale carrier →
+    :attr:`CarrierVerdict.REDIRECT_OWNER`.
+    """
+    if carrier is None:
+        return CarrierVerdict.DEPLOY_SELF
+    if freshness_against(carrier.version, release_version) == "fresh":
+        return CarrierVerdict.SKIP_FRESH
+    return CarrierVerdict.REDIRECT_OWNER
+
+
+#: Owning-channel command for the zcode harness cache carrier (A1
+#: redirect report: the cache is refreshed by plugin-sync, never by the
+#: CLI re-minting flat copies beside it).
+ZCODE_CARRIER_REDIRECT_COMMAND = "plugin-sync install"
+
+#: Owning-channel note for the synced plugin stores (vscode synced
+#: customizations, the Copilot harness store): they are fed by the
+#: agent-plugins hub release train — no local command refreshes them.
+HUB_FACE_REDIRECT_NOTE = (
+    "refresh via the agent-plugins hub release train "
+    "(no local vesma command refreshes a synced plugin store)"
+)
+
+
+def owning_channel_command(sighting: CarrierSighting) -> str:
+    """Exact owning-channel command for a carrier sighting (A1 report)."""
+    if sighting.face == "zcode-cache":
+        return ZCODE_CARRIER_REDIRECT_COMMAND
+    return HUB_FACE_REDIRECT_NOTE
+
+
+@dataclass(frozen=True)
+class CarrierRedirect:
+    """One ``redirect_owner`` row of the live-gate report (A1, Phase 1).
+
+    The live setup/update path collects these instead of silently
+    skipping a stale carrier's surface: the CLI layer prints the redirect
+    report (which surface, which carrier where, which exact command
+    refreshes it) and exits 3 — loud, never auto-executed.
+    """
+
+    target: str
+    kind: str
+    face: str
+    carrier_version: str | None
+    carrier_home: Path
+    command: str
 
 
 class ArtefactKind(StrEnum):
@@ -1042,6 +1314,13 @@ class DeployResult:
     files: list[FileResult] = field(default_factory=list)
     mcp_registered: bool = False
     mcp_note: str = ""
+    #: A1 redirect-refresh (Phase 1, 6.23.4): one row per carrier-owned
+    #: surface whose owning carrier is OLDER than this release (or of
+    #: unreadable freshness). The deploy leg still never writes beside a
+    #: carrier; the CLI layer turns these rows into the redirect report
+    #: and a loud exit 3 — the refresh belongs to the owning channel and
+    #: is never auto-executed in Phase 1.
+    redirects: list[CarrierRedirect] = field(default_factory=list)
 
     @property
     def deployed_count(self) -> int:
@@ -1423,9 +1702,24 @@ class IntegrationManager:
                 # flat copies already in the destination are removed (the
                 # duplicate layer the owner demolished). Unstamped foreign
                 # files are never touched.
+                #
+                # A1 redirect-refresh (Phase 1, 6.23.4): the skip is now
+                # the three-valued validator's SKIP_FRESH or
+                # REDIRECT_OWNER verdict — «не писать дубль ≠ не
+                # обновлять». A carrier OLDER than this release (or of
+                # unreadable freshness) redirects the refresh to the
+                # owning channel: a CarrierRedirect row rides the result
+                # and the CLI layer turns it into the live-gate report
+                # (exit 3). Nothing is ever auto-executed here.
+                sighting = self._freshest_carrier()
+                verdict = carrier_surface_verdict(
+                    sighting.carrier if sighting is not None else None, self.version
+                )
                 result.files.extend(
                     self._skip_carrier_skills(target, files, dest_dir, dry_run=dry_run)
                 )
+                if verdict is CarrierVerdict.REDIRECT_OWNER and sighting is not None:
+                    result.redirects.append(self._carrier_redirect(target.name, "skills", sighting))
                 continue
 
             for src in files:
@@ -1454,12 +1748,22 @@ class IntegrationManager:
         ``mcp__plugin_vesma_vesma__`` namespace, so the agents' ``tools:``
         lists deploy in the prefixed form. Carrier-less targets keep the
         bare ``mcp__vesma__vesma_`` spelling (manual harness-config
-        registration).
+        registration). Machine-level since Phase 1 (6.23.4): the carrier
+        may sit in any known home of this machine (cross-home probe).
         """
-        return (
-            target.name in ZCODE_CARRIER_TARGETS
-            and find_zcode_plugin_carrier(self.home) is not None
+        return target.name in ZCODE_CARRIER_TARGETS and any(
+            s.face == "zcode-cache" for s in discover_carriers(self.home)
         )
+
+    def _freshest_carrier(self) -> CarrierSighting | None:
+        """The freshest carrier sighting across every known home (A1).
+
+        Machine-level freshness source for the three-valued validator:
+        the highest carrier version wins; ``None`` when no detector fires
+        on this machine (the served home plus its distrobox siblings plus
+        configured extras — :func:`discover_carriers`).
+        """
+        return freshest_sighting(discover_carriers(self.home))
 
     def _carrier_owns_skills(self, target: Target) -> bool:
         """True when a live vesma plugin carrier owns this target's skills surface.
@@ -2510,7 +2814,7 @@ class IntegrationManager:
         if (
             target is not None
             and target.name in ZCODE_CARRIER_TARGETS
-            and find_zcode_plugin_carrier(self.home) is not None
+            and self._carrier_serves_mcp(target)
         ):
             # zcode-family carrier shift: the installed hub plugin owns MCP
             # registration for the zcode and agents targets — minting a
@@ -2544,16 +2848,33 @@ class IntegrationManager:
             "inside the owning home"
         )
 
-    def _plugin_carrier_present(self) -> bool:
-        """Whether a vesma plugin carrier is installed for this home.
+    def _carrier_redirect(
+        self, target_name: str, kind: str, sighting: CarrierSighting
+    ) -> CarrierRedirect:
+        """Build the A1 redirect row for a carrier-owned surface."""
+        return CarrierRedirect(
+            target=target_name,
+            kind=kind,
+            face=sighting.face,
+            carrier_version=sighting.carrier.version,
+            carrier_home=sighting.carrier.root,
+            command=owning_channel_command(sighting),
+        )
 
-        Scans ``<home>/.vscode/agent-plugins/`` via
-        :func:`find_plugin_carrier` (bounded depth, early-exit, no
-        network). A present carrier owns MCP registration for the Copilot
-        harness — the CLI must not write a duplicate user-config entry
-        (bootstrap-plugin design, owner-ratified 2026-12-08).
+    def _plugin_carrier_present(self) -> bool:
+        """Whether a live vesma plugin carrier serves this machine.
+
+        Machine-level since Phase 1 (6.23.4): the cross-home probe runs
+        every carrier detector across every known home
+        (:func:`discover_carriers`) — a carrier in a distrobox sibling or
+        a configured extra home counts exactly like a local one (the
+        ratified machine-level carrier gates, 6.23.3 dual-surface retire,
+        widened cross-home). A present carrier owns MCP registration for
+        the Copilot harness — the CLI must not write a duplicate
+        user-config entry (bootstrap-plugin design, owner-ratified
+        2026-12-08).
         """
-        return find_plugin_carrier(self.home) is not None
+        return bool(discover_carriers(self.home))
 
     # ── MCP: Pi extension bridge ──────────────────────────────────────────────
 
@@ -3203,6 +3524,18 @@ class IntegrationManager:
             ok, note = self.register_mcp(target_name=target_name, vesma_bin=vesma_bin)
             result.mcp_registered = ok
             result.mcp_note = note
+            if note in (PLUGIN_CARRIER_MCP_NOTE, ZCODE_CARRIER_MCP_NOTE):
+                # Carrier-owned MCP surface (single-carrier skip). A1
+                # redirect-refresh: when the owning carrier is stale the
+                # skip is NOT silently fresh — a redirect row rides the
+                # result so the CLI layer gates with the owning-channel
+                # command (never auto-executed in Phase 1).
+                sighting = self._freshest_carrier()
+                verdict = carrier_surface_verdict(
+                    sighting.carrier if sighting is not None else None, self.version
+                )
+                if verdict is CarrierVerdict.REDIRECT_OWNER and sighting is not None:
+                    result.redirects.append(self._carrier_redirect(target_name, "mcp", sighting))
 
         # Single-carrier self-heal: a disabled target cleans the stale vesma
         # entry out of the legacy editor mcp.json (owner-ratified 2026-12-08).
