@@ -130,6 +130,7 @@ from vesma.session_ledger import (
     ledger_verify,
     vectorize_ledger_rows,
 )
+from vesma.session_ledger_rollout import RolloutWatchIngester
 from vesma.storage.sqlite_store import (
     EDGE_STATS_KINDS,
     FTS_SNIPPET_ELLIPSIS,
@@ -744,6 +745,11 @@ class MemoryManager:
         self._ledger_vector_queue: deque[str] = deque(maxlen=LEDGER_VECTOR_QUEUE_CAP)
         self._ledger_vector_dropped = 0
         self._ledger_vector_lock = threading.Lock()
+        # VESMA-R14.3 — the rollout watch-and-copy ingester (the compact
+        # bridge, 2a-lite): lazily created on the first drain when the
+        # fail-closed config plane is complete; the processor loop is
+        # the only drain caller.
+        self._rollout_ingester: RolloutWatchIngester | None = None
         self._processor_thread: threading.Thread | None = None
         self._processor_stop: threading.Event | None = None
         # P1-5/T3: CCR cleanup cycle counter — cleanup runs every
@@ -5865,6 +5871,20 @@ class MemoryManager:
                 "vectors_enabled": self.settings.session_ledger.vectors_enabled,
                 "vector_queue_depth": len(self._ledger_vector_queue),
                 "vector_queue_dropped_total": self._ledger_vector_dropped,
+                # VESMA-R14.3 — the rollout watch-and-copy ingester
+                # (compact bridge): config posture + counters, no
+                # content. ``watch`` mirrors the drain's fail-closed
+                # gates (enabled flag + the identity/budget inputs).
+                "rollout": {
+                    "enabled": self.settings.session_ledger.rollout_watch_enabled,
+                    "watch_path_set": bool(self.settings.session_ledger.rollout_watch_path),
+                    "watching": self._rollout_ingester is not None,
+                    **(
+                        dict(self._rollout_ingester.counters)
+                        if self._rollout_ingester is not None
+                        else {}
+                    ),
+                },
             },
             # ADR-0027 F3 (epic #308, review round P2-2): the doc-chunk
             # ccr_cache invalidation counter — the graph_epoch posture:
@@ -7218,6 +7238,32 @@ class MemoryManager:
                     status="ok",
                     latency_ms=(time.monotonic() - _ledger_vec_t0) * 1000,
                 )
+                # VESMA-R14.3 — the rollout watch-and-copy ingest (the
+                # compact bridge, 2a-lite): the harness's model-io file
+                # deltas flushed into the ledger through the ONE flush
+                # surface. Fail-closed config; bounded per cycle; a
+                # flush failure is a counter + a log line — it never
+                # touches the assembled output.
+                _rollout_t0 = time.monotonic()
+                try:
+                    self.drain_rollout_ingest()
+                except Exception as exc:
+                    # Vitals boundary #7 (A2) — error leg.
+                    self.record_verb_vitals(
+                        surface="background",
+                        verb="ingest.rollout",
+                        status="error",
+                        latency_ms=(time.monotonic() - _rollout_t0) * 1000,
+                        meta={"error_type": type(exc).__name__},
+                    )
+                    raise
+                # Vitals boundary #7 (A2).
+                self.record_verb_vitals(
+                    surface="background",
+                    verb="ingest.rollout",
+                    status="ok",
+                    latency_ms=(time.monotonic() - _rollout_t0) * 1000,
+                )
                 # CCR cleanup tick — runs on its own interval, not every cycle.
                 self._maybe_run_ccr_cleanup()
                 # Vitals rollup tick (A2) — hourly, BEFORE retention.
@@ -8066,6 +8112,52 @@ class MemoryManager:
                 cfg.vector_chunk_budget_per_cycle,
             )
         return counters
+
+    def drain_rollout_ingest(self) -> dict[str, Any]:
+        """Drain the rollout watch-and-copy ingester (R14.3, compact bridge).
+
+        Tails the harness's ``model-io-sess_*.jsonl`` rollout files and
+        flushes their byte deltas into the ledger as ``diff`` rows
+        through the ONE flush surface (rate limits, at-rest redaction,
+        content-hash dedup reused — :mod:`vesma.session_ledger_rollout`
+        owns the file plumbing only). FAIL-CLOSED gates: the global
+        ledger kill switch, the component flag and ALL identity/budget
+        config inputs must be present, else the drain is a no-op with
+        the reason reported (counters only, no content). The ingester
+        instance is created lazily on the first gated call and lives
+        for the process (its in-memory state is the processor thread's;
+        the per-file offsets persist in the meta plane, so a restart
+        resumes). Never raises — the drain is counter-logged end to end.
+        """
+        cfg = self.settings.session_ledger
+        if not cfg.enabled or not cfg.rollout_watch_enabled:
+            return {"enabled": False}
+        if not cfg.rollout_watch_path or not cfg.rollout_project or not cfg.rollout_agent:
+            return {
+                "enabled": True,
+                "inactive": True,
+                "reason": "config_incomplete (rollout_watch_path/rollout_project/"
+                "rollout_agent must all be set)",
+            }
+        if self._rollout_ingester is None:
+            self._rollout_ingester = RolloutWatchIngester(
+                watch_dir=cfg.rollout_watch_path,
+                project=cfg.rollout_project,
+                agent=cfg.rollout_agent,
+                max_bytes_per_cycle=cfg.rollout_max_bytes_per_cycle,
+                max_files=cfg.rollout_max_files,
+            )
+            logger.info(
+                "rollout_ingest: watching %s (project=%s agent=%s, budget=%dB/cycle, max_files=%d)",
+                cfg.rollout_watch_path,
+                cfg.rollout_project,
+                cfg.rollout_agent,
+                cfg.rollout_max_bytes_per_cycle,
+                cfg.rollout_max_files,
+            )
+        result = self._rollout_ingester.drain(self)
+        result["enabled"] = True
+        return result
 
     def heal_session_ledger_embeddings(self, *, limit: int = 200) -> dict[str, Any]:
         """Heal-backstop for the ledger chunk vectors (R14.2, exclusion point 3).

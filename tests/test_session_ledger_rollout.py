@@ -1,0 +1,503 @@
+"""VESMA-R14.3 — rollout watch-and-copy ingester pins (the compact bridge).
+
+The bridge's contract (archcom 2026-12-21 session-context-ledger
+contract, phases R14.3; writer-probe verdicts 854cb469 +
+f85ccb54/a2c3e734):
+
+* append-delta ingest — complete-line deltas flush through the ONE
+  ledger flush surface (role ``diff``, the ledger envelope + tags
+  minted by the flush, at-rest redaction reused);
+* LRU/rm-rf DISAPPEARANCE — the per-file state drops quietly, the
+  persisted meta row is deleted;
+* same-name RECREATION (new inode) / in-place TRUNCATION — state
+  RESETS to byte 0; re-delivered content DEDUPS (no quota, no
+  duplicate rows);
+* per-cycle BYTE budget — a bounded drain, big deltas catch up over
+  cycles; a newline-less full budget window with more data behind it
+  is consumed in slices (an oversize line must not wedge the offset);
+* PARTIAL trailing lines wait for the writer (offsets advance over
+  complete lines only);
+* PERSISTED state (meta plane) — a fresh ingester instance resumes
+  instead of re-reading (restart safety);
+* FAIL-CLOSED config — empty path / missing identity inputs leave the
+  component OFF; a rate-limited flush STALLS the cycle with the offset
+  kept at the last successful group (nothing lost, only late);
+* session ids derive from the FILENAME (including the subagent
+  spelling); undecodable names are skipped with a counter;
+* the drain NEVER raises and returns counters only.
+
+All secrets below are obviously fake EXAMPLE-style values; real
+credentials never appear in this file.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from vesma.config import Settings
+from vesma.manager import MemoryManager
+from vesma.session_ledger import LEDGER_TAG, NO_FEDERATE_TAG, SOURCE_SESSION_LEDGER
+from vesma.session_ledger_rollout import (
+    ROLLOUT_STATE_PREFIX,
+    RolloutWatchIngester,
+)
+
+PROJECT = "roll-proj"
+AGENT = "roll-agent"
+SESSION = "sess_aaa"
+
+
+def _settings(tmp: Path) -> Settings:
+    settings = Settings(
+        vesma={
+            "vault_path": str(tmp / "vault"),
+            "data_dir": str(tmp / "data"),
+            "db_name": "test.db",
+        },
+        scanner={"enabled": False},
+        session_ledger={},
+    )
+    settings.resolve_paths()
+    return settings
+
+
+def _manager(tmp_or_settings: Path | Settings) -> MemoryManager:
+    settings = (
+        tmp_or_settings if isinstance(tmp_or_settings, Settings) else _settings(tmp_or_settings)
+    )
+    mgr = MemoryManager(settings)
+    mock_embedder = MagicMock()
+    mock_embedder.embed.return_value = [0.1] * 384
+    mgr._embedder = mock_embedder
+    return mgr
+
+
+@pytest.fixture
+def env() -> Iterator[tuple[MemoryManager, Path]]:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        mgr = _manager(tmp)
+        yield mgr, tmp / "rollout"
+        mgr.close()
+
+
+def _ingester(watch_dir: Path, *, budget: int = 65_536, max_files: int = 8) -> RolloutWatchIngester:
+    return RolloutWatchIngester(
+        watch_dir=str(watch_dir),
+        project=PROJECT,
+        agent=AGENT,
+        max_bytes_per_cycle=budget,
+        max_files=max_files,
+    )
+
+
+def _ledger_content(mgr: MemoryManager, session: str = SESSION) -> list[str]:
+    return [row.content for row in mgr.sqlite.ledger_rows(PROJECT, session)]
+
+
+# ── append-delta ingest ───────────────────────────────────────────────────────
+
+
+class TestAppendDelta:
+    def test_first_sight_starts_at_current_size(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("pre-watch line one\npre-watch line two\n", encoding="utf-8")
+        ing = _ingester(watch)
+        result = ing.drain(mgr)
+        # Forward-only: the pre-watch backlog is NOT flooded in.
+        assert result["items_flushed"] == 0
+        assert _ledger_content(mgr) == []
+
+    def test_append_after_discovery_ingests_the_delta(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)  # discovery at offset 0
+        line = (
+            '{"type":"model-io","requestId":"r1","response":{"text":"gateway staging '
+            'deployed and the canary stage is green"}}\n'
+        )
+        path.write_text(line, encoding="utf-8")
+        result = ing.drain(mgr)
+        assert result["items_flushed"] >= 1
+        assert result["flushes"] == 1
+        content = "\n".join(_ledger_content(mgr))
+        assert "gateway staging" in content
+        # The ledger envelope is the flush's own (one writer).
+        rows = mgr.sqlite.ledger_rows(PROJECT, SESSION)
+        assert rows[0].metadata["source"] == SOURCE_SESSION_LEDGER
+        assert LEDGER_TAG in rows[0].tags
+        assert NO_FEDERATE_TAG in rows[0].tags
+        envelope = rows[0].metadata["ledger"]
+        assert envelope["role"] == "diff"
+        assert envelope["session"] == SESSION
+
+    def test_offset_advances_no_double_ingest(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)
+        path.write_text("first unique turn about the gateway manifest\n", encoding="utf-8")
+        ing.drain(mgr)
+        first_rows = len(mgr.sqlite.ledger_rows(PROJECT, SESSION))
+        # No new bytes → a no-op drain.
+        result = ing.drain(mgr)
+        assert result["items_flushed"] == 0
+        assert len(mgr.sqlite.ledger_rows(PROJECT, SESSION)) == first_rows
+
+    def test_partial_trailing_line_waits(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write('{"partial line without newline')
+        result = ing.drain(mgr)
+        assert result["items_flushed"] == 0
+        assert _ledger_content(mgr) == []
+        state = json.loads(mgr.sqlite.get_meta(ROLLOUT_STATE_PREFIX + _state_suffix(path)) or "{}")
+        assert state["offset"] == 0
+        # Completing the line releases it.
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write('"}}\n')
+        result = ing.drain(mgr)
+        assert result["items_flushed"] >= 1
+
+
+def _state_suffix(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
+
+
+# ── lifecycle tolerance: LRU disappearance, recreation, truncation ───────────
+
+
+class TestLifecycleTolerance:
+    def test_disappeared_file_drops_state_quietly(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("turn material about the gateway\n", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)
+        assert ing.counters["files_tracked"] == 1
+        path.unlink()
+        result = ing.drain(mgr)
+        assert result["scanned_files"] == 0
+        assert ing.counters["files_dropped_total"] == 1
+        assert ing.counters["files_tracked"] == 0
+        assert mgr.sqlite.get_meta(ROLLOUT_STATE_PREFIX + _state_suffix(path)) is None
+
+    def test_same_name_new_inode_resets_and_dedups(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)
+        path.write_text("turn one about the gateway manifest\n", encoding="utf-8")
+        ing.drain(mgr)
+        assert len(mgr.sqlite.ledger_rows(PROJECT, SESSION)) >= 1
+        # Recreate the file under the SAME name with a NEW inode (the
+        # rm + rewrite wave): the first line is identical, a second line
+        # is new. State must RESET to byte 0 and the re-delivery must
+        # DEDUP (no duplicate rows, no quota).
+        path.unlink()
+        path.write_text(
+            "turn one about the gateway manifest\nturn two about the canary stage\n",
+            encoding="utf-8",
+        )
+        result = ing.drain(mgr)
+        assert ing.counters["files_reset_total"] == 1
+        contents = _ledger_content(mgr)
+        # The re-delivered first line DEDUPS; the second is stored once.
+        assert sum(1 for c in contents if "turn two about the canary" in c) == 1
+        assert sum(1 for c in contents if "turn one about the gateway" in c) == 1
+        assert result["flushes"] >= 1
+
+    def test_truncated_in_place_resets(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text(
+            "long first line about the gateway deployment\n"
+            "long second line about the load profile\n",
+            encoding="utf-8",
+        )
+        ing = _ingester(watch)
+        ing.drain(mgr)
+        rows_before = len(mgr.sqlite.ledger_rows(PROJECT, SESSION))
+        # Truncate in place (same inode) to a shorter body.
+        path.write_text("short line\n", encoding="utf-8")
+        ing.drain(mgr)
+        assert ing.counters["files_reset_total"] == 1
+        # The ledger KEEPS what it already ingested (append-only chain).
+        assert len(mgr.sqlite.ledger_rows(PROJECT, SESSION)) >= rows_before
+
+    def test_subagent_session_name_is_ingested(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        sub = watch / "model-io-sess_subagent_agent_abc123.jsonl"
+        sub.write_text("", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)
+        with sub.open("a", encoding="utf-8") as fh:
+            fh.write("subagent turn about the reviewer pass\n")
+        ing.drain(mgr)
+        contents = _ledger_content(mgr, "sess_subagent_agent_abc123")
+        assert any("reviewer pass" in c for c in contents)
+
+    def test_undecodable_name_is_skipped(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        bad = watch / "model-io-sess_bad name.jsonl"
+        bad.write_text("orphan content that must never be ingested\n", encoding="utf-8")
+        ing = _ingester(watch)
+        result = ing.drain(mgr)
+        assert result["items_flushed"] == 0
+        assert ing.counters["files_skipped_name_total"] == 1
+        assert _ledger_content(mgr, "") == []
+
+
+# ── budget + oversize discipline ─────────────────────────────────────────────
+
+
+class TestBudget:
+    def test_byte_budget_bounds_each_cycle(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch, budget=40)
+        ing.drain(mgr)
+        lines = [
+            "first line about the gateway deployment\n",
+            "second line about the load profile\n",
+            "third line about the rollout gate\n",
+        ]
+        path.write_text("".join(lines), encoding="utf-8")
+        total_bytes = sum(len(line.encode()) for line in lines)
+        ingested = 0
+        cycles = 0
+        while ingested < total_bytes and cycles < 20:
+            result = ing.drain(mgr)
+            ingested += result["bytes_ingested"]
+            cycles += 1
+        assert ingested == total_bytes  # exact, byte for byte
+        assert cycles > 1  # the budget actually bounded the drain
+        contents = _ledger_content(mgr)
+        assert any("third line about the rollout gate" in c for c in contents)
+
+    def test_oversize_line_is_consumed_in_slices(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch, budget=64)
+        ing.drain(mgr)
+        giant = '{"giant":"' + "x" * 200 + '"}'
+        path.write_text(giant + "\n" + "tail line after the giant record\n", encoding="utf-8")
+        # Cycle 1: no newline inside the 64-byte window, more data
+        # behind → the oversize policy consumes the window in slices.
+        result = ing.drain(mgr)
+        assert result["stalled"] == 0
+        assert ing.counters["oversize_slices_total"] == 1
+        assert result["bytes_ingested"] == 64
+        # The giant line's remaining slices (and then the tail) catch up
+        # over the following cycles — nothing wedges.
+        for _ in range(5):
+            ing.drain(mgr)
+        contents = _ledger_content(mgr)
+        assert any("tail line after the giant record" in c for c in contents)
+
+    def test_blank_line_tail_never_wedges(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)
+        path.write_text("real turn content about the gateway\n\n\n", encoding="utf-8")
+        result = ing.drain(mgr)
+        assert result["bytes_ingested"] > 0
+        state = json.loads(mgr.sqlite.get_meta(ROLLOUT_STATE_PREFIX + _state_suffix(path)) or "{}")
+        assert state["offset"] == path.stat().st_size
+
+    def test_persisted_state_resumes_after_restart(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        first = _ingester(watch)
+        first.drain(mgr)
+        path.write_text("turn material about the gateway staging\n", encoding="utf-8")
+        first.drain(mgr)
+        rows_after_first = len(mgr.sqlite.ledger_rows(PROJECT, SESSION))
+        # A FRESH ingester instance (the restart stand): the persisted
+        # meta state resumes — no re-read, no re-flush.
+        second = _ingester(watch)
+        result = second.drain(mgr)
+        assert result["items_flushed"] == 0
+        assert len(mgr.sqlite.ledger_rows(PROJECT, SESSION)) == rows_after_first
+        # Append AFTER the restart boundary (the live-session shape).
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write("turn material after the restart boundary\n")
+        result = second.drain(mgr)
+        assert result["items_flushed"] >= 1
+
+
+# ── failure posture: rate-limit stall, broken flush, never raises ────────────
+
+
+class TestFailurePosture:
+    def test_rate_limit_stalls_with_offset_kept(self, tmp_path: Path) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            settings = Settings(
+                vesma={
+                    "vault_path": str(tmp / "vault"),
+                    "data_dir": str(tmp / "data"),
+                    "db_name": "test.db",
+                },
+                scanner={"enabled": False},
+                session_ledger={"writes_per_minute_per_session": 1},
+            )
+            settings.resolve_paths()
+            mgr = _manager(settings)
+            try:
+                watch = tmp / "rollout"
+                watch.mkdir()
+                path = watch / f"model-io-{SESSION}.jsonl"
+                path.write_text("", encoding="utf-8")
+                ing = _ingester(watch)
+                ing.drain(mgr)
+                path.write_text("first unique turn about the gateway\n", encoding="utf-8")
+                result = ing.drain(mgr)
+                assert result["stalled"] == 0  # one row fits the 1/min budget
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write("second unique turn about the canary\n")
+                result = ing.drain(mgr)
+                assert result["stalled"] == 1
+                assert ing.counters["stalls_total"] == 1
+                # The offset sits at the FIRST line's boundary — the
+                # second line's bytes are NOT consumed (nothing lost).
+                state = json.loads(
+                    mgr.sqlite.get_meta(ROLLOUT_STATE_PREFIX + _state_suffix(path)) or "{}"
+                )
+                assert 0 < state["offset"] < path.stat().st_size
+            finally:
+                mgr.close()
+
+    def test_broken_flush_never_raises_and_counts(self, env: Any) -> None:
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)
+        path.write_text("turn content about the gateway\n", encoding="utf-8")
+
+        def _boom(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("disk on fire")
+
+        mgr.ledger_flush = _boom  # type: ignore[method-assign]
+        result = ing.drain(mgr)  # must not raise
+        assert result["stalled"] == 1
+        assert ing.counters["flush_failures_total"] == 1
+        # The offset stayed at the discovery boundary.
+        state = json.loads(mgr.sqlite.get_meta(ROLLOUT_STATE_PREFIX + _state_suffix(path)) or "{}")
+        assert state["offset"] == 0
+
+
+# ── manager plane: fail-closed gates + stats posture ─────────────────────────
+
+
+class TestManagerGates:
+    def test_disabled_by_default(self, tmp_path: Path) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = _manager(Path(tmpdir))
+            try:
+                # The contract is silent on a default-on: the code ships
+                # OFF (fail-safe) — pin it.
+                assert mgr.settings.session_ledger.rollout_watch_enabled is False
+                assert mgr.settings.session_ledger.rollout_watch_path == ""
+                result = mgr.drain_rollout_ingest()
+                assert result == {"enabled": False}
+            finally:
+                mgr.close()
+
+    def test_config_incomplete_is_inactive(self, tmp_path: Path) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            settings = _settings(tmp)
+            settings.session_ledger.rollout_watch_enabled = True
+            settings.session_ledger.rollout_watch_path = str(tmp / "rollout")
+            settings.session_ledger.rollout_project = PROJECT
+            # agent missing → OFF
+            mgr = _manager(settings)
+            try:
+                result = mgr.drain_rollout_ingest()
+                assert result.get("inactive") is True
+                assert "config_incomplete" in result.get("reason", "")
+            finally:
+                mgr.close()
+
+    def test_end_to_end_ingest_and_stats(self, tmp_path: Path) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            watch = tmp / "rollout"
+            watch.mkdir()
+            settings = _settings(tmp)
+            settings.session_ledger.rollout_watch_enabled = True
+            settings.session_ledger.rollout_watch_path = str(watch)
+            settings.session_ledger.rollout_project = PROJECT
+            settings.session_ledger.rollout_agent = AGENT
+            mgr = _manager(settings)
+            try:
+                path = watch / f"model-io-{SESSION}.jsonl"
+                path.write_text("", encoding="utf-8")
+                assert mgr.drain_rollout_ingest()["enabled"] is True
+                path.write_text("turn content about the gateway manifest\n", encoding="utf-8")
+                result = mgr.drain_rollout_ingest()
+                assert result["items_flushed"] >= 1
+                assert any("gateway manifest" in c for c in _ledger_content(mgr))
+                stats = mgr.stats()["session_ledger"]["rollout"]
+                assert stats["enabled"] is True
+                assert stats["watching"] is True
+                assert stats["flushes_total"] >= 1
+            finally:
+                mgr.close()
+
+    def test_ledger_kill_switch_gates_the_drain(self, tmp_path: Path) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            watch = tmp / "rollout"
+            watch.mkdir()
+            settings = _settings(tmp)
+            settings.session_ledger.enabled = False
+            settings.session_ledger.rollout_watch_enabled = True
+            settings.session_ledger.rollout_watch_path = str(watch)
+            settings.session_ledger.rollout_project = PROJECT
+            settings.session_ledger.rollout_agent = AGENT
+            mgr = _manager(settings)
+            try:
+                assert mgr.drain_rollout_ingest() == {"enabled": False}
+                assert mgr._rollout_ingester is None
+            finally:
+                mgr.close()
