@@ -1,4 +1,4 @@
-<!-- vesma-integration: v2.0.0 -->
+<!-- vesma-integration: v6.23.5 -->
 # Integration Guide
 
 **🌐 Language / Язык:** English · [Русский](../../ru/user/integration-guide.md)
@@ -362,7 +362,8 @@ Checks:
 - All skill files present with `name:` and `description:`.
 - All agent files present (flat `<name>.md`, frontmatter `name:`/`description:`/`tools:`).
 - Prompt mode file present with `mode:` and `tools:`.
-- Version stamp `<!-- vesma-integration: v2.0.0 -->` in every file.
+- Version stamp `<!-- vesma-integration: v<release> -->` in every file — the
+  stamp carries the release version of the deploying CLI (e.g. `v6.23.5`).
 - No `ai-brain` references (except the "adapted from" comment in the prompt).
 
 Exit code `0` = all checks passed. Non-zero = missing or malformed files.
@@ -390,9 +391,11 @@ To remove all Vesma integration files:
 vesma integration uninstall
 ```
 
-Removes only files deployed by `vesma integration setup`. Local customizations are
-preserved. **This is a destructive action** — it deletes files. Confirm when
-prompted.
+Removes only files carrying the pack's version stamp — the files `vesma
+integration setup` deployed. Local customizations are preserved. **This is a
+destructive action and it runs WITHOUT a confirmation prompt** — the stamped
+files are deleted immediately. Preview the list first with
+`vesma integration uninstall --dry-run`.
 
 ---
 
@@ -588,14 +591,14 @@ vesma add "long log output..." --tags "project:vesma,agent:tech-lead,vesma:learn
 Output:
 
 ```text
-[dry-run] Filter preview (no memory saved):
+Filter preview (no memory saved):
   Input:     320 tokens
   Output:    180 tokens (43.8% reduction)
   Profile:   log (auto-detected)
   Dedup:     2 exact, 0 near-duplicates removed
   Noise:     14 lines cleaned
   Budget:    not set (no truncation)
-[dry-run] Memory would be saved with these filter stats.
+Memory would be saved with these filter stats.
 ```
 
 | Field | Meaning |
@@ -829,12 +832,14 @@ Adapter acceptance is pinned in-process by `tests/test_hermes_adapter.py` (the A
 
 ## Versioning
 
-Every file in the integration layer carries a version stamp:
+Every deployed file in the integration layer carries a version stamp, and the
+version in the stamp is the RELEASE version of the CLI that deployed it:
 
 ```html
-<!-- vesma-integration: v2.0.0 -->
+<!-- vesma-integration: v6.23.5 -->
 ```
 
-This allows `vesma integration verify` to detect stale files after an update. If
-the stamp does not match the installed Vesma version, the file is flagged
-for update.
+`vesma integration update` uses the stamp to find stale files — only files
+carrying an outdated stamp are rewritten — and `vesma integration verify`
+compares every file's stamp against the installed Vesma version and flags
+mismatches.

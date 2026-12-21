@@ -1,4 +1,4 @@
-<!-- vesma-integration: v2.0.0 -->
+<!-- vesma-integration: v6.23.5 -->
 # Context Filter Guide
 
 **🌐 Language / Язык:** English · [Русский](../../ru/user/context-filter.md)

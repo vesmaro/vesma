@@ -865,7 +865,7 @@ vesma auth token create --name "laptop" --expires 2027-01-01
 
 ## `integration`
 
-Deploying and verifying the Vesma integration pack (instructions, skills, prompts, MCP registration) into agent harnesses detected on the machine (ADR-0035). `detect` prints the found harnesses and their paths; every deploy verb supports `--dry-run` and an alternate `--home` for cross-environment installs. The full guide with examples lives in the [integration guide](integration-guide.md).
+Deploying and verifying the Vesma integration pack (instructions, skills, prompts, MCP registration) into agent harnesses detected on the machine (ADR-0035). `detect` prints the found harnesses and their paths; `setup`, `update` and `uninstall` support `--dry-run`, and every verb accepts `--home` for cross-environment installs. The full guide with examples lives in the [integration guide](integration-guide.md).
 
 ```text
 vesma integration detect [--home PATH]
@@ -878,8 +878,8 @@ vesma integration uninstall [--target NAME] [--dry-run] [--home PATH]
 | Subcommand | Purpose |
 |------------|---------|
 | `detect` | Print detected agent harnesses and their deploy paths. Read-only — the pre-flight before `setup` / `update`; also how you check what a `--home` override sees. |
-| `setup` | The full host deployment in ONE prompt-free pass: pack files into ALL detected harnesses + MCP registration + agent MCP wiring. Idempotent — re-running refreshes stale files without duplicating. A failure on one target is reported loudly and never blocks the remaining targets (#448). |
-| `update` | Update already-deployed files to the current pack version; by the version stamp, only files carrying an outdated stamp are touched. |
+| `setup` | The full host deployment in ONE prompt-free pass: pack files into ALL detected harnesses + MCP registration + agent MCP wiring. Idempotent — re-running refreshes stale files without duplicating. A failure on one target is reported loudly and never blocks the remaining targets (#448). Exits `3` on the A1 carrier gate (see below). |
+| `update` | Update already-deployed files to the current pack version; by the version stamp, only files carrying an outdated stamp are touched. Exits `3` on the A1 carrier gate (see below). |
 | `verify` | Compare deployed files against the shipped pack: `installed` (version) / `stale` / `missing`. Exit 0 when all current, 1 when any stale or missing. Health gate for the pack alongside `doctor`. |
 | `uninstall` | Remove ONLY files carrying the pack's version stamp (both generations); user-created files are never deleted. Also unregisters the pack's MCP-server entry (foreign entries are never touched). |
 
@@ -896,6 +896,8 @@ vesma integration uninstall [--target NAME] [--dry-run] [--home PATH]
 | `--home <dir>` | `~` | Deploy into an alternate home directory (cross-environment installs). |
 
 `update`, `verify` and `uninstall` share the same `-t/--target`, `--dry-run` (except `verify`) and `--home` options with identical semantics.
+
+**The A1 carrier gate (exit 3, `setup` and `update`).** When a live plugin carrier owns a surface, the CLI never writes beside it. A carrier OLDER than this release — or one whose freshness cannot be PROVEN (an unreadable manifest, or a cross-scheme version line; the report says «freshness unknown», never «older than the release») — refuses the run with a redirect report naming the surface, the carrier (version, home) and the exact owning-channel command, and the command exits `3`. Nothing is auto-executed: `plugin-sync install` refreshes the zcode harness cache; the synced vscode/copilot plugin stores are refreshed by the agent-plugins hub release train (no local vesma command refreshes them). The carrier probe behind the gate is machine-wide: the served home, its distrobox siblings (`~/.distrobox/*/home`) and the extras in `VESMA_INTEGRATION_EXTRA_HOMES` — read-only.
 
 ```bash
 # The pre-flight: what is detected and where the pack would deploy
@@ -1032,7 +1034,7 @@ vesma doctor --json
 
 ### `doctor heal`
 
-Phase 2 self-heal: moves OUR stamped duplicate artifacts (`vesma-*` prefix + `vesma-integration` stamp) off the healable skill surfaces (`~/.agents/skills`, `~/.copilot/skills`) into a timestamped backup (`~/.local/share/vesma/backups/skills-prune-<UTC>`) when a live plugin carrier owns the layer. Dry-run preview by default — `--apply` executes the plan; `--json` emits the machine-readable plan/outcome; `--home` points the healer at an alternate home (cross-environment use). Hard boundaries: read-only by design for `mcp.json`, every MCP/config file and every vendor-state surface — a refusal there is a refusal, never an edit. Every report carries the "verify after restart" mark for surfaces live harnesses may have cached. Exit codes: `0` = healed, clean, or nothing-to-heal with no skips; `1` = refusals (mcp/config guard, fail-closed matrix, mutation provenance gate) or a verification defect with automatic rollback; `2` = warnings only — out-of-scope stamped entries, or honest skip lines under `--apply` (stamp re-read on TOCTOU / rename refusal).
+Phase 2 self-heal: moves OUR stamped duplicate artifacts (`vesma-*` prefix + `vesma-integration` stamp) off the healable skill surfaces (`~/.agents/skills`, `~/.copilot/skills`, `~/.zcode/skills`) into a timestamped backup (`~/.local/share/vesma/backups/skills-prune-<UTC>`) when a live plugin carrier owns the layer. Dry-run preview by default — `--apply` executes the plan; `--json` emits the machine-readable plan/outcome; `--home` points the healer at an alternate home (cross-environment use; on two-home machines — a HOST home plus distrobox boxes — the probe sees the neighboring distrobox homes, but surfaces of a home outside the sweep are healed by running once per home with `--home` aimed at it). Hard boundaries: read-only by design for `mcp.json`, every MCP/config file and every vendor-state surface — a refusal there is a refusal, never an edit. Every report carries the "verify after restart" mark for surfaces live harnesses may have cached. Exit codes: `0` = healed, clean, or nothing-to-heal with no skips; `1` = refusals (mcp/config guard, fail-closed matrix, mutation provenance gate) or a verification defect with automatic rollback; `2` = warnings only — out-of-scope stamped entries, or honest skip lines under `--apply` (stamp re-read on TOCTOU / rename refusal); `3` = a hollow owning carrier — an owning-face carrier detected WITHOUT a skills payload — refuses its surfaces at PLAN time, those surfaces plan no moves; repair it via the owning-channel command named in the report (e.g. `plugin-sync install` for the zcode cache) and re-run; precedence over `1`/`2`.
 
 ```bash
 # Preview the plan — zero mutations
