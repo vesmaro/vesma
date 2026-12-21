@@ -21,10 +21,16 @@ must be boring about it):
 * file DISAPPEARED (LRU rotation / ``rm -rf``) — the state is dropped
   QUIETLY (a counter, one debug line; the ingested content already
   lives in the ledger);
-* file RECREATED under the same name (a NEW ``inode``) — the state is
-  RESET: the next drain reads the new file from byte 0; the ledger's
-  content-hash dedup absorbs everything that re-arrives unchanged, so
-  a reset is idempotent and free of quota;
+* file RECREATED under the same name — the state is RESET: the next
+  drain reads the new file from byte 0; the ledger's content-hash dedup
+  absorbs everything that re-arrives unchanged, so a reset is
+  idempotent and free of quota. The detector does NOT rely on inode
+  semantics alone: overlayfs (containers — CI runners and the product
+  deployment target) may REUSE the inode number of an unlinked file
+  for its same-name replacement, so the reset fires on ANY of a
+  different ``st_ino``, a size regression below the tracked offset, or
+  a HEAD-FINGERPRINT mismatch (the first ``min(size, 4096)`` bytes no
+  longer extend the tracked head prefix — the reused-inode case);
 * file TRUNCATED in place (same inode, smaller size) — same reset path;
 * a line longer than the per-cycle byte budget is consumed in budget
   slices (each slice's chunks flush as their own items — the slices
@@ -38,10 +44,11 @@ First sight of a file starts at its CURRENT size (forward-only — a
 first enable must not flood the ledger with days-old backlog; the
 SessionStart-ingest hook and the flush API cover the identity and the
 explicit material instead). The per-file state
-(``inode`` + ``offset``) is PERSISTED in the meta table (the
-config-free plane — the awareness-cursor pattern) keyed by a hash of
-the absolute path, so a service restart resumes instead of re-reading
-(and re-delivery after a state loss is absorbed by the dedup anyway).
+(``inode`` + ``offset`` + head fingerprint) is PERSISTED in the meta
+table (the config-free plane — the awareness-cursor pattern) keyed by a
+hash of the absolute path, so a service restart resumes instead of
+re-reading (and re-delivery after a state loss is absorbed by the dedup
+anyway).
 
 Identity: the ledger rows need ``(project, agent, session)``; the
 rollout FILENAME supplies only the session half (everything between
@@ -75,6 +82,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -110,6 +118,22 @@ _AGENT_SHAPE_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9_-]{1,64}")
 #: operator diagnostics, so a key is never ambiguous.
 ROLLOUT_STATE_PREFIX: Final[str] = "led:rollout:"
 
+#: Head-fingerprint window (bytes) for the recreation detector. The
+#: inode identity is NOT a reliable recreation signal on all
+#: filesystems — overlayfs (containers: CI runners AND the product
+#: deployment target) may REUSE the inode number of an unlinked file
+#: for the recreated one, so a (st_dev, st_ino) pair alone misses the
+#: same-name recreation. The head fingerprint closes that gap: a
+#: recreated file whose first bytes differ from the tracked head is a
+#: reset even when the inode number survived the round trip. 4 KiB is
+#: far below the byte budget and covers the first rollout records.
+ROLLOUT_HEAD_BYTES: Final[int] = 4096
+
+
+def _head_fingerprint(head: bytes) -> str:
+    """The head fingerprint (sha256[:16]) — the recreation detector's key."""
+    return hashlib.sha256(head).hexdigest()[:16]
+
 
 @dataclass
 class _RolloutFileState:
@@ -117,6 +141,12 @@ class _RolloutFileState:
 
     inode: int
     offset: int
+    #: Fingerprint (sha256[:16]) of the file's first ``head_len`` bytes —
+    #: the recreation detector that does not depend on inode semantics.
+    head_fp: str = ""
+    #: How many head bytes the fingerprint covers (monotonically grows
+    #: to :data:`ROLLOUT_HEAD_BYTES` as the file grows).
+    head_len: int = 0
 
 
 @dataclass
@@ -188,7 +218,9 @@ class RolloutWatchIngester:
         """Resume a persisted state (survives service restarts).
 
         A corrupt/unreadable state is a RESET, never a crash: the
-        content-hash dedup absorbs the re-delivery.
+        content-hash dedup absorbs the re-delivery. Legacy rows (written
+        before the head-fingerprint fields existed) resume with an empty
+        head — the fingerprint extends on the first cycle.
         """
         raw = mgr.sqlite.get_meta(self._state_key(path))
         if raw is None:
@@ -199,6 +231,10 @@ class RolloutWatchIngester:
             offset = int(data["offset"])
             if offset < 0 or inode <= 0:
                 raise ValueError("negative offset or non-positive inode")
+            head_fp = str(data.get("head_fp", ""))
+            head_len = int(data.get("head_len", 0))
+            if head_len < 0 or head_len > ROLLOUT_HEAD_BYTES:
+                raise ValueError("head_len out of range")
         except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             logger.warning(
                 "rollout_ingest: corrupt persisted state for %s (%s) — resetting",
@@ -206,12 +242,20 @@ class RolloutWatchIngester:
                 exc,
             )
             return None
-        return _RolloutFileState(inode=inode, offset=offset)
+        return _RolloutFileState(inode=inode, offset=offset, head_fp=head_fp, head_len=head_len)
 
     def _save_state(self, mgr: MemoryManager, path: Path, state: _RolloutFileState) -> None:
         mgr.sqlite.set_meta(
             self._state_key(path),
-            json.dumps({"path": str(path), "inode": state.inode, "offset": state.offset}),
+            json.dumps(
+                {
+                    "path": str(path),
+                    "inode": state.inode,
+                    "offset": state.offset,
+                    "head_fp": state.head_fp,
+                    "head_len": state.head_len,
+                }
+            ),
         )
 
     def _drop_state(self, mgr: MemoryManager, path: Path) -> None:
@@ -362,7 +406,7 @@ class RolloutWatchIngester:
             logger.warning("rollout_ingest: stat failed for %s (%s) — skipping", path.name, exc)
             return None
 
-        state = self._resolve_state(mgr, path, st.st_ino, st.st_size)
+        state = self._resolve_state(mgr, path, st)
         delta = st.st_size - state.offset
         if delta <= 0:
             return counters
@@ -470,47 +514,116 @@ class RolloutWatchIngester:
         return counters
 
     def _resolve_state(
-        self, mgr: MemoryManager, path: Path, inode: int, size: int
+        self, mgr: MemoryManager, path: Path, st: os.stat_result
     ) -> _RolloutFileState:
         """The live state for ``path``: memory → persisted → fresh.
 
-        Fresh (first sight) starts at the CURRENT size — forward-only;
-        a same-name NEW inode (or a truncation below the offset) RESETS
-        to byte 0 (the dedup makes re-delivery idempotent and free).
+        Recreation detection does NOT rely on inode semantics alone
+        (overlayfs — containers and the product deployment target — MAY
+        reuse the inode number of an unlinked file for its same-name
+        replacement). The detector fires a RESET on ANY of:
+
+        * a different ``st_ino`` (the strong signal where the FS honors
+          it);
+        * a size regression below the tracked offset (in-place
+          truncation / shorter rewrite);
+        * a HEAD-FINGERPRINT mismatch: the first ``min(size, 4096)``
+          bytes no longer extend the tracked head prefix — a same-name
+          recreation with different content is a reset even when the
+          inode number survived (the overlayfs case).
+
+        A reset re-reads from byte 0; the ledger's content-hash dedup
+        makes the re-delivery idempotent and quota-free. On a match the
+        tracked head extends monotonically toward
+        :data:`ROLLOUT_HEAD_BYTES`. Fresh first sight starts at the
+        CURRENT size (forward-only).
         """
+        head = self._read_head(path, st.st_size)
         state = self._states.get(path)
         if state is None:
             persisted = self._load_state(mgr, path)
-            if persisted is not None and persisted.inode == inode:
+            if persisted is not None and persisted.inode == st.st_ino:
                 state = persisted
+            elif persisted is not None:
+                logger.info(
+                    "rollout_ingest: file recreated under the same name (inode %s → %s) "
+                    "— resetting state: %s",
+                    persisted.inode,
+                    st.st_ino,
+                    path.name,
+                )
+                self.counters["files_reset_total"] += 1
+                return self._fresh_state(mgr, path, st, head, reset=True)
             else:
-                if persisted is not None:
-                    logger.info(
-                        "rollout_ingest: file recreated under the same name (inode %s → %s) "
-                        "— resetting state: %s",
-                        persisted.inode,
-                        inode,
-                        path.name,
-                    )
-                    self.counters["files_reset_total"] += 1
-                state = _RolloutFileState(inode=inode, offset=size)
-                self._states[path] = state
-                self._save_state(mgr, path, state)
-                return state
-        if state.inode != inode or size < state.offset:
+                return self._fresh_state(mgr, path, st, head, reset=False)  # first sight
+        reason: str | None = None
+        if state.inode != st.st_ino:
+            reason = f"inode {state.inode} → {st.st_ino}"
+        elif st.st_size < state.offset:
+            reason = f"size {st.st_size} < offset {state.offset}"
+        elif head is not None and len(head) < state.head_len:
+            # The file shrank below its own tracked head prefix — a
+            # shorter rewrite; treat as recreation (conservative).
+            reason = f"head shrank below tracked prefix ({len(head)} < {state.head_len})"
+        elif (
+            head is not None
+            and state.head_len > 0
+            and (_head_fingerprint(head[: state.head_len]) != state.head_fp)
+        ):
+            reason = (
+                f"head fingerprint mismatch over the first {state.head_len} bytes "
+                "(same-name recreation under a reused inode)"
+            )
+        if reason is not None:
             logger.info(
-                "rollout_ingest: state reset (inode %s → %s, size %s < offset %s): %s",
-                state.inode,
-                inode,
-                size,
-                state.offset,
+                "rollout_ingest: state reset (%s): %s",
+                reason,
                 path.name,
             )
             self.counters["files_reset_total"] += 1
-            state.inode = inode
-            state.offset = 0
-            self._save_state(mgr, path, state)
+            return self._fresh_state(mgr, path, st, head, reset=True)
+        if head is not None and len(head) > state.head_len:
+            # Monotone head extension (the file grew; track the longer
+            # prefix — a later recreation must mismatch against the
+            # LONGEST head seen, not the shortest).
+            state.head_fp = _head_fingerprint(head)
+            state.head_len = len(head)
         return state
+
+    def _fresh_state(
+        self, mgr: MemoryManager, path: Path, st: os.stat_result, head: bytes | None, *, reset: bool
+    ) -> _RolloutFileState:
+        """Register a fresh state (first sight or post-reset) and persist it.
+
+        ``reset=True`` re-reads from byte 0 (the recreation must be
+        re-ingested — the dedup absorbs the overlap); first sight starts
+        at the CURRENT size (forward-only, no backlog flood).
+        """
+        state = _RolloutFileState(
+            inode=st.st_ino,
+            offset=0 if reset else st.st_size,
+            head_fp=_head_fingerprint(head) if head is not None else "",
+            head_len=len(head) if head is not None else 0,
+        )
+        self._states[path] = state
+        self._save_state(mgr, path, state)
+        return state
+
+    @staticmethod
+    def _read_head(path: Path, size: int) -> bytes | None:
+        """The file's first ``min(size, ROLLOUT_HEAD_BYTES)`` bytes.
+
+        ``None`` on an I/O error — the caller skips the fingerprint
+        check for this cycle (the other detectors still apply).
+        """
+        window = min(size, ROLLOUT_HEAD_BYTES)
+        if window <= 0:
+            return b""
+        try:
+            with path.open("rb") as fh:
+                return fh.read(window)
+        except (FileNotFoundError, OSError):
+            return None
 
     # ── chunking + grouping ──────────────────────────────────────────────
 

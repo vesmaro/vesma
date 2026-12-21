@@ -204,7 +204,14 @@ class TestLifecycleTolerance:
         assert ing.counters["files_tracked"] == 0
         assert mgr.sqlite.get_meta(ROLLOUT_STATE_PREFIX + _state_suffix(path)) is None
 
-    def test_same_name_new_inode_resets_and_dedups(self, env: Any) -> None:
+    def test_recreation_forced_new_inode_resets_and_dedups(self, env: Any) -> None:
+        """Same-name recreation RESET + dedup — FS-INDEPENDENT pin.
+
+        The inode signal is FORCED: a recreated file may legitimately
+        REUSE its inode on overlayfs (CI runners and the product target),
+        so the test never relies on the FS handing out a new number; the
+        reused-inode case has its own fingerprint pin below.
+        """
         mgr, watch = env
         watch.mkdir()
         path = watch / f"model-io-{SESSION}.jsonl"
@@ -214,15 +221,18 @@ class TestLifecycleTolerance:
         path.write_text("turn one about the gateway manifest\n", encoding="utf-8")
         ing.drain(mgr)
         assert len(mgr.sqlite.ledger_rows(PROJECT, SESSION)) >= 1
-        # Recreate the file under the SAME name with a NEW inode (the
-        # rm + rewrite wave): the first line is identical, a second line
-        # is new. State must RESET to byte 0 and the re-delivery must
-        # DEDUP (no duplicate rows, no quota).
+        # Recreate the file under the SAME name (the rm + rewrite wave):
+        # the first line is identical, a second line is new. State must
+        # RESET to byte 0 and the re-delivery must DEDUP (no duplicate
+        # rows, no quota).
         path.unlink()
         path.write_text(
             "turn one about the gateway manifest\nturn two about the canary stage\n",
             encoding="utf-8",
         )
+        # FORCE the new-inode signal (what a FS that does NOT reuse
+        # inodes would report).
+        ing._states[path].inode = 987_654_321
         result = ing.drain(mgr)
         assert ing.counters["files_reset_total"] == 1
         contents = _ledger_content(mgr)
@@ -230,6 +240,38 @@ class TestLifecycleTolerance:
         assert sum(1 for c in contents if "turn two about the canary" in c) == 1
         assert sum(1 for c in contents if "turn one about the gateway" in c) == 1
         assert result["flushes"] >= 1
+
+    def test_recreation_reused_inode_head_mismatch_resets(self, env: Any) -> None:
+        """The overlayfs product case: the recreated file REUSES its
+        inode number (a (st_dev, st_ino) pair alone cannot see the
+        recreation) — the HEAD-FINGERPRINT mismatch must fire the reset.
+        FS-independent: the reused inode is simulated by injecting the
+        ACTUAL inode of the new file into the stale state."""
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)
+        path.write_text("turn one about the gateway manifest\n", encoding="utf-8")
+        ing.drain(mgr)
+        assert ing._states[path].head_len > 0  # the head is tracked
+        # Recreate with DIFFERENT content (a fresh rollout wave).
+        path.unlink()
+        path.write_text(
+            "a different first line about the recovery flow\nturn two about the canary\n",
+            encoding="utf-8",
+        )
+        # Simulate the overlayfs inode REUSE: the state keeps the inode
+        # the recreated file actually has, so only the head fingerprint
+        # can detect the recreation.
+        ing._states[path].inode = path.stat().st_ino
+        result = ing.drain(mgr)
+        assert ing.counters["files_reset_total"] == 1
+        assert result["items_flushed"] >= 1
+        contents = _ledger_content(mgr)
+        assert any("recovery flow" in c for c in contents)
+        assert any("turn two about the canary" in c for c in contents)
 
     def test_truncated_in_place_resets(self, env: Any) -> None:
         mgr, watch = env
