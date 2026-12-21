@@ -116,6 +116,30 @@ class VectorStore:
         conn.execute("DELETE FROM embeddings WHERE id=?", (memory_id,))
         conn.commit()
 
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        """Escape the LIKE metacharacters of ``value`` (for ``... ESCAPE '\\'``)."""
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def delete_with_chunks(self, memory_id: str) -> int:
+        """Delete a memory's vector AND its chunk vectors (``{id}#{i}``).
+
+        VESMA-R14.2 — the ledger purge cascade's vector leg: a ledger row
+        can carry a bare vector plus n chunk vectors keyed
+        ``{id}#{i}``; a purge must never orphan a vector behind a
+        deleted row. Returns the deleted-row count (the honest purge
+        receipt number). The prefix match escapes the id's LIKE
+        metacharacters (memory ids are UUIDs today; the escape keeps the
+        predicate correct for any future id alphabet).
+        """
+        conn = self._conn()
+        cur = conn.execute(
+            "DELETE FROM embeddings WHERE id = ? OR id LIKE ? ESCAPE '\\'",
+            (memory_id, self._escape_like(memory_id) + "\\#%"),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
+
     def wipe(self) -> int:
         """Delete every embedding row. Used by ``vesma import --mode restore`` (CLI legacy name).
 

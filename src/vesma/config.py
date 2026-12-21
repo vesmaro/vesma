@@ -764,6 +764,19 @@ class SessionLedgerConfig(BaseModel):
       of the caller's assemble budget (whole blocks, never mid-block) and
       at most ``lane_max_blocks``; below ``lane_min_score`` the lane is
       SILENT (anti-stickiness floor: silence beats noise, contract §4.3).
+    * R14.2 vectorization — ``vectors_enabled`` switches the async
+      chunk-vectorization surface (the flush-fed queue drain + the heal
+      backstop + the session-lane vector leg; OFF pins the R14.1
+      FTS-only lane). ``chunk_max_tokens`` is the token-gate ceiling
+      (capped at the nano input cap 256 — a chunk never reaches the
+      embedder longer than the model input, so the embedder-side
+      truncation can never silently cut a tail). The floor value is
+      shared: the session-lane applies ``lane_min_score`` to BOTH legs
+      (bm25 for FTS, cosine for vectors).
+      ``vector_chunk_budget_per_cycle`` bounds the queue drain's embed
+      attempts per processor cycle — a bounded drain keeps the ≤120 s
+      FTS-only degradation contract while a big flush drains over a few
+      cycles.
     """
 
     enabled: bool = True
@@ -778,6 +791,10 @@ class SessionLedgerConfig(BaseModel):
     lane_budget_share: float = Field(default=0.2, gt=0.0, le=1.0)
     lane_max_blocks: int = Field(default=6, ge=1, le=100)
     lane_min_score: float = Field(default=0.3, ge=0.0, le=1.0)
+    # R14.2 — vectorization plane (contract phases table, row R14.2).
+    vectors_enabled: bool = True
+    chunk_max_tokens: int = Field(default=256, ge=16, le=256)
+    vector_chunk_budget_per_cycle: int = Field(default=100, ge=1, le=10_000)
 
 
 class CacheAlignerConfig(BaseModel):

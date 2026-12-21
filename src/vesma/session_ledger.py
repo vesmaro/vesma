@@ -45,10 +45,38 @@ bytes). The rate limiter has TWO classes — normal and PRIORITY
 never checked against the normal ones, so a compact-boundary flush
 cannot deadlock on the ledger's own anti-spam (the SSE lesson).
 
-This slice is R14.1 ONLY: no vectorization (R14.2), no compact-hook
-bridge (R14.3), no TTL cleanup worker (R14.4 — only the config plane),
-no peer-lane (R14.6), no sector layout (R14.7). ``ttl_days`` is config
-documentation until the R14.4 worker lands.
+This slice is R14.1 + R14.2: R14.2 adds LIVE VECTORIZATION (archcom
+contract §2 async line + phases table R14.2 + ADR-0059 §3 exclusion
+point 2 + §4 hybrid ranking):
+
+* **Token-gated chunking** — a row is split into ≤ ``chunk_max_tokens``
+  (default = the nano input cap 256) chunks; the split is TOKEN-ACCURATE
+  through the bundled vesma-embed tokenizer (truncation/padding disabled
+  — the artifact ships with training-time truncation config) with a
+  conservative char fallback (512 chars ≈ 256 tokens at the worst
+  measured RU ratio 2.13 chars/token; measured golden: prose 4.76,
+  tech-dense 2.13 — blocking condition 4). A chunk is never silently
+  truncated by the embedder.
+* **Async vectorization** — a flush ENQUEUES the written rows; the
+  catch-up processor loop drains the queue each cycle (never on the
+  ≤10 ms sync-write path, never a separate worker — C1). The heal
+  backstop re-embeds rows whose chunk vectors are stale/missing (same
+  pattern as the refined-set sweeper; the ledger heals ≤ 50 % of the
+  heal batch — the exclusion-point-3 quota).
+* **Vector-leg in the session-lane** — recall fuses the FTS leg and the
+  vector leg with RRF (k=60, ``search.hybrid_alpha``); tie-break by
+  ``seq`` DESC; per-leg relevance floor. The vector leg scores ONLY the
+  vectors keyed by THIS session's row chunk keys (identity gate by
+  construction — no foreign vector is ever loaded).
+* Chunk vectors are keyed ``{memory_id}#{index}`` and carry
+  ``surface: session-ledger`` in the vector metadata (exclusion point
+  2), ``parent_id``/``chunk_index``/``content_hash``/``model_fingerprint``
+  freshness keys. Purge deletes bare + chunk vectors.
+
+Still out of scope: compact-hook bridge (R14.3), TTL cleanup worker
+(R14.4 — only the config plane), peer-lane (R14.6), sector layout
+(R14.7). ``ttl_days`` is config documentation until the R14.4 worker
+lands.
 
 Audit discipline: flush / serve / purge / verify events are journalled
 (counters only — never content) via :mod:`vesma.audit`; per-session
@@ -60,10 +88,14 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 import threading
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
+
+import numpy as np
 
 from vesma.models import (
     MemoryCreate,
@@ -117,6 +149,266 @@ _AGENT_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9_-]{1,64}$")
 #: quota + counters must observe one store state; SQLite serializes the
 #: writes, the lock serializes the DECISIONS). MVP single-process.
 _FLUSH_LOCK = threading.Lock()
+
+# ── R14.2 vectorization constants (contract §2 async line + phases R14.2) ────
+
+#: Chunk token ceiling = the nano embedder's static input cap
+#: (``embeddings.MNEMA_MAX_SEQ``); a chunk NEVER reaches the embedder
+#: longer than this, so the embedder-side truncation can never silently
+#: cut a tail (the token-gate's whole point). Keep the numeric literal
+#: here with a test pinning equality to the embedder constant.
+LEDGER_CHUNK_MAX_TOKENS: Final[int] = 256
+
+#: Conservative chars-per-token ratio for the CHAR-FALLBACK chunker
+#: (no bundled tokenizer): the worst measured RU ratio on the golden
+#: probe is 2.13 chars/token (tech-dense RU/EN with identifiers), prose
+#: measures 4.76 — 2.0 keeps every fallback chunk ≤ 256 real tokens for
+#: any text at or above the worst measured density (blocking condition
+#: 4 measurement, 2026-12-21).
+LEDGER_CHUNK_FALLBACK_CHARS_PER_TOKEN: Final[float] = 2.0
+
+#: Process-local pending-queue cap for the flush-enqueued row ids (the
+#: async queue). Overflow drops the OLDEST id with a counter — dropped
+#: ids are healed by the backstop sweep (same cycle cadence), so the
+#: cap is backpressure, never data loss.
+LEDGER_VECTOR_QUEUE_CAP: Final[int] = 1024
+
+#: Exclusion point 3 (heal quota): ledger chunk-embed attempts take at
+#: most this share of the heal batch, so a backlog of session material
+#: can never starve the refined-set sweeper. Contract pin: "доля в
+#: батче ≤ 50 %".
+LEDGER_HEAL_SHARE: Final[float] = 0.5
+
+#: RRF fusion constant for the session-lane legs (the same k the
+#: knowledge-leg hybrid uses).
+LANE_RRF_K: Final[int] = 60
+
+#: Chunk-key separator. Memory ids are UUIDs (no ``#``), so
+#: ``parent_id.rsplit("#", 1)`` is unambiguous.
+CHUNK_KEY_SEP: Final[str] = "#"
+
+
+def ledger_chunk_key(memory_id: str, index: int) -> str:
+    """The vector-store key of one chunk vector of a ledger row."""
+    return f"{memory_id}{CHUNK_KEY_SEP}{index}"
+
+
+def ledger_chunk_parent(chunk_key: str) -> str:
+    """The parent ledger-row id of a chunk vector key (reverse mapping)."""
+    return chunk_key.rsplit(CHUNK_KEY_SEP, 1)[0]
+
+
+def _embed_input_hash(text: str) -> str:
+    """The vector-metadata freshness hash (sha256[:16] over the embed input).
+
+    The SAME convention as ``MemoryManager._embed_content_hash`` (which
+    stamps every knowledge-leg upsert) — a test pins the equality, so a
+    convention drift on either side fails the suite instead of silently
+    breaking staleness detection.
+    """
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class LedgerChunk:
+    """One embedding chunk of a ledger row (derived, never stored)."""
+
+    index: int
+    text: str
+    #: Freshness hash of the embed INPUT (this chunk's text) — stamped
+    #: into the chunk vector's metadata on upsert.
+    content_hash: str
+
+
+# ── Token-gated chunking (contract blocking condition 4) ─────────────────────
+
+
+#: The bundled tokenizer, loaded once process-wide (``None`` until the
+#: first attempt, the ``_TOKENIZER_FAILED`` sentinel after a failure —
+#: the chunker then falls back to the conservative char budget).
+_TOKENIZER_LOCK = threading.Lock()
+_tokenizer_cache: Any | None = None
+_TOKENIZER_FAILED: Final[object] = object()
+
+
+def _bundled_tokenizer() -> Any | None:
+    """The bundled vesma-embed tokenizer WITHOUT truncation/padding, or ``None``.
+
+    The artifact's ``tokenizer.json`` ships with TRAINING-TIME truncation
+    config (encode() would clamp to 256 tokens and lie about the count) —
+    both settings are disabled explicitly. Loading is lazy and cached;
+    any failure (missing artifact, missing ``tokenizers`` package) is a
+    LOUD one-time warning and a permanent fallback to the char budget —
+    the chunker must never take the sync flush path hostage on an
+    embedding-stack problem.
+    """
+    global _tokenizer_cache
+    if _tokenizer_cache is _TOKENIZER_FAILED:
+        return None
+    if _tokenizer_cache is not None:
+        return _tokenizer_cache
+    with _TOKENIZER_LOCK:
+        if _tokenizer_cache is None:
+            try:
+                from importlib.resources import files as resource_files
+
+                from tokenizers import Tokenizer
+
+                from vesma.embeddings import MNEMA_EMBED_MODEL
+
+                artifact = resource_files("vesma") / "models" / MNEMA_EMBED_MODEL
+                tok = Tokenizer.from_file(str(artifact / "tokenizer.json"))
+                tok.no_truncation()
+                tok.no_padding()
+                _tokenizer_cache = tok
+            except Exception as exc:
+                logger.warning(
+                    "session_ledger: bundled tokenizer unavailable (%s); the chunker "
+                    "falls back to the conservative char budget (%g chars/token)",
+                    exc,
+                    LEDGER_CHUNK_FALLBACK_CHARS_PER_TOKEN,
+                )
+                _tokenizer_cache = _TOKENIZER_FAILED
+        return None if _tokenizer_cache is _TOKENIZER_FAILED else _tokenizer_cache
+
+
+def _token_count(tokenizer: Any | None, text: str) -> int:
+    """Token count of ``text`` — exact with the tokenizer, estimated without.
+
+    The fallback estimate OVERESTIMATES tokens for everything denser than
+    2 chars/token (the measured worst case is 2.13), so a char-fallback
+    chunk can only be SMALLER than the token budget, never over it — the
+    fail-open direction is "unnecessarily small chunks", never truncation.
+    """
+    if tokenizer is not None:
+        return len(tokenizer.encode(text).ids)
+    return math.ceil(len(text) / LEDGER_CHUNK_FALLBACK_CHARS_PER_TOKEN)
+
+
+_PARAGRAPH_RE = re.compile(r"(\n{2,})")
+#: Sentence-ish pieces: non-terminator runs + their terminators + trailing
+#: whitespace stay together (reassembly is byte-faithful; the two
+#: alternatives partition the input, so a split never drops bytes).
+_SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]*\s*|[.!?\n]+\s*")
+
+
+def _split_paragraphs(content: str) -> list[str]:
+    """Paragraph pieces with their LEADING blank-line separator attached.
+
+    Every emitted piece is a verbatim substring of ``content`` and the
+    pieces partition it (chunk texts stay honest substrings of the row —
+    the packing below never invents separator bytes).
+    """
+    parts = _PARAGRAPH_RE.split(content)
+    out: list[str] = []
+    sep = ""
+    for i, part in enumerate(parts):
+        if i % 2 == 1:  # the capturing separator group
+            sep = part
+            continue
+        if part:
+            out.append(sep + part)
+        sep = ""
+    return out
+
+
+def _split_sentences(paragraph: str) -> list[str]:
+    pieces = [m.group(0) for m in _SENTENCE_RE.finditer(paragraph)]
+    return [p for p in pieces if p]
+
+
+def _hard_cut(text: str, measure: Any, max_tokens: int) -> list[str]:
+    """Largest-fit prefix cut for a piece that alone exceeds the budget.
+
+    Binary search over char prefixes bounded at twice the fallback char
+    window (probes stay small — no encode of a 1 MiB prefix). The cut
+    snaps back to the last whitespace inside the prefix when that keeps
+    at least half the window (no mid-word cuts when avoidable). Every
+    emitted prefix measures ≤ max_tokens BY CONSTRUCTION of the search —
+    including the char-fallback estimator (conservative) — so the hard
+    cut is the last-resort guarantee of the token gate.
+    """
+    hi_cap = int(max_tokens * LEDGER_CHUNK_FALLBACK_CHARS_PER_TOKEN * 2)
+    pieces: list[str] = []
+    rest = text
+    while measure(rest) > max_tokens:
+        lo, hi = 1, min(len(rest) - 1, hi_cap)
+        best = 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if measure(rest[:mid]) <= max_tokens:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        cut = best
+        ws = max(rest.rfind(" ", 0, best), rest.rfind("\n", 0, best))
+        if ws >= best // 2:
+            cut = ws + 1
+        pieces.append(rest[:cut].strip())
+        rest = rest[cut:].lstrip()
+    if rest.strip():
+        pieces.append(rest.strip())
+    return [p for p in pieces if p]
+
+
+def ledger_chunks(content: str, *, max_tokens: int = LEDGER_CHUNK_MAX_TOKENS) -> list[LedgerChunk]:
+    """Deterministic token-gated split of one ledger row into embed chunks.
+
+    Greedy packing: paragraphs first (blank-line boundaries), then
+    sentences inside an oversized paragraph, then the whitespace-aware
+    hard cut for an oversized sentence. Chunks carry no overlap and NEVER
+    exceed ``max_tokens`` (exact with the bundled tokenizer, conservative
+    estimate without) — the embedder's 256-token input cap can therefore
+    never silently truncate a tail. Byte coverage: the split is
+    loss-free on the SOURCE side by construction (paragraph/sentence
+    pieces keep their terminators; the hard cut is prefix-complete) —
+    a test pins coverage on the golden text.
+    """
+    if not content or not content.strip():
+        return []
+    tokenizer = _bundled_tokenizer()
+
+    def measure(text: str) -> int:
+        return _token_count(tokenizer, text)
+
+    texts: list[str] = []
+    buf = ""
+    buf_tokens = 0
+    for para in _split_paragraphs(content):
+        p_tokens = measure(para)
+        if p_tokens <= max_tokens and buf_tokens + p_tokens <= max_tokens:
+            buf += para
+            buf_tokens += p_tokens
+            continue
+        if buf:
+            texts.append(buf)
+            buf = ""
+            buf_tokens = 0
+        if p_tokens <= max_tokens:
+            texts.append(para)
+            continue
+        for sent in _split_sentences(para):
+            s_tokens = measure(sent)
+            if s_tokens <= max_tokens and buf_tokens + s_tokens <= max_tokens:
+                buf += sent
+                buf_tokens += s_tokens
+                continue
+            if buf:
+                texts.append(buf)
+                buf = ""
+                buf_tokens = 0
+            if s_tokens <= max_tokens:
+                texts.append(sent)
+                continue
+            texts.extend(_hard_cut(sent, measure, max_tokens))
+    if buf:
+        texts.append(buf)
+    texts = [t for t in texts if t.strip()]
+    return [
+        LedgerChunk(index=index, text=text, content_hash=_embed_input_hash(text))
+        for index, text in enumerate(texts)
+    ]
 
 
 # ── Errors (backpressure vs validation, the ADR-0018 split) ──────────────────
@@ -697,8 +989,9 @@ def ledger_purge(mgr: MemoryManager, *, project: str, session: str) -> dict[str,
 
     Order (contract §3: memories + векторы + FTS + производные + cursors,
     journal без содержимого): ids pre-flighted (the receipt names them),
-    vector rows deleted per id (defensive — R14.1 rows stay raw and are
-    never embedded; a heal backstop must never orphan a vector), the
+    vector rows deleted per id INCLUDING the R14.2 chunk vectors (the
+    ``{id}#{i}`` family — the purge cascade must never orphan a vector
+    behind a deleted row), the
     memory rows deleted (the FTS5 external-content triggers fire per row;
     ``memory_edges`` rows cascade by FK), then the global byte counter is
     recomputed EXACTLY and any future serving cursor for the session is
@@ -710,12 +1003,12 @@ def ledger_purge(mgr: MemoryManager, *, project: str, session: str) -> dict[str,
     vectors_deleted = 0
     for memory_id in ids:
         try:
-            # Count only rows that HAD a vector — R14.1 ledger rows stay
-            # raw and are never embedded in normal operation, so the
-            # honest receipt names the actual derivates removed.
-            if mgr.vectors.has(memory_id):
-                mgr.vectors.delete(memory_id)
-                vectors_deleted += 1
+            # R14.2: a row can carry a bare vector AND n chunk vectors
+            # (keys ``{id}#{i}``). delete_with_chunks removes the whole
+            # family in one statement and returns the honest derivate
+            # count for the receipt (a purge receipt names what it
+            # removed, never content).
+            vectors_deleted += mgr.vectors.delete_with_chunks(memory_id)
         except Exception as exc:  # pragma: no cover — vector store absence
             logger.warning(
                 "session_ledger purge: vector delete failed for %s: %s", memory_id[:8], exc
@@ -751,6 +1044,219 @@ def ledger_purge(mgr: MemoryManager, *, project: str, session: str) -> dict[str,
     }
 
 
+# ── R14.2 vectorization (async catch-up + heal backstop + vector leg) ────────
+
+
+#: Consecutive chunk-embed failures that stop a vectorization pass early
+#: (the dying-embedder guard — the same shape and value as the manager's
+#: ``HEAL_CONSECUTIVE_FAILURE_CUTOFF`` for the refined-set sweeper; a
+#: local constant because importing ``manager`` here would be circular).
+LEDGER_EMBED_CONSECUTIVE_FAILURE_CUTOFF: Final[int] = 10
+
+
+def _chunk_vector_metadata(
+    mgr: MemoryManager, row: Memory, chunk: LedgerChunk, fingerprint: str
+) -> dict[str, Any]:
+    """Metadata for one chunk-vector upsert.
+
+    Carries the routing-exclusion point 2 marker (``surface=session-ledger``,
+    the same value ``MemoryManager._vector_metadata`` stamps for ledger
+    rows) so ``VectorStore.search(exclude_surfaces=...)`` drops every
+    chunk PRE-top-k, plus the parent linkage and the two freshness keys
+    (``content_hash`` over the chunk embed input, ``model_fingerprint``).
+    """
+    return {
+        "project": row.project,
+        "agent": row.agent,
+        "surface": SOURCE_SESSION_LEDGER,
+        "parent_id": row.id,
+        "chunk_index": chunk.index,
+        "content_hash": chunk.content_hash,
+        "model_fingerprint": fingerprint,
+    }
+
+
+def vectorize_ledger_rows(
+    mgr: MemoryManager,
+    rows: list[Memory],
+    *,
+    chunk_budget: int,
+) -> dict[str, Any]:
+    """Embed the chunk vectors of the given ledger rows (idempotent, budgeted).
+
+    The shared primitive of BOTH R14.2 surfaces — the async queue drain
+    (fresh flushes) and the heal backstop (stale/missing vectors): per
+    row the chunks are recomputed deterministically and the freshness
+    check runs PER CHUNK — a chunk whose stored vector already matches
+    its current embed input AND the current embedder fingerprint is
+    SKIPPED WITHOUT consuming budget (the content-hash dedup), and the
+    embed pass resumes from the FIRST STALE chunk. This is the
+    convergence guarantee (SecE P2 fix, PR #556 review): a row with more
+    chunks than the per-cycle budget accumulates progress across cycles
+    instead of restarting from chunk 0 every pass — a row of N chunks
+    completes in ceil(N / budget) cycles, never livelocks, and already
+    embedded chunks are never re-purchased.
+
+    Budget semantics mirror ``heal_stale_embeddings``: ``chunk_budget``
+    is an ATTEMPT budget — every embed call consumes one unit (success
+    or failure), so a dead embedder cannot walk the queue inside one
+    pass; ``LEDGER_EMBED_CONSECUTIVE_FAILURE_CUTOFF`` consecutive
+    failures stop the pass early with one warning. A row left with stale
+    chunks by budget exhaustion is reported via ``rows_partial`` (the
+    queue drain re-queues it); a row whose embed FAILED is not (the heal
+    backstop retries it) — idempotent by construction either way.
+
+    Returns counters only (never content).
+    """
+    cfg = mgr.settings.session_ledger
+    fingerprint = mgr._embedder_fingerprint()
+    checked = 0
+    fresh_rows = 0
+    embedded_rows = 0
+    partial_rows = 0
+    embedded_chunks = 0
+    failed_chunks = 0
+    consecutive_failures = 0
+    budget_left = max(0, int(chunk_budget))
+    for row in rows:
+        if budget_left <= 0:
+            break
+        envelope = row.metadata.get("ledger")
+        if not isinstance(envelope, dict):
+            continue  # defensive: callers pass ledger_rows output only
+        chunks = ledger_chunks(row.content, max_tokens=cfg.chunk_max_tokens)
+        if not chunks:
+            continue
+        checked += 1
+        keys = [ledger_chunk_key(row.id, chunk.index) for chunk in chunks]
+        metas = mgr.vectors.get_metadata(keys)
+        # Per-chunk freshness (SecE P2): only the STALE chunks consume
+        # budget — a chunk already vectorized from the exact same embed
+        # input and embedder vintage is skipped for free. The row-level
+        # all-or-nothing shortcut is gone: with it, a row whose chunk
+        # count exceeded the per-cycle budget could never converge (each
+        # pass re-embedded chunk 0 first and starved the tail).
+        stale: list[tuple[LedgerChunk, str]] = []
+        for chunk, key in zip(chunks, keys, strict=True):
+            meta = metas.get(key) or {}
+            if (
+                meta.get("content_hash") == chunk.content_hash
+                and meta.get("model_fingerprint") == fingerprint
+            ):
+                continue
+            stale.append((chunk, key))
+        if not stale:
+            fresh_rows += 1
+            continue
+        row_ok = True
+        budget_exhausted_midrow = False
+        for chunk, key in stale:
+            if budget_left <= 0:
+                row_ok = False  # unfinished row: stale chunks remain
+                budget_exhausted_midrow = True
+                break
+            budget_left -= 1  # every ATTEMPT consumes budget (heal semantics)
+            try:
+                emb = mgr.embedder.embed(chunk.text)
+                mgr.vectors.upsert(key, emb, _chunk_vector_metadata(mgr, row, chunk, fingerprint))
+                embedded_chunks += 1
+                consecutive_failures = 0
+            except Exception as exc:
+                row_ok = False
+                failed_chunks += 1
+                consecutive_failures += 1
+                logger.debug(
+                    "session_ledger: chunk embed failed for %s#%d: %s",
+                    row.id[:8],
+                    chunk.index,
+                    exc,
+                )
+                break  # the row is retried by the next pass (per-chunk resume)
+        if row_ok:
+            embedded_rows += 1
+        elif budget_exhausted_midrow:
+            # Budget exhausted with stale chunks left — the row is
+            # PARTIAL, not failed: the queue drain re-queues it and the
+            # next pass resumes from the first stale chunk (the
+            # convergence guarantee).
+            partial_rows += 1
+        if consecutive_failures >= LEDGER_EMBED_CONSECUTIVE_FAILURE_CUTOFF:
+            logger.warning(
+                "session_ledger: %d consecutive chunk-embed failures — embedder %r "
+                "looks dead, stopping the pass early (checked=%d embedded_rows=%d "
+                "chunks=%d failed=%d)",
+                consecutive_failures,
+                fingerprint,
+                checked,
+                embedded_rows,
+                embedded_chunks,
+                failed_chunks,
+            )
+            break
+    return {
+        "rows_checked": checked,
+        "rows_fresh": fresh_rows,
+        "rows_embedded": embedded_rows,
+        "rows_partial": partial_rows,
+        "chunks_embedded": embedded_chunks,
+        "chunks_failed": failed_chunks,
+        "budget_left": budget_left,
+    }
+
+
+def ledger_vector_scores(
+    mgr: MemoryManager,
+    *,
+    rows: list[Memory],
+    query_embedding: list[float],
+) -> dict[str, float]:
+    """Best-chunk cosine per ledger row against a query embedding.
+
+    The session-lane vector leg's scorer. IDENTITY GATE BY CONSTRUCTION:
+    only the chunk vectors keyed by THIS session's rows are ever loaded
+    (``get_embeddings`` over the deterministic chunk keys of ``rows``) —
+    no foreign vector participates, no store-wide top-k is consulted.
+    A row scores as its BEST chunk (standard passage-level max). Rows
+    with no stored chunk vector simply do not appear (the async queue
+    may not have reached them — the FTS leg still serves them).
+    """
+    cfg = mgr.settings.session_ledger
+    per_row: dict[str, list[str]] = {}
+    for row in rows:
+        envelope = row.metadata.get("ledger")
+        if not isinstance(envelope, dict):
+            continue
+        chunks = ledger_chunks(row.content, max_tokens=cfg.chunk_max_tokens)
+        per_row[row.id] = [ledger_chunk_key(row.id, chunk.index) for chunk in chunks]
+    keys = [key for row_keys in per_row.values() for key in row_keys]
+    if not keys:
+        return {}
+    stored = mgr.vectors.get_embeddings(keys)
+    if not stored:
+        return {}
+    q: np.ndarray = np.asarray(query_embedding, dtype=np.float32)
+    q_norm = float(np.linalg.norm(q))
+    if q_norm == 0:
+        return {}
+    q = q / q_norm
+    scores: dict[str, float] = {}
+    for row_id, row_keys in per_row.items():
+        best: float | None = None
+        for key in row_keys:
+            emb = stored.get(key)
+            if emb is None:
+                continue
+            v: np.ndarray = np.asarray(emb, dtype=np.float32)
+            v_norm = float(np.linalg.norm(v))
+            if v_norm == 0:
+                continue
+            cosine = float(np.dot(v / v_norm, q))
+            best = cosine if best is None else max(best, cosine)
+        if best is not None and best > 0.0:
+            scores[row_id] = best
+    return scores
+
+
 # ── Session-lane recall (the identity-gated read) ────────────────────────────
 
 
@@ -763,28 +1269,34 @@ def session_lane_recall(
 ) -> tuple[list[tuple[Memory, float]], dict[str, Any]]:
     """Recall THIS session's ledger rows for the assemble session-lane.
 
-    Identity gate, STRICT (SecE condition 4): rows are fetched by the
-    index-backed ``(project, rewrite_source, rewrite_session)`` equality —
-    a different session or a different project structurally cannot
-    contribute (the belt: every row is re-checked with
-    :func:`is_session_ledger_row` + envelope equality after
-    materialization).
+    Identity gate, STRICT (SecE condition 4): the session's rows are
+    fetched by the index-backed ``(project, rewrite_source,
+    rewrite_session)`` equality — a different session or a different
+    project structurally cannot contribute (the belt: every row is
+    re-checked with :func:`is_session_ledger_row` + envelope equality
+    after materialization).
 
-    Ranking R14.1 = FTS ONLY (design §4.1: the vector leg is R14.2):
-    the effective assemble query runs ``fts_search`` over the project;
-    hits are filtered to the session's ledger rows. Anti-stickiness
-    floor (contract §4.3 item 1): below ``lane_min_score`` the lane is
-    SILENT — silence beats noise. Score ties (e.g. the derived
-    project-slug query, which matches every project row through the
-    indexed tag text) break by ``seq`` DESCENDING — the freshest
-    material first, equally deterministic; a real context-hint query
-    outranks ties through bm25 anyway.
+    Ranking R14.2 = hybrid: FTS leg + VECTOR leg, RRF fusion (contract
+    §4: "with R14.2 — vector-leg + FTS-leg, RRF merge, freshness
+    tie-break (seq desc)"). The vector leg embeds the query and scores
+    ONLY the chunk vectors keyed by this session's rows
+    (:func:`ledger_vector_scores` — identity gate by construction); the
+    fusion weight rides ``search.hybrid_alpha`` (the knowledge legs'
+    knob), k = :data:`LANE_RRF_K`. Anti-stickiness floor (contract
+    §4.3 item 1): the relevance floor applies PER LEG — FTS below
+    ``lane_min_score`` and vector cosine below ``lane_min_score`` are
+    dropped before the fusion, so a garbage query leaves BOTH legs
+    silent and the lane says nothing (silence beats noise). Fused-score
+    ties break by ``seq`` DESCENDING — the freshest material first,
+    equally deterministic. A failing leg degrades to the other one
+    (vector failure = the ≤120 s FTS-only degradation state, counter in
+    ``meta``); the assemble stage-4 scan stays fail-closed regardless.
 
-    Returns ``(hits, meta)`` where each hit is ``(memory, fts_score)``
-    in serving order; ``meta`` carries the lane counters (no content).
-    Knob-off / opted-out / query-less / zero-hit paths all return
-    ``([], meta)`` — the assemble output stays byte-identical to the
-    ledger-absent pipeline (pinned).
+    Returns ``(hits, meta)`` where each hit is ``(memory, fused_score)``
+    in serving order; ``meta`` carries the lane counters (no content,
+    deterministic across calls). Knob-off / opted-out / query-less /
+    zero-hit paths all return ``([], meta)`` — the assemble output stays
+    byte-identical to the ledger-absent pipeline (pinned).
     """
     cfg = mgr.settings.session_ledger
     meta: dict[str, Any] = {
@@ -794,6 +1306,8 @@ def session_lane_recall(
         "candidates": 0,
         "floor_filtered": 0,
         "served": 0,
+        "vector_leg_failed": False,
+        "vector_candidates": 0,
     }
     if not cfg.enabled or project_has_opt_out(mgr, project):
         meta["project_opted_out"] = project_has_opt_out(mgr, project)
@@ -802,30 +1316,84 @@ def session_lane_recall(
     meta["query"] = effective or None
     if not effective:
         return [], meta
+
+    # The identity-gated row set: ONE fetch backs both legs (the FTS join
+    # and the vector scoring are restricted to these ids).
+    rows = mgr.sqlite.ledger_rows(project, session)
+    row_by_id = {row.id: row for row in rows}
+
+    def _seq_of(row_id: str) -> int:
+        envelope = row_by_id[row_id].metadata.get("ledger") if row_id in row_by_id else None
+        seq = envelope.get("seq") if isinstance(envelope, dict) else 0
+        return seq if isinstance(seq, int) else 0
+
+    # ── FTS leg (R14.1 semantics preserved) ──────────────────────────────
+    fts_scores: dict[str, float] = {}
+    fts_ids: set[str] = set()
+    fts_floor_filtered = 0
     try:
         hits = mgr.sqlite.fts_search(
             effective, limit=max(cfg.lane_max_blocks * 4, 16), project=project
         )
     except Exception as exc:
-        logger.warning("session_lane: FTS leg failed (lane silent): %s", exc)
-        return [], meta
-    candidates: list[tuple[Memory, float, int]] = []
+        logger.warning("session_lane: FTS leg failed (vector leg continues): %s", exc)
+        hits = []
     for memory, score in hits:
         if not is_session_ledger_row(memory):
             continue
         if ledger_session_of(memory) != session:
             continue
-        meta["candidates"] += 1
+        fts_ids.add(memory.id)
         if score < cfg.lane_min_score:
-            meta["floor_filtered"] += 1
+            fts_floor_filtered += 1
             continue
-        envelope = memory.metadata.get("ledger")
-        seq = envelope.get("seq") if isinstance(envelope, dict) else 0
-        candidates.append((memory, score, seq if isinstance(seq, int) else 0))
-    candidates.sort(key=lambda c: (-c[1], -c[2]))
-    served = candidates[: cfg.lane_max_blocks]
+        fts_scores[memory.id] = score
+
+    # ── Vector leg (R14.2): embed query, score THIS session's chunks ─────
+    vec_scores: dict[str, float] = {}
+    if cfg.vectors_enabled:
+        try:
+            query_embedding = mgr.embedder.embed(effective)
+            vec_scores = ledger_vector_scores(mgr, rows=rows, query_embedding=query_embedding)
+        except Exception as exc:
+            # Degradation contract: a vector-leg failure costs nothing —
+            # the lane degrades to FTS-only for this assembly (and the
+            # async queue keeps catching up in the background).
+            logger.warning("session_lane: vector leg failed (FTS-only): %s", exc)
+            meta["vector_leg_failed"] = True
+    vec_floor_filtered = 0
+    strong_vec: dict[str, float] = {}
+    for row_id, score in vec_scores.items():
+        if score < cfg.lane_min_score:
+            vec_floor_filtered += 1
+        else:
+            strong_vec[row_id] = score
+
+    meta["candidates"] = len(fts_ids | set(vec_scores))
+    meta["vector_candidates"] = len(vec_scores)
+    meta["floor_filtered"] = fts_floor_filtered + vec_floor_filtered
+    if not fts_scores and not strong_vec:
+        return [], meta
+
+    # ── RRF fusion (same k as the knowledge legs; seq-desc tie-break) ────
+    fts_leg = sorted(fts_scores.items(), key=lambda kv: (-kv[1], -_seq_of(kv[0])))
+    vec_leg = sorted(strong_vec.items(), key=lambda kv: (-kv[1], -_seq_of(kv[0])))
+    alpha = mgr.settings.search.hybrid_alpha
+    fused: dict[str, float] = {}
+    for rank, (row_id, _score) in enumerate(fts_leg, start=1):
+        fused[row_id] = fused.get(row_id, 0.0) + (1 - alpha) / (LANE_RRF_K + rank)
+    for rank, (row_id, _score) in enumerate(vec_leg, start=1):
+        fused[row_id] = fused.get(row_id, 0.0) + alpha / (LANE_RRF_K + rank)
+
+    ranked = sorted(fused.items(), key=lambda kv: (-kv[1], -_seq_of(kv[0])))
+    served: list[tuple[Memory, float]] = []
+    for row_id, score in ranked[: cfg.lane_max_blocks]:
+        row = row_by_id.get(row_id)
+        if row is None:  # pragma: no cover — both legs come from `rows`
+            continue
+        served.append((row, score))
     meta["served"] = len(served)
-    return [(memory, score) for memory, score, _ in served], meta
+    return served, meta
 
 
 def log_lane_serve(
