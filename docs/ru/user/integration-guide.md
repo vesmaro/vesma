@@ -1,4 +1,4 @@
-<!-- vesma-integration: v2.0.0 -->
+<!-- vesma-integration: v6.23.5 -->
 # Руководство по интеграции
 
 **🌐 Language / Язык:** [English](../../en/user/integration-guide.md) · Русский
@@ -367,7 +367,8 @@ vesma integration verify
 - Все файлы скиллов присутствуют с `name:` и `description:`.
 - Все файлы агентов присутствуют (flat `<имя>.md`, frontmatter `name:`/`description:`/`tools:`).
 - Файл промпт-режима присутствует с `mode:` и `tools:`.
-- Версионный штамп `<!-- vesma-integration: v2.0.0 -->` в каждом файле.
+- Версионный штамп `<!-- vesma-integration: v<релиз> -->` в каждом файле —
+  штамп несёт релизную версию развёртывающего CLI (например, `v6.23.5`).
 - Нет ссылок на `ai-brain` (кроме комментария "adapted from" в промпте).
 
 Код выхода `0` = все проверки пройдены. Ненулевой = файлы отсутствуют или
@@ -397,9 +398,11 @@ vesma integration update
 vesma integration uninstall
 ```
 
-Удаляет только файлы, развёрнутые `vesma integration setup`. Локальные настройки
-сохраняются. **Это деструктивная операция** — она удаляет файлы. Подтвердите
-при запросе.
+Удаляет только файлы со штампом версии пака — те, что развёрнул
+`vesma integration setup`. Локальные настройки сохраняются. **Это деструктивная
+операция, и она выполняется БЕЗ запроса подтверждения** — штампованные файлы
+удаляются сразу. Сначала посмотрите список: `vesma integration uninstall
+--dry-run`.
 
 ---
 
@@ -599,14 +602,14 @@ vesma add "long log output..." --tags "project:vesma,agent:tech-lead,vesma:learn
 Вывод:
 
 ```text
-[dry-run] Filter preview (no memory saved):
+Filter preview (no memory saved):
   Input:     320 tokens
   Output:    180 tokens (43.8% reduction)
   Profile:   log (auto-detected)
   Dedup:     2 exact, 0 near-duplicates removed
   Noise:     14 lines cleaned
   Budget:    not set (no truncation)
-[dry-run] Memory would be saved with these filter stats.
+Memory would be saved with these filter stats.
 ```
 
 | Поле | Значение |
@@ -848,12 +851,14 @@ Vesma предоставляет нативный плагин `MemoryProvider` 
 
 ## Версионирование
 
-Каждый файл в слое интеграции несёт версионный штамп:
+Каждый развёрнутый файл слоя интеграции несёт версионный штамп, и версия в
+штампе — это РЕЛИЗНАЯ версия развёртывающего CLI:
 
 ```html
-<!-- vesma-integration: v2.0.0 -->
+<!-- vesma-integration: v6.23.5 -->
 ```
 
-Это позволяет `vesma integration verify` обнаруживать устаревшие файлы после
-обновления. Если штамп не совпадает с установленной версией Vesma, файл
-помечается к обновлению.
+`vesma integration update` использует штамп для поиска устаревших файлов —
+переписываются только файлы с устаревшим штампом, а `vesma integration verify`
+сверяет штамп каждого файла с установленной версией Vesma и помечает
+расхождения.

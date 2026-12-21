@@ -3,7 +3,7 @@
 **🌐 Language / Язык:** English · [Русский](../../ru/user/getting-started.md)
 
 > The complete Vesma user lifecycle: install → service → integration →
-> doctor → updates → legacy cleanup. Current for release 6.6.0. The store
+> doctor → updates → legacy cleanup. Current for release 6.23.5. The store
 > home is `~/.vesma/` (since 6.0.0; the 5.x move is covered in
 > [migration-6-0.md](migration-6-0.md)).
 
@@ -155,7 +155,7 @@ curl -s http://localhost:8787/health | jq
 ```
 
 <!-- version:tags -->
-Tags: :`6.23.5` (pinned) · `:latest` (rolling).
+Tags: `6.23.5` (pinned) · `:latest` (rolling).
 <!-- /version:tags -->
 
 Full guide: [container-deployment.md](../admin/runbooks/container-deployment.md).
@@ -306,7 +306,7 @@ Four subcommands:
 | `vesma doctor fix` | Auto-repairs WARN-level findings: stale integration files → `integration update`, unwired agents → `integration setup`, missing MCP registration → registration. `--dry-run` previews what would be fixed without executing. FAIL-level checks are never auto-fixed |
 | `vesma doctor service` | Checks the service installation against the layout contract (DR-01…DR-13): rights and ownership of directories, venv integrity, user-site leaks, venv uniqueness, unit drift. Read-only: findings carry a ready fix command, but the doctor never executes anything itself |
 | `vesma doctor paths` | The paths table — where every artifact lives (config, data dir, DB, vault, cache, completion) — without running any checks |
-| `vesma doctor heal` | Moves OUR stamped duplicate artifacts (`vesma-*` + `vesma-integration` stamp) off the healable skill surfaces (`~/.agents/skills`, `~/.copilot/skills`) into a timestamped backup when a live plugin carrier owns the layer; runs a composite verification with automatic rollback. Dry-run preview by default — `--apply` executes. Read-only by design for `mcp.json` and every vendor-state surface |
+| `vesma doctor heal` | Moves OUR stamped duplicate artifacts (`vesma-*` + `vesma-integration` stamp) off the healable skill surfaces (`~/.agents/skills`, `~/.copilot/skills`, `~/.zcode/skills`) into a timestamped backup when a live plugin carrier owns the layer; runs a composite verification with automatic rollback. Dry-run preview by default — `--apply` executes. Read-only by design for `mcp.json` and every vendor-state surface |
 
 > **Legacy spelling.** The old `vesma doctor --fix` flag is still accepted but prints a
 > deprecation hint — since 5.6.2 the canon is `vesma doctor fix` (a subcommand).
@@ -323,7 +323,8 @@ see the [dependency update runbook](../admin/runbooks/dependency-updates.md).
 `vesma doctor heal` repairs one defect class: **stamped duplicates** — copies of
 Vesma's own skill artifacts (the `vesma-*` prefix carrying the
 `vesma-integration` ownership stamp) that ended up in the skills surfaces
-`~/.agents/skills` and `~/.copilot/skills` underneath a live plugin carrier.
+`~/.agents/skills`, `~/.copilot/skills` or `~/.zcode/skills` underneath a live
+plugin carrier.
 
 ```bash
 vesma doctor heal            # preview the plan — zero mutations (default)
@@ -342,6 +343,21 @@ vesma doctor heal --apply    # execute the plan
   are purged only during an explicit healer run — never in the background.
 - **Hard boundary.** `mcp.json` and any MCP/config files are forbidden to the
   healer — always.
+- **A hollow carrier refuses its surfaces (exit 3).** An owning carrier detected
+  WITHOUT a skills payload ("hollow carrier" — e.g. a plugin present but its
+  skills payload missing or not yet synced) refuses every surface it owns at
+  PLAN time: the report prints one loud row per hollow carrier (surface, carrier
+  root, owning-channel repair command) and those surfaces plan no moves. The
+  command exits `3` — this takes precedence over the other codes. The repair
+  belongs to the owning channel, not the healer: the plugin owner or the hub
+  release train (for the zcode harness cache: `plugin-sync install`); fix the
+  carrier, then re-run the heal.
+- **Machine-wide carrier coverage, one home per run.** The plan's carrier probe
+  sweeps every known home of the machine — the served home, its distrobox
+  siblings (`.distrobox/*/home`) and the extras in
+  `VESMA_INTEGRATION_EXTRA_HOMES` — read-only. Surfaces of a home outside that
+  sweep (a HOST home) are healed by pointing the run at it explicitly:
+  `vesma doctor heal --home /path/to/that/home`.
 - **Verify after restart.** Live harnesses may cache their skill lists; after a
   heal the report marks affected surfaces "verify after restart" instead of
   promising live freshness.
@@ -400,7 +416,13 @@ vesma integration update            # all harnesses
 vesma integration update -t zcode   # one harness only
 ```
 
-Only files carrying an outdated pack version stamp are touched. The other verbs
+Only files carrying an outdated pack version stamp are touched. The carrier
+probe behind these verbs is machine-wide: it covers the primary home, its
+distrobox siblings (`~/.distrobox/*/home`) and the extras in
+`VESMA_INTEGRATION_EXTRA_HOMES`. When a live plugin carrier owns a surface and
+is older than this release — or its freshness cannot be proven — the command
+prints the owning channel's refresh command and exits `3` (details in the
+[integration guide](integration-guide.md)). The other verbs
 of the group: `vesma integration detect` (what is detected and where it is
 deployed), `vesma integration verify` (compare deployed files against the
 shipped pack), `vesma integration uninstall` (removes only files carrying the
@@ -454,7 +476,7 @@ vesma add "Hello world" --tags "project:test,agent:getting-started,vesma:learnin
 Expected output:
 
 ```text
-✓ Saved: Hello world (550e8400-e29b-41d4-a716-446655440000)
+✓ Saved: Hello world (550e8400-e29b-41d4-a716-446655440000) → store ~/.vesma/data/vesma.db
 ```
 
 Vesma automatically:
@@ -465,14 +487,17 @@ Vesma automatically:
 
 The tag contract is documented in [tag-contract.md](tag-contract.md). The short version: every memory needs **exactly one** `project:<slug>`, **exactly one** `agent:<slug>`, and **at least one** `vesma:<subtype>` (e.g. `vesma:learning`, `vesma:bug-pattern`, `vesma:decision`). The legacy `mnemos:` spelling is accepted as an input alias everywhere and normalized to the canon; stored tags keep the canonical `vesma:*` form.
 
-> **Note.** A freshly added entry gets the `raw` status but is searchable
-> immediately: by default `vesma search` includes `raw` entries (the full-text
-> leg), so nothing you save is hidden while refinement runs. The background
-> processor (it runs in the MCP and HTTP API modes, and in a CLI-only deployment —
-> `vesma processor start`) then clusters, synthesizes, quality-checks and
-> publishes entries; until then `vesma doctor` counts them as "awaiting
-> refinement". Refinement is about vector-index maturity, not visibility: the
-> vector leg covers `published` entries. Rebuild it manually with `vesma reindex`.
+> **Note.** A freshly added entry is **published immediately** (the default
+> `immediate` visibility policy, ADR-0019 §2): clean content is stored
+> `published` and searchable at once — full-text right away, the vector leg once
+> the background pipeline indexes it (`vesma reindex` forces it). Only content
+> the ingest gate refuses (danger detectors + secret scan) is stored `raw` and
+> stays invisible — zero-loss: inspect it, fix it, re-add. The alternative
+> `curated` policy (`VESMA_VESMA__VISIBILITY=curated`) holds entries `raw` until
+> the refine cycle publishes them; the background processor (it runs in the MCP
+> and HTTP API modes, and in a CLI-only deployment — `vesma processor start`)
+> then clusters, synthesizes, quality-checks and publishes entries, and `vesma
+> doctor` counts the pending ones as "awaiting refinement".
 
 External content has its own subcommands (since 5.6.2): `vesma ingest url URL`
 (a web page) and `vesma ingest file PATH` (a local file), both with `--dry-run`
@@ -991,12 +1016,25 @@ The supervisor is not running. Start `vesma service run` (foreground) or the uni
 
 ### Search returns only "raw" entries
 
-That is normal right after an add: search includes `raw` entries by default — a
-fresh memory is visible immediately — while the vector leg covers only
-`published` entries the pipeline has refined. Want just the refined knowledge?
-Run `vesma search --published-only`. To publish immediately, set
-`status: "published"` when creating via the HTTP API — or let the pipeline run
-(`vesma processor start` in a CLI-only deployment).
+Under the default `immediate` visibility policy a fresh add is stored
+`published` right away, so "only raw" points at one of two causes. (1) The
+`curated` policy is active (`VESMA_VESMA__VISIBILITY=curated`): entries sit
+`raw` until the refine cycle publishes them — let the pipeline run
+(`vesma processor start` in a CLI-only deployment) or set `status: "published"`
+when creating via the HTTP API. (2) The content was refused by the ingest gate
+(danger detectors + secret scan): refusals are stored `raw` and invisible by
+design — inspect, fix, re-add. Search includes `raw` entries by default;
+`vesma search --published-only` shows only the refined knowledge.
+
+### `vesma self-update` refuses: "the self-update snapshot records another installation"
+
+The snapshot file (`~/.local/share/vesma/self-update/snapshot.json`) records the
+console script of the installation that last updated this machine. When it
+points at a DIFFERENT binary than the `vesma` you are running (a leftover from a
+parallel install), self-update refuses — one installation's snapshot must never
+drive another one's system leg. The refusal exits `1` BEFORE anything runs:
+nothing changed, nothing was recorded (refusals add no `update-history.json`
+entry). Move the snapshot file away and re-run.
 
 ### `sqlite3.OperationalError: database is locked`
 
@@ -1036,4 +1074,4 @@ note in the [integration guide](integration-guide.md).
 
 ---
 
-_Last updated: 2026-10-28 (release 6.6.0)_
+_Last updated: 2026-12-21 (release 6.23.5)_
