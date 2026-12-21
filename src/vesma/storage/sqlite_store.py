@@ -5448,6 +5448,27 @@ class SQLiteStore:
         ).fetchall()
         return [self._row_to_memory(r) for r in rows]
 
+    def ledger_rows_page(self, *, limit: int, offset: int) -> list[Memory]:
+        """One page of ALL ledger rows across sessions, freshest first.
+
+        The R14.2 heal-backstop walk: the catch-up sweeper pages the
+        whole ledger (every session) checking chunk-vector freshness, so
+        the ordering is ``created_at DESC`` — live sessions are checked
+        before the cold tail. Index-backed on
+        ``(project, rewrite_source, created_at)``; rows are materialized
+        per ``_row_to_memory``.
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT * FROM memories "
+            "WHERE rewrite_source = ? "
+            "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (SOURCE_SESSION_LEDGER, limit, offset),
+        ).fetchall()
+        return [self._row_to_memory(r) for r in rows]
+
     def ledger_row_id_by_content_hash(
         self, project: str, session: str, content_hash: str
     ) -> str | None:

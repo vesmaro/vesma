@@ -18,6 +18,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -120,11 +121,14 @@ from vesma.pipeline import (
 )
 from vesma.policy.engine import PolicyAction
 from vesma.session_ledger import (
+    LEDGER_HEAL_SHARE,
+    LEDGER_VECTOR_QUEUE_CAP,
     SOURCE_SESSION_LEDGER,
     is_session_ledger_row,
     ledger_flush,
     ledger_purge,
     ledger_verify,
+    vectorize_ledger_rows,
 )
 from vesma.storage.sqlite_store import (
     EDGE_STATS_KINDS,
@@ -731,6 +735,15 @@ class MemoryManager:
             "errors_total": 0,
         }
         self._feedback_stats_lock = threading.Lock()
+        # VESMA-R14.2 — the ledger vectorization queue: flush-enqueued row
+        # ids, drained by the catch-up processor loop (never a separate
+        # worker, never on the sync flush path — C1). Bounded
+        # (drop-oldest with a counter); dropped ids and ids lost to a
+        # restart are recovered by the heal backstop sweep, so the cap is
+        # backpressure, never data loss.
+        self._ledger_vector_queue: deque[str] = deque(maxlen=LEDGER_VECTOR_QUEUE_CAP)
+        self._ledger_vector_dropped = 0
+        self._ledger_vector_lock = threading.Lock()
         self._processor_thread: threading.Thread | None = None
         self._processor_stop: threading.Event | None = None
         # P1-5/T3: CCR cleanup cycle counter — cleanup runs every
@@ -5839,6 +5852,12 @@ class MemoryManager:
                 "max_total_bytes": self.settings.session_ledger.max_total_bytes,
                 "ttl_days": self.settings.session_ledger.ttl_days,
                 "redactions_total": ledger_redactions,
+                # VESMA-R14.2 — vectorization plane health (counters only,
+                # no content): the pending-queue depth + the drop-oldest
+                # counter (drops are recovered by the heal backstop).
+                "vectors_enabled": self.settings.session_ledger.vectors_enabled,
+                "vector_queue_depth": len(self._ledger_vector_queue),
+                "vector_queue_dropped_total": self._ledger_vector_dropped,
             },
             # ADR-0027 F3 (epic #308, review round P2-2): the doc-chunk
             # ccr_cache invalidation counter — the graph_epoch posture:
@@ -7163,6 +7182,35 @@ class MemoryManager:
                     status="ok",
                     latency_ms=(time.monotonic() - _heal_t0) * 1000,
                 )
+                # VESMA-R14.2 — the ledger vectorization catch-up (C1:
+                # "в догонку", никогда отдельный worker). The flush-fed
+                # queue drains FIRST (fresh material), then the heal
+                # backstop sweeps with the exclusion-point-3 quota
+                # (≤ LEDGER_HEAL_SHARE of the heal batch). A freshly
+                # flushed diff serves FTS-only for at most one cycle
+                # (the ≤120 s degradation contract); a vector-leg failure
+                # never touches the assembled output.
+                _ledger_vec_t0 = time.monotonic()
+                try:
+                    self.drain_ledger_vector_queue()
+                    self.heal_session_ledger_embeddings()
+                except Exception as exc:
+                    # Vitals boundary #6 (A2) — error leg.
+                    self.record_verb_vitals(
+                        surface="background",
+                        verb="embed.ledger",
+                        status="error",
+                        latency_ms=(time.monotonic() - _ledger_vec_t0) * 1000,
+                        meta={"error_type": type(exc).__name__},
+                    )
+                    raise
+                # Vitals boundary #6 (A2).
+                self.record_verb_vitals(
+                    surface="background",
+                    verb="embed.ledger",
+                    status="ok",
+                    latency_ms=(time.monotonic() - _ledger_vec_t0) * 1000,
+                )
                 # CCR cleanup tick — runs on its own interval, not every cycle.
                 self._maybe_run_ccr_cleanup()
                 # Vitals rollup tick (A2) — hourly, BEFORE retention.
@@ -7886,8 +7934,12 @@ class MemoryManager:
         ``ValueError`` (boundary), ``LedgerDisabledError`` (kill switch),
         ``LedgerRateLimitError`` (quota) or ``LedgerBackpressureError``
         (global byte ceiling).
+
+        R14.2: on success the freshly WRITTEN rows are enqueued for the
+        async chunk vectorization (:meth:`_enqueue_ledger_vectorization`)
+        — the flush itself stays a sync, zero-embedding write.
         """
-        return ledger_flush(
+        receipt = ledger_flush(
             self,
             project=project,
             agent=agent,
@@ -7898,6 +7950,170 @@ class MemoryManager:
             close_note=close_note,
             priority=priority,
         )
+        self._enqueue_ledger_vectorization(receipt)
+        return receipt
+
+    def _enqueue_ledger_vectorization(self, receipt: dict[str, Any]) -> None:
+        """Queue the freshly written ledger rows for async vectorization (R14.2).
+
+        The C1 contract: a flush is a ≤10 ms sync write with ZERO
+        embedding work — the written row ids are ENQUEUED here and the
+        catch-up processor loop drains them (degradation ≤ 1 cycle,
+        FTS-only meanwhile). Deduplicated deliveries enqueue nothing
+        (no new content — the row already has its vectors or is queued
+        from its first delivery). Knob-off paths enqueue nothing.
+        """
+        cfg = self.settings.session_ledger
+        if not cfg.enabled or not cfg.vectors_enabled:
+            return
+        ids = [
+            str(item["memory_id"])
+            for item in receipt.get("items", [])
+            if isinstance(item, dict) and not item.get("deduplicated")
+        ]
+        if not ids:
+            return
+        with self._ledger_vector_lock:
+            for memory_id in ids:
+                if len(self._ledger_vector_queue) == self._ledger_vector_queue.maxlen:
+                    self._ledger_vector_dropped += 1
+                self._ledger_vector_queue.append(memory_id)
+        logger.debug("session_ledger: queued %d row(s) for vectorization", len(ids))
+
+    def drain_ledger_vector_queue(self) -> dict[str, Any]:
+        """Drain the ledger vectorization queue (the R14.2 catch-up leg).
+
+        Pops the enqueued row ids (fresh flush material first), resolves
+        each to its ledger row and vectorizes them ONE ROW AT A TIME
+        within ``session_ledger.vector_chunk_budget_per_cycle`` embed
+        attempts — a bounded drain keeps the ≤120 s FTS-only degradation
+        contract while a big flush drains over a few cycles. A row the
+        budget could NOT complete (or never reached) is put back at the
+        HEAD of the queue — the queue keeps representing real pending
+        work; only a row whose embedding FAILED is left to the heal
+        backstop (the consecutive-failure guard lives there). Rows purged
+        between flush and drain are skipped silently (the purge already
+        removed their vectors). Returns counters only (no content).
+        """
+        cfg = self.settings.session_ledger
+        counters: dict[str, Any] = {
+            "enqueued": 0,
+            "requeued": 0,
+            "rows_checked": 0,
+            "rows_fresh": 0,
+            "rows_embedded": 0,
+            "chunks_embedded": 0,
+            "chunks_failed": 0,
+            "budget_left": 0,
+        }
+        if not cfg.enabled or not cfg.vectors_enabled:
+            return counters
+        budget_left = cfg.vector_chunk_budget_per_cycle
+        while budget_left > 0:
+            with self._ledger_vector_lock:
+                memory_id = (
+                    self._ledger_vector_queue.popleft() if self._ledger_vector_queue else None
+                )
+            if memory_id is None:
+                break  # queue drained
+            counters["enqueued"] += 1
+            row = self.sqlite.get(memory_id)
+            if row is None:
+                continue  # purged between flush and drain
+            result = vectorize_ledger_rows(self, [row], chunk_budget=budget_left)
+            budget_left = int(result["budget_left"])
+            for key, value in result.items():
+                if key != "budget_left":
+                    counters[key] += value
+            if (
+                budget_left <= 0
+                and result["rows_checked"] > 0
+                and result["rows_fresh"] == 0
+                and result["rows_embedded"] == 0
+                and result["chunks_failed"] == 0
+            ):
+                # Budget exhausted on THIS row (mid-row or before it) —
+                # the row is still pending: back to the queue head.
+                with self._ledger_vector_lock:
+                    self._ledger_vector_queue.appendleft(memory_id)
+                counters["requeued"] += 1
+                break
+        counters["budget_left"] = budget_left
+        if counters["chunks_embedded"] or counters["chunks_failed"]:
+            logger.info(
+                "session_ledger: queue drain enqueued=%d requeued=%d rows_embedded=%d "
+                "chunks=%d failed=%d fresh=%d (budget=%d)",
+                counters["enqueued"],
+                counters["requeued"],
+                counters["rows_embedded"],
+                counters["chunks_embedded"],
+                counters["chunks_failed"],
+                counters["rows_fresh"],
+                cfg.vector_chunk_budget_per_cycle,
+            )
+        return counters
+
+    def heal_session_ledger_embeddings(self, *, limit: int = 200) -> dict[str, Any]:
+        """Heal-backstop for the ledger chunk vectors (R14.2, exclusion point 3).
+
+        The refined-set sweeper's pattern (:meth:`heal_stale_embeddings`)
+        over the LEDGER rows: pages every session's rows (freshest
+        first), re-embeds rows whose chunk vectors are stale (embed-input
+        hash) or cut by another embedder vintage (fingerprint) — this is
+        the durable net under the process-local queue (restart losses,
+        drop-oldest overflows, CLI-side flushes in short-lived
+        processes). Exclusion-point-3 QUOTA: the ledger consumes at most
+        :data:`LEDGER_HEAL_SHARE` (50 %) of the heal batch
+        (``limit * 0.5`` chunk-embed attempts, same attempt semantics as
+        the refined sweeper) — session material can never starve the
+        refined-set heal. Returns counters only (no content).
+        """
+        cfg = self.settings.session_ledger
+        totals: dict[str, Any] = {
+            "pages": 0,
+            "budget": 0,
+            "rows_checked": 0,
+            "rows_fresh": 0,
+            "rows_embedded": 0,
+            "chunks_embedded": 0,
+            "chunks_failed": 0,
+            "budget_left": 0,
+        }
+        if not cfg.enabled or not cfg.vectors_enabled:
+            return totals
+        budget = max(1, int(limit * LEDGER_HEAL_SHARE))
+        totals["budget"] = budget
+        budget_left = budget
+        page_size = 200
+        offset = 0
+        while budget_left > 0:
+            page = self.sqlite.ledger_rows_page(limit=page_size, offset=offset)
+            if not page:
+                break
+            offset += len(page)
+            totals["pages"] += 1
+            result = vectorize_ledger_rows(self, page, chunk_budget=budget_left)
+            budget_left = int(result["budget_left"])
+            for key, value in result.items():
+                if key != "budget_left":
+                    totals[key] += value
+            if len(page) < page_size:
+                break  # ledger exhausted
+        totals["budget_left"] = budget_left
+        if totals["chunks_embedded"] or totals["chunks_failed"]:
+            logger.info(
+                "heal_session_ledger_embeddings: pages=%d rows_checked=%d fresh=%d "
+                "embedded=%d chunks=%d failed=%d (budget=%d, ledger share=%.0f%%)",
+                totals["pages"],
+                totals["rows_checked"],
+                totals["rows_fresh"],
+                totals["rows_embedded"],
+                totals["chunks_embedded"],
+                totals["chunks_failed"],
+                budget,
+                LEDGER_HEAL_SHARE * 100,
+            )
+        return totals
 
     def ledger_verify(self, *, project: str, session: str) -> dict[str, Any]:
         """Byte-verify one session's ledger rows against their minted hashes."""
