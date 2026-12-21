@@ -14,6 +14,10 @@ logic of its own:
   deliberately not exposed here.
 * ``on_session_start``  → ``MemoryManager.recall_context`` (recent
   checkpoints). Returns session bootstrap state.
+* ``session_start``     → ``MemoryManager.ledger_flush`` (R14.3 compact
+  bridge): ingests the harness SessionStart event as the session's
+  identity event in the Session Context Ledger — the WRITE twin of
+  ``on_session_start`` (details in the surfaces section below).
 * ``post_tool_call``    → ``MemoryManager.compress_content`` (CCR) when
   autocompression is enabled — THE autocompression entry point
   (ADR-0018 Phase 1). Returns the CCR envelope; the harness substitutes
@@ -74,11 +78,35 @@ reaches the caller unscanned, the response carries ``unscanned: true``
 passthrough with neither the mark nor the event is forbidden).
 
 Surfaces: one grouped MCP tool ``vesma_hooks`` with
-``action: enum [pre_llm_call, on_session_start, post_tool_call]``
+``action: enum [pre_llm_call, on_session_start, session_start, post_tool_call]``
 (the vesma #97 action:enum pattern — NOT oneOf), and REST
-``POST /hooks/{action}`` (one parametric route — the three actions
-share the session/project/agent spine; three literal routes would
-triplicate the same body model). Both call :func:`dispatch_hook`.
+``POST /hooks/{action}`` (one parametric route — the actions share the
+session/project/agent spine; three literal routes would triplicate the
+same body model). Both call :func:`dispatch_hook`.
+
+R14.3 (VESMA-R14.3, archcom 2026-12-21 session-context-ledger contract)
+adds the FOURTH action ``session_start`` — the INGEST twin of
+``on_session_start``: where ``on_session_start`` READS (recall for the
+bootstrap), ``session_start`` WRITES the harness's SessionStart event
+into the Session Context Ledger as the session's identity event. The
+payload is the harness's own hook envelope (``hook_event_name``,
+``source: startup|compact|resume``, ``session_id``/``sessionId``,
+``cwd``, ``agent``, ``model``, ``timestamp`` — snake and camel
+spellings accepted). ONLY the enumerated identity fields are persisted,
+in a canonical deterministic rendering; ``transcript_path`` is
+deliberately NEVER persisted (the writer-probe verdict 854cb469: the
+field is empty/ephemeral — persisting it would store a dangling path).
+Validation is FAIL-CLOSED at this boundary: unknown ``source``,
+a non-ISO ``timestamp``, a payload ``session_id`` that disagrees with
+the route identity — all refuse the whole event (422). The ledger
+write reuses the ONE flush surface (rate limits, at-rest redaction,
+content-hash dedup, byte-verify); role mapping: ``startup`` opens the
+session's virtual context chain as the ``anchor`` (seq 0; a re-fired
+identical startup DEDUPS, a conflicting one refuses — the ledger's
+opening-snapshot invariant), ``resume``/``compact`` append ``diff``
+rows; ``compact``-sourced events flush under the PRIORITY rate-limit
+class (they fire at a compaction boundary — the anti-deadlock class,
+contract §2).
 
 Awareness composition (vesma #254, R3): ``pre_llm_call`` and
 ``on_session_start`` take ``include_awareness`` — the awareness
@@ -115,11 +143,16 @@ logger = logging.getLogger(__name__)
 HOOK_ACTIONS: Final[tuple[str, ...]] = (
     "pre_llm_call",
     "on_session_start",
+    "session_start",
     "post_tool_call",
 )
 
 #: Default checkpoint count for ``on_session_start``.
 SESSION_START_LIMIT: int = 5
+
+#: Legal SessionStart ``source`` values (the harness's hook envelope;
+#: R14.3 compact bridge — the probe verdict 854cb469 payload shape).
+SESSION_SOURCES: Final[frozenset[str]] = frozenset({"startup", "compact", "resume"})
 
 
 def _include_awareness_default(mgr: MemoryManager) -> bool:
@@ -354,6 +387,130 @@ def on_session_start(
                 mgr, project=project, agent=agent, session=session
             )
     return result
+
+
+# ── session_start (R14.3 compact bridge — the SessionStart INGEST twin) ──────
+
+
+def session_start(
+    mgr: MemoryManager,
+    *,
+    session: str,
+    project: str,
+    agent: str,
+    event: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Ingest the harness's SessionStart event into the ledger (R14.3).
+
+    The INGEST twin of ``on_session_start``: the event's identity fields
+    become the session's opening snapshot in the Session Context Ledger
+    through the ONE flush surface (rate limits, at-rest redaction,
+    content-hash dedup — all the ledger's own). Validation is
+    FAIL-CLOSED: unknown ``source``, a non-ISO ``timestamp``, a payload
+    ``session_id`` disagreeing with the route identity — all refuse the
+    whole event.
+
+    Role mapping: ``source='startup'`` flushes the canonical identity
+    snapshot as the session ``anchor`` (seq 0 — a re-fired identical
+    startup DEDUPS to the same row; a conflicting one is refused by the
+    ledger's opening-snapshot invariant); ``resume``/``compact`` append
+    ``diff`` rows. ``compact``-sourced events flush under the PRIORITY
+    rate-limit class (they fire at a compaction boundary — the
+    anti-deadlock class, archcom contract §2).
+
+    ``transcript_path`` is deliberately NEVER read or persisted (the
+    writer-probe verdict 854cb469: the field is empty/ephemeral — a
+    pinned test keeps it out of the stored bytes). The canonical
+    rendering persists ONLY the enumerated identity fields
+    (``source``/``session``/``agent``/``cwd``/``model``/``timestamp``);
+    every other payload key is dropped (no raw passthrough).
+
+    ``event`` is the NORMALIZED payload dict built by the calling
+    surface (REST body fields or MCP args — both accept snake and camel
+    spellings); the validation here is the single authority.
+    """
+    from vesma.session_ledger import PRIORITY_COMPACT, PRIORITY_NORMAL
+
+    _require_identity(session, project, agent)
+    if not isinstance(event, dict) or not event:
+        raise ValueError("event payload is required for the 'session_start' action")
+
+    # ── fail-closed validation of the harness envelope ──────────────────
+    event_name = event.get("hook_event_name")
+    if event_name is not None:
+        if not isinstance(event_name, str) or not event_name.strip():
+            raise ValueError("hook_event_name must be a non-empty string when provided")
+        if event_name.strip().replace("_", "").lower() != "sessionstart":
+            raise ValueError(f"hook_event_name must be 'SessionStart', got {event_name!r}")
+    source = event.get("source")
+    if not isinstance(source, str) or source not in SESSION_SOURCES:
+        valid = ", ".join(sorted(SESSION_SOURCES))
+        raise ValueError(f"source must be one of: {valid} (got {source!r})")
+    event_session = event.get("session_id")
+    if event_session is not None:
+        if not isinstance(event_session, str) or not event_session.strip():
+            raise ValueError("session_id must be a non-empty string when provided")
+        if event_session != session:
+            raise ValueError(
+                f"payload session_id {event_session!r} disagrees with the route session "
+                f"{session!r} — refusing the cross-identity event"
+            )
+    cwd = event.get("cwd")
+    if cwd is not None and (not isinstance(cwd, str) or not cwd.strip()):
+        raise ValueError("cwd must be a non-empty string when provided")
+    model = event.get("model")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise ValueError("model must be a non-empty string when provided")
+    timestamp = event.get("timestamp")
+    if timestamp is not None:
+        if not isinstance(timestamp, str) or not timestamp.strip():
+            raise ValueError("timestamp must be a non-empty string when provided")
+        try:
+            datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"timestamp must be an ISO-8601 string, got {timestamp!r}") from exc
+
+    # ── canonical identity rendering: ONLY the enumerated fields ────────
+    lines = [f"SessionStart: source={source}", f"session: {session}", f"agent: {agent}"]
+    if cwd:
+        lines.append(f"cwd: {cwd}")
+    if model:
+        lines.append(f"model: {model}")
+    if timestamp:
+        lines.append(f"timestamp: {timestamp}")
+    content = "\n".join(lines)
+
+    role = "anchor" if source == "startup" else "diff"
+    priority = PRIORITY_COMPACT if source == "compact" else PRIORITY_NORMAL
+    receipt = mgr.ledger_flush(
+        project=project,
+        agent=agent,
+        session=session,
+        anchor=content if role == "anchor" else None,
+        diffs=[content] if role == "diff" else None,
+        priority=priority,
+    )
+    logger.info(
+        "hooks.session_start: session=%s project=%s agent=%s source=%s role=%s "
+        "stored=%d deduplicated=%d (identity event only — no payload content logged)",
+        session,
+        project,
+        agent,
+        source,
+        role,
+        int(receipt.get("stored", 0)),
+        int(receipt.get("deduplicated", 0)),
+    )
+    return {
+        "hook": "session_start",
+        "session": session,
+        "project": project,
+        "agent": agent,
+        "source": source,
+        "role": role,
+        "priority": priority,
+        "ledger": receipt,
+    }
 
 
 # ── post_tool_call ────────────────────────────────────────────────────────────
@@ -785,6 +942,7 @@ def dispatch_hook(
     profile: str | None = None,
     include_awareness: bool | None = None,
     deadline_ms: float | None = None,
+    event: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Route one ``vesma_hooks`` action to its hook function.
 
@@ -796,7 +954,8 @@ def dispatch_hook(
     ``deadline_ms`` (ADR-0053 B1.2) is a ``post_tool_call``-only
     argument, same discipline. ``include_awareness=None`` (absent)
     resolves to the ADR-0035 W1 mode-linked default inside each
-    awareness-capable hook.
+    awareness-capable hook. ``event`` (R14.3) is a ``session_start``-only
+    argument: the normalized harness SessionStart payload.
     """
     if action == "pre_llm_call":
         return pre_llm_call(
@@ -818,6 +977,14 @@ def dispatch_hook(
             agent=agent,
             limit=limit,
             include_awareness=include_awareness,
+        )
+    if action == "session_start":
+        return session_start(
+            mgr,
+            session=session,
+            project=project,
+            agent=agent,
+            event=event,
         )
     if action == "post_tool_call":
         if tool_name is None or output_text is None:

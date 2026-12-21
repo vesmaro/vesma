@@ -37,7 +37,7 @@ import vesma.mcp_server as mcp_mod
 from vesma.api import main as api_main
 from vesma.api.main import app, lifespan
 from vesma.config import Settings
-from vesma.hooks import dispatch_hook
+from vesma.hooks import HOOK_ACTIONS, dispatch_hook
 from vesma.manager import MemoryManager
 from vesma.mcp_server import _dispatch
 from vesma.models import (
@@ -111,6 +111,18 @@ def auto_manager() -> Iterator[MemoryManager]:
         mgr = MemoryManager(
             _settings(Path(tmpdir), hooks_auto_compress=True, validate_markers=True)
         )
+        yield mgr
+        mgr.close()
+
+
+@pytest.fixture
+def tight_manager() -> Iterator[MemoryManager]:
+    """Manager with a 1-row/min ledger budget (the session_start anti-spam legs)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        settings = _settings(Path(tmpdir))
+        settings.session_ledger.writes_per_minute_per_session = 1
+        settings.session_ledger.writes_per_minute_per_project = 2
+        mgr = MemoryManager(settings)
         yield mgr
         mgr.close()
 
@@ -530,8 +542,14 @@ class TestMcpHooksTool:
         )
         assert "error" in result
         assert result["error"] == (
-            "action must be one of: pre_llm_call, on_session_start, post_tool_call"
+            "action must be one of: pre_llm_call, on_session_start, session_start, post_tool_call"
         )
+
+    def test_action_enum_matches_hook_actions(self, manager: MemoryManager) -> None:
+        """Drift pin: the MCP tool schema enum is DERIVED from HOOK_ACTIONS."""
+        tools = asyncio.new_event_loop().run_until_complete(mcp_mod.list_tools())
+        hooks_tool = next(t for t in tools if t.name == "vesma_hooks")
+        assert hooks_tool.input_schema["properties"]["action"]["enum"] == list(HOOK_ACTIONS)
 
     def test_missing_identity_is_clean_error(self, manager: MemoryManager) -> None:
         result = self._call(
@@ -654,3 +672,399 @@ class TestRestHooksRoute:
         assert resp.status_code == 200
         assert resp.json()["hook"] == "pre_llm_call"
         assert resp.json()["stats"]["recall"]["query"] == "quokka-rest"
+
+
+# ── session_start (R14.3 compact bridge — the SessionStart INGEST twin) ──────
+
+
+EVENT_TS = "2026-12-22T00:00:00Z"
+
+
+def _event(**overrides: Any) -> dict[str, Any]:
+    """A canonical harness SessionStart envelope (probe verdict 854cb469 shape)."""
+    event: dict[str, Any] = {
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+        "session_id": SESSION,
+        "cwd": "/work/dir",
+        "model": "GLM-Test",
+        "timestamp": EVENT_TS,
+    }
+    event.update(overrides)
+    return {key: value for key, value in event.items() if value is not None}
+
+
+class TestSessionStartIngest:
+    def test_startup_writes_anchor_seq0(self, manager: MemoryManager) -> None:
+        result = dispatch_hook(
+            manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event=_event(),
+        )
+        assert result["hook"] == "session_start"
+        assert result["source"] == "startup"
+        assert result["role"] == "anchor"
+        assert result["ledger"]["stored"] == 1
+        rows = manager.sqlite.ledger_rows(PROJECT, SESSION)
+        assert len(rows) == 1
+        envelope = rows[0].metadata["ledger"]
+        assert envelope["role"] == "anchor"
+        assert envelope["seq"] == 0
+        assert envelope["session"] == SESSION
+        # Canonical identity rendering — every enumerated field lands.
+        content = rows[0].content
+        assert "source=startup" in content
+        assert f"session: {SESSION}" in content
+        assert f"agent: {AGENT}" in content
+        assert "cwd: /work/dir" in content
+        assert "model: GLM-Test" in content
+        assert f"timestamp: {EVENT_TS}" in content
+
+    def test_refire_identical_startup_dedups(self, manager: MemoryManager) -> None:
+        dispatch_hook(
+            manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event=_event(),
+        )
+        again = dispatch_hook(
+            manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event=_event(),
+        )
+        assert again["ledger"]["deduplicated"] == 1
+        assert len(manager.sqlite.ledger_rows(PROJECT, SESSION)) == 1
+
+    def test_conflicting_startup_anchor_is_refused(self, manager: MemoryManager) -> None:
+        dispatch_hook(
+            manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event=_event(),
+        )
+        with pytest.raises(ValueError, match="anchor already exists"):
+            dispatch_hook(
+                manager,
+                action="session_start",
+                session=SESSION,
+                project=PROJECT,
+                agent=AGENT,
+                event=_event(cwd="/somewhere/else"),
+            )
+
+    def test_resume_and_compact_append_diffs(self, manager: MemoryManager) -> None:
+        resumed = dispatch_hook(
+            manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event=_event(source="resume"),
+        )
+        assert resumed["role"] == "diff"
+        assert resumed["priority"] == "normal"
+        compact = dispatch_hook(
+            manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event=_event(source="compact"),
+        )
+        assert compact["role"] == "diff"
+        assert compact["priority"] == "compact"
+        rows = manager.sqlite.ledger_rows(PROJECT, SESSION)
+        assert len(rows) == 2
+        envelopes = [row.metadata["ledger"] for row in rows]
+        assert all(envelope["role"] == "diff" for envelope in envelopes)
+        assert any(envelope.get("priority") == "compact" for envelope in envelopes)
+        assert any("source=compact" in row.content for row in rows)
+
+    def test_transcript_path_is_never_persisted(self, manager: MemoryManager) -> None:
+        """Pin (writer-probe verdict 854cb469): the ephemeral transcript
+        path must never reach the ledger bytes, whatever its value."""
+        result = dispatch_hook(
+            manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event={**_event(), "transcript_path": "/tmp/ephemeral/transcript.jsonl"},
+        )
+        assert result["ledger"]["stored"] == 1
+        content = manager.sqlite.ledger_rows(PROJECT, SESSION)[0].content
+        assert "transcript" not in content
+        assert "/tmp/ephemeral" not in content
+
+    def test_fail_closed_validation(self, manager: MemoryManager) -> None:
+        bad_events = [
+            _event(source="resumed"),  # unknown source
+            _event(source=""),  # empty source
+            _event(session_id="sess-other"),  # cross-identity session
+            _event(timestamp="not-a-date"),  # non-ISO timestamp
+            _event(hook_event_name="PreCompact"),  # wrong event name
+            _event(cwd=""),  # empty cwd
+            {},  # empty envelope
+        ]
+        for bad in bad_events:
+            with pytest.raises(ValueError):
+                dispatch_hook(
+                    manager,
+                    action="session_start",
+                    session=SESSION,
+                    project=PROJECT,
+                    agent=AGENT,
+                    event=bad,
+                )
+        assert manager.sqlite.ledger_rows(PROJECT, SESSION) == []
+
+    def test_event_payload_required(self, manager: MemoryManager) -> None:
+        with pytest.raises(ValueError, match="event payload is required"):
+            dispatch_hook(
+                manager,
+                action="session_start",
+                session=SESSION,
+                project=PROJECT,
+                agent=AGENT,
+                event=None,
+            )
+
+    def test_identity_required(self, manager: MemoryManager) -> None:
+        with pytest.raises(ValueError, match="session is required"):
+            dispatch_hook(
+                manager,
+                action="session_start",
+                session="",
+                project=PROJECT,
+                agent=AGENT,
+                event=_event(),
+            )
+
+    def test_rate_limit_is_backpressure_not_validation(self, tight_manager: MemoryManager) -> None:
+        dispatch_hook(
+            tight_manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event=_event(),  # the anchor row consumes the 1/min budget
+        )
+        from vesma.session_ledger import LedgerRateLimitError
+
+        with pytest.raises(LedgerRateLimitError):
+            dispatch_hook(
+                tight_manager,
+                action="session_start",
+                session=SESSION,
+                project=PROJECT,
+                agent=AGENT,
+                event=_event(source="resume"),  # the 2nd row/min refuses
+            )
+
+    def test_compact_class_survives_exhausted_normal_budget(
+        self, tight_manager: MemoryManager
+    ) -> None:
+        """The anti-deadlock contract: a compact-sourced event flushes
+        under the PRIORITY class even when the normal buckets are out."""
+        dispatch_hook(
+            tight_manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event=_event(),  # anchor: normal class
+        )
+        compact = dispatch_hook(
+            tight_manager,
+            action="session_start",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            event=_event(source="compact"),  # priority class
+        )
+        assert compact["ledger"]["stored"] == 1
+
+    def test_ledger_disabled_refuses(self, manager: MemoryManager) -> None:
+        from vesma.session_ledger import LedgerDisabledError
+
+        manager.settings.session_ledger.enabled = False
+        try:
+            with pytest.raises(LedgerDisabledError):
+                dispatch_hook(
+                    manager,
+                    action="session_start",
+                    session=SESSION,
+                    project=PROJECT,
+                    agent=AGENT,
+                    event=_event(),
+                )
+        finally:
+            manager.settings.session_ledger.enabled = True
+
+
+class TestSessionStartMcpSurface:
+    def _call(self, mgr: MemoryManager, args: dict[str, Any]) -> Any:
+        mcp_mod._manager = mgr
+        try:
+            return asyncio.new_event_loop().run_until_complete(_dispatch("vesma_hooks", args))
+        finally:
+            mcp_mod._manager = None
+
+    def test_roundtrip(self, manager: MemoryManager) -> None:
+        result = self._call(
+            manager,
+            {
+                "action": "session_start",
+                "session": SESSION,
+                "project": PROJECT,
+                "agent": AGENT,
+                "source": "startup",
+                "session_id": SESSION,
+                "cwd": "/work/dir",
+                "timestamp": EVENT_TS,
+            },
+        )
+        assert result["hook"] == "session_start"
+        assert result["role"] == "anchor"
+
+    def test_non_string_arg_is_clean_error(self, manager: MemoryManager) -> None:
+        result = self._call(
+            manager,
+            {
+                "action": "session_start",
+                "session": SESSION,
+                "project": PROJECT,
+                "agent": AGENT,
+                "source": 7,
+            },
+        )
+        assert result == {"error": "source must be a string when provided"}
+
+    def test_validation_error_is_clean_error(self, manager: MemoryManager) -> None:
+        result = self._call(
+            manager,
+            {
+                "action": "session_start",
+                "session": SESSION,
+                "project": PROJECT,
+                "agent": AGENT,
+                "source": "bogus-source",
+            },
+        )
+        assert "error" in result
+        assert "source must be one of" in result["error"]
+
+
+class TestSessionStartRestSurface:
+    @pytest.fixture
+    def rest_client(self, manager: MemoryManager) -> Iterator[TestClient]:
+        api_main._manager = manager
+        test_app = FastAPI(title="Hooks-SessionStart-Test", version="0.1.0", lifespan=lifespan)
+        for route in app.routes:
+            test_app.routes.append(route)
+        with TestClient(test_app) as tc:
+            yield tc
+        api_main._manager = None
+
+    @pytest.fixture
+    def tight_rest_client(self, tight_manager: MemoryManager) -> Iterator[TestClient]:
+        api_main._manager = tight_manager
+        test_app = FastAPI(title="Hooks-Tight-Test", version="0.1.0", lifespan=lifespan)
+        for route in app.routes:
+            test_app.routes.append(route)
+        with TestClient(test_app) as tc:
+            yield tc
+        api_main._manager = None
+
+    def test_snake_body_ingests_anchor(self, rest_client: TestClient) -> None:
+        resp = rest_client.post(
+            "/hooks/session_start",
+            json={
+                "session": SESSION,
+                "project": PROJECT,
+                "agent": AGENT,
+                "hook_event_name": "SessionStart",
+                "source": "startup",
+                "session_id": SESSION,
+                "cwd": "/work/dir",
+                "timestamp": EVENT_TS,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["hook"] == "session_start"
+        assert body["role"] == "anchor"
+        assert body["ledger"]["stored"] == 1
+
+    def test_camel_body_aliases_ingest(self, rest_client: TestClient) -> None:
+        resp = rest_client.post(
+            "/hooks/session_start",
+            json={
+                "session": SESSION,
+                "project": PROJECT,
+                "agent": AGENT,
+                "hookEventName": "SessionStart",
+                "source": "resume",
+                "sessionId": SESSION,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["role"] == "diff"
+
+    def test_rate_limit_maps_to_429(self, tight_rest_client: TestClient) -> None:
+        ok = tight_rest_client.post(
+            "/hooks/session_start",
+            json={
+                "session": SESSION,
+                "project": PROJECT,
+                "agent": AGENT,
+                "source": "startup",
+            },
+        )
+        assert ok.status_code == 200
+        limited = tight_rest_client.post(
+            "/hooks/session_start",
+            json={
+                "session": SESSION,
+                "project": PROJECT,
+                "agent": AGENT,
+                "source": "resume",
+            },
+        )
+        assert limited.status_code == 429
+
+    def test_kill_switch_maps_to_409(self, rest_client: TestClient) -> None:
+        manager = api_main._manager
+        assert manager is not None
+        manager.settings.session_ledger.enabled = False
+        try:
+            resp = rest_client.post(
+                "/hooks/session_start",
+                json={
+                    "session": SESSION,
+                    "project": PROJECT,
+                    "agent": AGENT,
+                    "source": "startup",
+                },
+            )
+        finally:
+            manager.settings.session_ledger.enabled = True
+        assert resp.status_code == 409
+
+    def test_validation_maps_to_422(self, rest_client: TestClient) -> None:
+        resp = rest_client.post(
+            "/hooks/session_start",
+            json={"session": SESSION, "project": PROJECT, "agent": AGENT},
+        )
+        assert resp.status_code == 422
+        assert "event payload is required" in resp.json()["detail"]
