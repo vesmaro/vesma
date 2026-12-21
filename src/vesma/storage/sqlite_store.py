@@ -3707,6 +3707,19 @@ class SQLiteStore:
         row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
 
+    def delete_meta(self, key: str) -> bool:
+        """Delete a metadata row; True when a row was removed (VESMA-R14.1).
+
+        The ledger per-project opt-out clear path (``vesma ledger enable
+        --project``) — an absent key is the canonical "no opt-out" state,
+        so enabling DELETES instead of writing a sentinel (no residue for
+        future key-shape audits to trip over).
+        """
+        conn = self._get_conn()
+        cur = conn.execute("DELETE FROM meta WHERE key=?", (key,))
+        conn.commit()
+        return cur.rowcount > 0
+
     # ── Checkpoint channel identity (vesma #251 D0) ─────────────────────
 
     def bind_session_agent(self, session_id: str, agent: str) -> str:
@@ -5380,6 +5393,201 @@ class SQLiteStore:
             (event_key,),
         ).fetchone()
         return str(row["id"]) if row is not None else None
+
+    # ── VESMA-R14.1 — Session Context Ledger storage helpers ─────────────
+    #
+    # The ledger is a ROLE over ``memories`` (substrate (a), design
+    # §1.1): every ledger row carries ``metadata.source = "session-ledger"``
+    # and ``metadata.rewrite_session = <session>``, so the C10 denormalised
+    # columns (``rewrite_source`` / ``rewrite_session``, derived in
+    # ``save()`` under the trusted provenance gate ONLY) plus the existing
+    # ``idx_memories_project_rewrite_source_created`` index back every
+    # lookup below — the same discipline that keeps the rewrite quota
+    # counts off ``json_extract`` full scans. NO schema DDL: the R14.1
+    # slice deliberately adds zero columns and zero indexes (design §7).
+    #
+    # The ledger ``metadata.ledger`` envelope itself is server-minted
+    # (``LEDGER_STAMP_KEYS`` strip class) — a planted client row can never
+    # enter these index paths: ``save()`` derives the columns only for the
+    # trusted flush caller.
+
+    @staticmethod
+    def _ledger_priority_predicate(priority: str) -> tuple[str, list[Any]]:
+        """SQL predicate over the ledger rate-limit class (contract §2.2).
+
+        The NORMAL class is ``$.ledger.priority`` NULL (the flush mints the
+        key only for priority-class rows, so absence IS the normal class —
+        a client-forged ``priority`` on a stripped-metadata row is doubly
+        impossible). The PRIORITY class is the explicit value (currently
+        ``"compact"``). Evaluated per-row over the index-narrowed window
+        (≤ a couple thousand rows/min at the limiter ceilings), never over
+        the whole table.
+        """
+        if priority == "normal":
+            return " AND json_extract(metadata, '$.ledger.priority') IS NULL", []
+        return " AND json_extract(metadata, '$.ledger.priority') = ?", [priority]
+
+    def ledger_rows(self, project: str, session: str, *, limit: int = 10_000) -> list[Memory]:
+        """All ledger rows of ``(project, session)``, seq order (ASC by creation).
+
+        The identity-gated read primitive for the session-lane, verify and
+        purge. Index-backed on ``(project, rewrite_source, created_at)``
+        with the ``rewrite_session`` column as the exact match; rows are
+        materialized per ``_row_to_memory`` and the ledger envelope is the
+        caller's to interpret (the predicate here is the DENORMALISED
+        column pair — a metadata-only predicate would full-scan).
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT * FROM memories "
+            "WHERE project = ? AND rewrite_source = ? AND rewrite_session = ? "
+            "ORDER BY created_at ASC LIMIT ?",
+            (project, SOURCE_SESSION_LEDGER, session, limit),
+        ).fetchall()
+        return [self._row_to_memory(r) for r in rows]
+
+    def ledger_row_id_by_content_hash(
+        self, project: str, session: str, content_hash: str
+    ) -> str | None:
+        """Dedup lookup: the id of the session's row carrying ``content_hash``.
+
+        Backs the content-hash dedup (contract §1.2 — a repeated block
+        never writes a second row). The index narrows to the session's
+        rows (tens per session by design); ``json_extract`` runs only over
+        that narrowed set. Returns the EARLIEST match or ``None``.
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT id FROM memories "
+            "WHERE project = ? AND rewrite_source = ? AND rewrite_session = ? "
+            "AND json_extract(metadata, '$.ledger.content_hash') = ? "
+            "ORDER BY created_at ASC LIMIT 1",
+            (project, SOURCE_SESSION_LEDGER, session, content_hash),
+        ).fetchone()
+        return str(row["id"]) if row is not None else None
+
+    def count_recent_ledger_rows(
+        self, project: str, session: str, since_iso: str, *, priority: str = "normal"
+    ) -> int:
+        """Count ledger rows written for ``(project, session)`` since ``since_iso``.
+
+        Backs the per-(project, session) flush quota, split by rate-limit
+        class (normal / priority — separate buckets, contract §2.2).
+        Deduplicated deliveries write nothing and consume no quota (the
+        rewrite precedent). Index-backed; the class predicate evaluates
+        only over the narrowed window.
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        priority_sql, priority_params = self._ledger_priority_predicate(priority)
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM memories "
+            "WHERE project = ? AND rewrite_source = ? AND rewrite_session = ? "
+            "AND created_at >= ?" + priority_sql,  # nosec B608 — static fragments
+            (project, SOURCE_SESSION_LEDGER, session, since_iso, *priority_params),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def count_recent_ledger_rows_by_project(
+        self, project: str, since_iso: str, *, priority: str = "normal"
+    ) -> tuple[int, int]:
+        """Return ``(rows, distinct_sessions)`` of ledger writes in a project.
+
+        Backs the SECONDARY per-project aggregate ceiling (the C10
+        noisy-neighbor pattern; the distinct-session count rides in the
+        429 message). Index-backed, class-split like the primary counter.
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        priority_sql, priority_params = self._ledger_priority_predicate(priority)
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT COUNT(*) AS n, "
+            "COUNT(DISTINCT COALESCE(rewrite_session, '')) AS s "
+            "FROM memories "
+            "WHERE project = ? AND rewrite_source = ? "
+            "AND created_at >= ?" + priority_sql,  # nosec B608 — static fragments
+            (project, SOURCE_SESSION_LEDGER, since_iso, *priority_params),
+        ).fetchone()
+        if row is None:  # pragma: no cover — aggregate always returns a row
+            return 0, 0
+        return int(row["n"]), int(row["s"])
+
+    def ledger_totals(self) -> tuple[int, int]:
+        """Global ledger volume: ``(rows, content_bytes)``.
+
+        The exact recomputation surface for the backpressure counter
+        (``ledger:bytes_total`` meta key) — called on purge and by
+        ``ledger verify/status``; the flush path uses the advisory meta
+        counter instead (a full scan per write would break the ≤10 ms
+        p95 sync-write budget on large stores). Scans
+        ``rewrite_source = 'session-ledger'`` — one indexed pass.
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(content)), 0) AS b "
+            "FROM memories WHERE rewrite_source = ?",
+            (SOURCE_SESSION_LEDGER,),
+        ).fetchone()
+        if row is None:  # pragma: no cover — aggregate always returns a row
+            return 0, 0
+        return int(row["n"]), int(row["b"])
+
+    def ledger_redactions_total(self) -> int:
+        """Global sum of at-rest redactions over all ledger rows (health metric).
+
+        SecE condition: scan-hit/redaction counters surface in the
+        health data WITHOUT content — the aggregate rides the row's own
+        minted ``ledger.redactions`` counters. Indexed narrow pass over
+        ledger rows only.
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT COALESCE(SUM(CAST(json_extract(metadata, '$.ledger.redactions') "
+            "AS INTEGER)), 0) AS r FROM memories WHERE rewrite_source = ?",
+            (SOURCE_SESSION_LEDGER,),
+        ).fetchone()
+        return int(row["r"]) if row else 0
+
+    def ledger_row_ids(self, project: str, session: str) -> list[str]:
+        """Ids of all ledger rows of ``(project, session)`` (purge pre-flight)."""
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT id FROM memories "
+            "WHERE project = ? AND rewrite_source = ? AND rewrite_session = ?",
+            (project, SOURCE_SESSION_LEDGER, session),
+        ).fetchall()
+        return [str(r["id"]) for r in rows]
+
+    def delete_ledger_rows(self, project: str, session: str) -> int:
+        """Delete every ledger row of ``(project, session)``; return the count.
+
+        The purge cascade's storage leg (SecE P0). Plain ``DELETE`` over
+        the index-narrowed id set: the FTS5 external-content triggers fire
+        per deleted row (the same sync path as the generic ``delete``),
+        tombstone semantics do NOT apply — a purge is an explicit
+        operator/CLI act, not a soft-delete lane.
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        conn = self._get_conn()
+        cur = conn.execute(
+            "DELETE FROM memories WHERE project = ? AND rewrite_source = ? AND rewrite_session = ?",
+            (project, SOURCE_SESSION_LEDGER, session),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
 
     def count_recent_context_rewrites(
         self, project: str, session: str | None, since_iso: str

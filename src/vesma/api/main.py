@@ -66,6 +66,11 @@ from vesma.models import (
     normalize_tag_aliases,
     validate_tag_contract,
 )
+from vesma.session_ledger import (
+    LedgerBackpressureError,
+    LedgerDisabledError,
+    LedgerRateLimitError,
+)
 from vesma.sessions import SessionStore
 from vesma.sessions.api import router as sessions_router
 
@@ -1658,6 +1663,68 @@ async def context_rewrite(req: ContextRewriteRequest) -> dict[str, Any]:
     except ValueError as exc:
         # Boundary validation + size caps + tag-contract violations
         # (strict mode) + supersedes not found in this project.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+class LedgerFlushRequest(BaseModel):
+    """Request body for POST /context/ledger/flush (VESMA-R14.1, design W4).
+
+    One batch = one transaction span = one rate-limit check. ``anchor``
+    (the opening snapshot, role ``anchor``, once per session) and
+    ``diffs`` (ordered new material) are the R14.1 core; ``summary`` /
+    ``close_note`` map to the ``compact-summary`` / ``close`` roles.
+    ``priority="compact"`` is the compact-flush class — it is checked
+    against the SEPARATE priority quota buckets only, never against the
+    normal ones (the anti-deadlock requirement: a compact-boundary flush
+    must not be refused by the ledger's own anti-spam).
+    """
+
+    project: str
+    agent: str
+    session: str
+    anchor: str | None = None
+    diffs: list[str] | None = None
+    summary: str | None = None
+    close_note: str | None = None
+    priority: str = "normal"
+
+
+@app.post("/context/ledger/flush")
+async def ledger_flush(req: LedgerFlushRequest) -> dict[str, Any]:
+    """Store one batch into the Session Context Ledger (VESMA-R14.1, W4).
+
+    Mirrors ``MemoryManager.ledger_flush``: at-rest redaction on a
+    scan-hit (the persisted form is the REDACTED bytes; the receipt's
+    ``content_hash`` values are over exactly those bytes — the
+    byte-verify handle), content-hash dedup before quota consumption,
+    two-class rate limiting, global byte backpressure. HTTP 200 for
+    both ``stored`` and ``deduplicated`` receipts (idempotent by
+    content hash, the rewrite precedent). The kill switch (global knob
+    or per-project opt-out) answers 409 — configuration, not payload.
+    """
+    _track_http_call()
+    mgr = get_manager()
+    try:
+        return mgr.ledger_flush(
+            project=req.project,
+            agent=req.agent,
+            session=req.session,
+            anchor=req.anchor,
+            diffs=req.diffs,
+            summary=req.summary,
+            close_note=req.close_note,
+            priority=req.priority,
+        )
+    except (LedgerRateLimitError, LedgerBackpressureError) as exc:
+        # Quota and byte-ceiling are BOTH backpressure: 429, not 500/422.
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except LedgerDisabledError as exc:
+        # Kill switch is a configuration conflict, not a payload error
+        # (422 would tell the harness to fix the payload — it cannot).
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        # Boundary validation: identity shape, size caps, batch cap,
+        # anchor conflicts, scanner-unavailable refusal.
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 

@@ -3074,6 +3074,14 @@ from vesma.cli.config_cmd import config_app, system_config_app  # noqa: E402
 app.add_typer(config_app, name="config")
 system_app.add_typer(system_config_app, name="config")
 
+# ── session ledger (VESMA-R14.1) — operator hygiene surface: per-session
+#    status / byte-verify / cascade purge / per-project opt-out. Row
+#    content is never displayed (counters and ids only).
+
+from vesma.cli.ledger_cmd import ledger_app  # noqa: E402
+
+app.add_typer(ledger_app, name="ledger")
+
 # ── top-level component verbs (wave 61 → CLI-topology v2 aliases) ──────
 #    vesma install|status|start|stop|restart|update|configs [NAME]
 #    — ONE unified surface for built-in AND operator-authored

@@ -726,6 +726,60 @@ class LanesConfig(BaseModel):
         return self
 
 
+class SessionLedgerConfig(BaseModel):
+    """VESMA-R14.1 — Session Context Ledger (archcom 2026-12-21, verdicts
+    edea66ac + 7343829e, ratified by the owner 2026-12-21; contract
+    §2/§3 blocking conditions).
+
+    The ledger is a ROLE over the ``memories`` pipeline: session rows
+    (tag ``vesma:session``, server-minted ``metadata.ledger`` envelope)
+    excluded from every knowledge route and served only through the
+    identity-gated session-lane in ``assemble_context``. These knobs are
+    the hygiene plane the contract makes blocking for R14.1:
+
+    * ``enabled`` — the kill switch (SecE P0). OFF is the fail-safe
+      posture: the flush API refuses (409/``LedgerDisabledError``), the
+      session-lane stays silent, and the assembled output is byte-identical
+      to the ledger-absent pipeline (pinned by tests). Reading surfaces
+      that already hold row ids (``vesma ledger status/verify/purge`` CLI)
+      keep working — a kill switch must not orphan existing data.
+      Per-project opt-out rides the meta table (``vesma ledger disable
+      --project <slug>``), the same config-free plane as the awareness
+      cursors. Canonical env override: ``VESMA_SESSION_LEDGER__ENABLED=false``.
+    * rate limits — two-level, per class (ADR-0018 W2-F1 pattern). The
+      NORMAL class counts ordinary flush writes per (project, session)
+      and per project per minute. The PRIORITY class (compact-flush,
+      ``ledger.priority="compact"``) owns SEPARATE, higher buckets and is
+      never checked against the normal ones — a compact-boundary flush
+      must not deadlock on the ledger's own anti-spam (the SSE-rate-limit
+      lesson). Deduplicated deliveries consume no quota.
+    * ``max_total_bytes`` — global backpressure ceiling over all ledger
+      rows (SecE P0, 429-class ``LedgerBackpressureError``, loud). 0
+      disables the ceiling. Recomputed exactly on purge; advisory counter
+      between flushes (meta key, flush-lock serialized).
+    * ``ttl_days`` — CONFIG PLANE ONLY in R14.1 (the cleanup worker is
+      R14.4): the documented retention of raw session chronology, default
+      30 days (aligned with ``CCRConfig.ttl_days``). No job reads it yet.
+    * lane budget — the session-lane takes at most ``lane_budget_share``
+      of the caller's assemble budget (whole blocks, never mid-block) and
+      at most ``lane_max_blocks``; below ``lane_min_score`` the lane is
+      SILENT (anti-stickiness floor: silence beats noise, contract §4.3).
+    """
+
+    enabled: bool = True
+    writes_per_minute_per_session: int = Field(default=60, ge=0, le=10_000)
+    writes_per_minute_per_project: int = Field(default=600, ge=0, le=100_000)
+    priority_writes_per_minute_per_session: int = Field(default=240, ge=0, le=10_000)
+    priority_writes_per_minute_per_project: int = Field(default=1200, ge=0, le=100_000)
+    max_total_bytes: int = Field(default=268_435_456, ge=0)  # 256 MiB; 0 disables
+    ttl_days: int = Field(default=30, ge=1, le=365)
+    max_items_per_flush: int = Field(default=64, ge=1, le=1000)
+    max_content_chars: int = Field(default=1_048_576, ge=1)
+    lane_budget_share: float = Field(default=0.2, gt=0.0, le=1.0)
+    lane_max_blocks: int = Field(default=6, ge=1, le=100)
+    lane_min_score: float = Field(default=0.3, ge=0.0, le=1.0)
+
+
 class CacheAlignerConfig(BaseModel):
     """P1-5 — CacheAligner prefix stabilization.
 
@@ -2036,6 +2090,7 @@ class Settings(BaseSettings):
     ccr: CCRConfig = CCRConfig()
     hooks: HooksConfig = HooksConfig()
     lanes: LanesConfig = LanesConfig()
+    session_ledger: SessionLedgerConfig = SessionLedgerConfig()
     cache_aligner: CacheAlignerConfig = CacheAlignerConfig()
     output_style: OutputStyleConfig = OutputStyleConfig()
     federation: FederationConfig = FederationConfig()

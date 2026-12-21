@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from vesma.models import ClusterResult, Memory, MemoryStatus, is_quarantined
+from vesma.session_ledger import is_session_ledger_row
 
 if TYPE_CHECKING:
     from vesma.manager import MemoryManager
@@ -76,7 +77,12 @@ def cluster_raw_memories(
     # composes the same predicate so a quarantined RAW row can never enter
     # a synthesis cluster (#250 F1). Filtered BEFORE the min_cluster_size
     # check so an excluded row cannot silently satisfy the minimum.
-    raw_memories = [m for m in raw_rows if not is_quarantined(m)]
+    # VESMA-R14.1 — routing exclusion point 1 (processor queue): ledger
+    # rows are NEVER claimed by the clustering flow (the pin contract:
+    # pipeline cycles never advance a ledger row out of raw; session
+    # material is not agent-authored knowledge to synthesize). Filtered
+    # in the same pass, BEFORE the min_cluster_size check.
+    raw_memories = [m for m in raw_rows if not is_quarantined(m) and not is_session_ledger_row(m)]
     if len(raw_memories) < min_cluster_size:
         logger.info(
             "cluster: only %s raw memories (< min=%s), skipping",

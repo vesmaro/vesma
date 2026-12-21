@@ -266,6 +266,44 @@ def strip_pipeline_retry_keys(
     return clean, forged
 
 
+# VESMA-R14.1 (Session Context Ledger, archcom 2026-12-21 verdict edea66ac,
+# SecE condition 2) — server-minted ledger stamp. The ``metadata.ledger``
+# envelope ``{schema, session, seq, role, content_hash, ...}`` has EXACTLY
+# ONE writer: the ledger flush path (``vesma.session_ledger`` →
+# ``MemoryManager.add`` with ``trusted_ledger_stamps=True``). It is the
+# load-bearing identity of the routing-exclusion contract: a row carrying
+# ``metadata.ledger`` is excluded from the knowledge legs, the processor
+# queue, the vector leg and the queue stats, and admitted into the
+# session-lane ONLY on a strict ``(project, session)`` identity match. A
+# client-forged envelope on a generic create must therefore never persist
+# (CWE-346 spoofed source — the same strip class as the checkpoint stamps,
+# vesma #432 mint leg): it would either fabricate session-lane admissibility
+# for arbitrary content (any session id is guessable) or silently remove a
+# legitimate row from every knowledge leg. Like the retry keys, the class
+# has no benign client minter — ``add()``/``update()``/import strip
+# unconditionally; the update path additionally MERGES the row's own minted
+# envelope back (an external metadata replacement can neither forge nor
+# drop it).
+LEDGER_STAMP_KEYS: frozenset[str] = frozenset({"ledger"})
+
+
+def strip_ledger_stamps(
+    metadata: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Split client-supplied ledger stamps out of ``metadata``.
+
+    Same contract as :func:`strip_pipeline_retry_keys`: returns
+    ``(metadata, [])`` when nothing is to be dropped — the input dict is
+    passed through, not copied — else a fresh dict without the keys plus
+    their sorted names (call sites log the NAMES only, never the values).
+    """
+    forged = sorted(k for k in LEDGER_STAMP_KEYS if k in metadata)
+    if not forged:
+        return metadata, []
+    clean = {k: v for k, v in metadata.items() if k not in LEDGER_STAMP_KEYS}
+    return clean, forged
+
+
 # ── vesma-canon v1.0.0 — server-minted checkpoint envelope (metadata.canon) ────
 #
 # Canon v1.0.0 (ratified 2026-09-26, tag canon-v1.0.0; verdicts in

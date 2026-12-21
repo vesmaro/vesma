@@ -146,12 +146,34 @@ class VectorStore:
         value = meta.get("project")
         return value if isinstance(value, str) else None
 
+    @staticmethod
+    def _metadata_surface(raw: Any) -> str | None:
+        """Best-effort read of the row's ``metadata['surface']`` route marker.
+
+        VESMA-R14.1: ledger-row vectors carry ``surface="session-ledger"``
+        (stamped by ``MemoryManager._vector_metadata``). Absent/corrupt
+        metadata → ``None`` — the EXCLUSION filter treats ``None`` as
+        "not a marked surface" (include), the fail-closed direction for
+        the project predicate does NOT invert here: an unreadable row
+        stays in global knowledge routing exactly as today (its
+        admissibility is re-gated at resolve time by the manager).
+        """
+        try:
+            meta: Any = json.loads(raw) if raw else {}
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        value = meta.get("surface")
+        return value if isinstance(value, str) else None
+
     def search(
         self,
         query_embedding: list[float],
         limit: int = 20,
         *,
         project: str | None = None,
+        exclude_surfaces: frozenset[str] | None = None,
     ) -> list[tuple[str, float]]:
         """Cosine similarity search. Returns (memory_id, score) sorted descending.
 
@@ -164,6 +186,13 @@ class VectorStore:
         The authoritative project lives on the SQLite ``Memory`` and is
         re-checked by the caller at resolve time (defence in depth against
         vector-metadata drift).
+
+        VESMA-R14.1 — routing exclusion point 2 (vector leg): rows whose
+        metadata ``surface`` is in ``exclude_surfaces`` drop BEFORE the
+        top-k cut (never consume ranking depth), symmetric with the
+        project predicate. ``None``/empty = no exclusion (the historical
+        behavior; the manager passes the ledger surface set on every
+        knowledge-leg search).
         """
         conn = self._conn()
         rows: list[Any]
@@ -172,9 +201,14 @@ class VectorStore:
                 (r[0], r[1])
                 for r in conn.execute("SELECT id, vector, metadata FROM embeddings")
                 if self._metadata_project(r[2]) == project
+                and (not exclude_surfaces or self._metadata_surface(r[2]) not in exclude_surfaces)
             ]
         else:
-            rows = conn.execute("SELECT id, vector FROM embeddings").fetchall()
+            rows = [
+                r
+                for r in conn.execute("SELECT id, vector, metadata FROM embeddings").fetchall()
+                if not exclude_surfaces or self._metadata_surface(r[2]) not in exclude_surfaces
+            ]
         if not rows:
             return []
 

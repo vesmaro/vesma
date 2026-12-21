@@ -70,6 +70,7 @@ from vesma.danger_detectors import (
 )
 from vesma.models import (
     CHECKPOINT_STAMP_KEYS,
+    LEDGER_STAMP_KEYS,
     PIPELINE_RETRY_METADATA_KEYS,
     Memory,
     MemoryStatus,
@@ -441,6 +442,15 @@ def _strip_imported_canon_line_keys(memory: Memory) -> list[str]:
     if "canon_warnings" in meta:
         drop.add("canon_warnings")
     drop |= PIPELINE_RETRY_METADATA_KEYS & meta.keys()
+    # VESMA-R14.1 (SecE condition 2): the ledger envelope joins the same
+    # strip class on import — a forged ``metadata.ledger`` riding an
+    # export file must never land as if the server had minted it (it is
+    # the load-bearing marker of the routing-exclusion contract; a
+    # planted one fabricates session-lane admissibility). Minted only by
+    # the flush on the local store; ``--trusted-restore`` passes through
+    # the same single chokepoint as the checkpoint/retry stamps, so a
+    # trusted self-backup keeps its own envelopes verbatim.
+    drop |= LEDGER_STAMP_KEYS & meta.keys()
     if drop:
         memory.metadata = {k: v for k, v in meta.items() if k not in drop}
     # ADR-0037 Д5: marks never survive an untrusted import inside a kept

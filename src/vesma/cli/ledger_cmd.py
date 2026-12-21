@@ -1,0 +1,184 @@
+"""``vesma ledger`` — Session Context Ledger CLI (VESMA-R14.1).
+
+The operator surface of the session ledger's hygiene plane (archcom
+2026-12-21 contract §3, the SecE P0 set):
+
+* ``status``   — global ledger volume + per-session overview (rows,
+  bytes, seq span, roles) for one project or everything. Counters only —
+  row CONTENT is never printed.
+* ``verify``   — byte-verify one session's rows against their minted
+  hashes (the zero-loss check; exit 1 on any mismatch).
+* ``purge``    — cascade-purge one session (memories + vectors + FTS +
+  counters, journal row without content). Destructive by nature: the
+  typed confirmation is required unless ``--force``.
+* ``disable`` / ``enable`` — the per-project opt-out plane (the kill
+  switch's project leg; the global knob is
+  ``vesma.session_ledger.enabled``).
+
+Every command rides the manager facade (``MemoryManager.ledger_*``) —
+the one-core-over-three-surfaces pattern; this module holds no ledger
+logic of its own.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from vesma.cli._manager import get_manager
+from vesma.session_ledger import is_session_ledger_row
+
+console = Console()
+
+ledger_app = typer.Typer(
+    context_settings={"help_option_names": ["-h", "--help"]},
+    name="ledger",
+    help=(
+        "Session Context Ledger (VESMA-R14.1).\n\n"
+        "Operator hygiene surface: per-session status, byte-verify, "
+        "cascade purge and the per-project opt-out. Row content is "
+        "never displayed by any command — counters and ids only."
+    ),
+    no_args_is_help=True,
+)
+
+
+@ledger_app.command("status")
+def status(
+    config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
+    project: Annotated[
+        str | None, typer.Option("--project", help="Restrict to one project slug")
+    ] = None,
+    session: Annotated[
+        str | None, typer.Option("--session", help="Restrict to one session id")
+    ] = None,
+) -> None:
+    """Ledger volume overview (rows / bytes / sessions — no content)."""
+    mgr = get_manager(config)
+    rows, bytes_total = mgr.sqlite.ledger_totals()
+    console.print(f"[bold]session ledger[/bold] enabled={mgr.settings.session_ledger.enabled}")
+    console.print(
+        f"rows={rows} bytes={bytes_total} "
+        f"max_total_bytes={mgr.settings.session_ledger.max_total_bytes} "
+        f"ttl_days={mgr.settings.session_ledger.ttl_days} "
+        f"redactions_total={mgr.sqlite.ledger_redactions_total()}"
+    )
+    if rows == 0:
+        return
+
+    # Per-session rollup: iterate candidate rows by tag (the vesma:session
+    # tag census is small on operator stores), keep ledger rows only.
+    sessions: dict[tuple[str, str], dict[str, int]] = {}
+    candidates = mgr.sqlite.list_all(limit=10_000, tags=["vesma:session"], project=project)
+    for memory in candidates:
+        if not is_session_ledger_row(memory) or not memory.project:
+            continue
+        envelope = memory.metadata["ledger"]
+        row_session = str(envelope.get("session", "?"))
+        if session and row_session != session:
+            continue
+        key = (memory.project, row_session)
+        entry = sessions.setdefault(key, {"rows": 0, "bytes": 0, "min_seq": 1 << 30, "max_seq": -1})
+        entry["rows"] += 1
+        entry["bytes"] += len(memory.content.encode("utf-8"))
+        seq = envelope.get("seq")
+        if isinstance(seq, int):
+            entry["min_seq"] = min(entry["min_seq"], seq)
+            entry["max_seq"] = max(entry["max_seq"], seq)
+
+    table = Table(title="ledger sessions")
+    table.add_column("project")
+    table.add_column("session")
+    table.add_column("rows", justify="right")
+    table.add_column("bytes", justify="right")
+    table.add_column("seq span", justify="right")
+    for (proj, sess), entry in sorted(sessions.items()):
+        seq_span = f"{entry['min_seq']}..{entry['max_seq']}" if entry["max_seq"] >= 0 else "-"
+        table.add_row(proj, sess, str(entry["rows"]), str(entry["bytes"]), seq_span)
+    console.print(table)
+
+
+@ledger_app.command("verify")
+def verify(
+    session: Annotated[str, typer.Argument(help="Session id to verify")],
+    config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
+    project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
+) -> None:
+    """Byte-verify one session's ledger rows (exit 1 on mismatch)."""
+    mgr = get_manager(config)
+    if not project:
+        console.print("[red]--project is required[/red]")
+        raise typer.Exit(1)
+    result = mgr.ledger_verify(project=project, session=session)
+    if result["ok"]:
+        console.print(
+            f"[green]ok[/green] rows={result['rows']} bytes={result['bytes']} "
+            f"seqs_unique={result['seqs_unique']} has_anchor={result['has_anchor']}"
+        )
+        if result.get("anchor_warning"):
+            console.print(f"[yellow]{result['anchor_warning']}[/yellow]")
+    else:
+        console.print(
+            f"[red]FAILED[/red] rows={result['rows']} mismatches={len(result['mismatches'])}"
+        )
+        for mismatch in result["mismatches"]:
+            console.print(f"  {mismatch['memory_id']}: {mismatch['reason']}")
+        raise typer.Exit(1)
+
+
+@ledger_app.command("purge")
+def purge(
+    session: Annotated[str, typer.Argument(help="Session id to purge")],
+    config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
+    project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
+    force: Annotated[bool, typer.Option("--force", help="Skip the typed confirmation")] = False,
+) -> None:
+    """Cascade-purge one session (rows + vectors + FTS + counters)."""
+    mgr = get_manager(config)
+    if not project:
+        console.print("[red]--project is required[/red]")
+        raise typer.Exit(1)
+    if not force:
+        confirmation = typer.prompt(
+            f"Type the session id to confirm purge of ALL ledger rows for "
+            f"project={project!r} session={session!r}"
+        )
+        if confirmation != session:
+            console.print("[red]confirmation mismatch — purge aborted[/red]")
+            raise typer.Exit(1)
+    result = mgr.ledger_purge(project=project, session=session)
+    console.print(
+        f"purged rows={result['rows_deleted']} vectors={result['vectors_deleted']} "
+        f"ledger_bytes_total={result['ledger_bytes_total']}"
+    )
+
+
+@ledger_app.command("disable")
+def disable(
+    config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
+    project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
+) -> None:
+    """Per-project opt-out: flush refuses, the session-lane stays silent."""
+    if not project:
+        console.print("[red]--project is required[/red]")
+        raise typer.Exit(1)
+    mgr = get_manager(config)
+    mgr.ledger_set_project_enabled(project=project, enabled=False)
+    console.print(f"session ledger disabled for project={project!r} (per-project opt-out)")
+
+
+@ledger_app.command("enable")
+def enable(
+    config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
+    project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
+) -> None:
+    """Clear a per-project opt-out (the global knob stays authoritative)."""
+    if not project:
+        console.print("[red]--project is required[/red]")
+        raise typer.Exit(1)
+    mgr = get_manager(config)
+    mgr.ledger_set_project_enabled(project=project, enabled=True)
+    console.print(f"session ledger enabled for project={project!r}")
