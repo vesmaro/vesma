@@ -55,6 +55,18 @@ functionality) is report-only and can never fail the batch. ANY red leg
 → automatic rollback: every moved entry is renamed back (reverse order),
 the journal records the rollback, the report is a loud defect (exit 1).
 
+Payload-predicate alignment (R13, owner word 2026-12-21): leg 3's probe
+follows the carrier's PAYLOAD root (:func:`.integration
+.carrier_skills_payload_dir` — for a versioned zcode-cache layout that is
+the winning version directory, not the ``vesma`` parent — the live R12
+loop: plan green → apply → leg 3 RED → auto-rollback, forever), and the
+PLAN's duplicate predicate demands the same payload proof up front: an
+owning face detected WITHOUT a skills payload (a hollow carrier) is a
+loud per-surface refusal row (carrier root + owning-channel repair
+command; ``vesma doctor heal`` exits 3), and its surface plans NO
+entries — a hollow carrier can never again reach apply→rollback.
+Surfaces with at least one payload-carrying owning face heal normally.
+
 Amendment A4 (TTL): timestamped backup directories older than
 :data:`HEALER_BACKUP_TTL_DAYS` are purged at every healer run — explicit
 command only, never in the background — and ONLY our namespaced backup
@@ -80,8 +92,11 @@ from pathlib import Path
 from vesma.cli.integration import (
     ALL_CARRIER_FACES,
     VESMA_SKILL_PREFIX,
+    CarrierSighting,
     IntegrationManager,
+    carrier_skills_payload_dir,
     discover_carriers,
+    owning_channel_command,
 )
 from vesma.fs_hardening import ensure_private_dir, harden_file
 from vesma.him import reader as him_reader
@@ -135,9 +150,15 @@ _PRUNE_DIR_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*-prune-\d{8}T\d{6}Z$")
 #: ``AGENTS_COMPAT_SKILLS_TARGETS`` rides ALL_CARRIER_FACES);
 #: ``~/.copilot/skills`` is the copilot-harness native story — the A2
 #: triple-surface retire: the two vscode-copilot plugin-store faces own it.
+#: ``~/.zcode/skills`` joins in Phase 3 (owner word 2026-12-21, slice
+#: VESMA-R13): the zcode harness's HOST skills surface, whose stamped
+#: flat copies v6.23.2 duplicate the carrier payload — the zcode-cache
+#: carrier face owns it, same stamp semantics (managed_by + inline
+#: stamp/sidecar) as every other row.
 HEALABLE_SURFACES: dict[str, frozenset[str]] = {
     "~/.agents/skills": ALL_CARRIER_FACES,
     "~/.copilot/skills": frozenset({"vscode", "copilot-store"}),
+    "~/.zcode/skills": frozenset({"zcode-cache"}),
 }
 
 #: The expected-degradation whitelist (contract §3 verifier leg 4):
@@ -211,6 +232,19 @@ class McpProbeResult:
     detail: str
 
 
+def _has_skills_payload(sighting: CarrierSighting) -> bool:
+    """Whether this sighting's carrier actually carries the skills payload.
+
+    The single payload probe used by BOTH the plan's duplicate predicate
+    and verifier leg 3: the carrier's payload root
+    (:func:`.integration.carrier_skills_payload_dir` — the winning
+    version directory for a versioned zcode-cache layout, the carrier
+    root otherwise) must carry a non-empty ``skills/`` directory.
+    """
+    payload = carrier_skills_payload_dir(sighting.carrier) / "skills"
+    return payload.is_dir() and any(payload.iterdir())
+
+
 @dataclass(frozen=True)
 class HealEntryPlan:
     """One planned relocation: source entry → backup-relative name."""
@@ -247,6 +281,11 @@ class HealSurfacePlan:
     entries: tuple[HealEntryPlan, ...] = ()
     skipped: tuple[str, ...] = ()
     carrier_present: bool = False
+    #: R13: an owning face was detected but NO sighting of this surface's
+    #: owning faces carries a skills payload (hollow carrier) — the
+    #: surface plans no entries and :attr:`HealPlan.hollow_carriers`
+    #: names the repair.
+    carrier_hollow: bool = False
 
 
 @dataclass(frozen=True)
@@ -263,6 +302,11 @@ class HealPlan:
     surfaces: tuple[HealSurfacePlan, ...] = ()
     purges: tuple[TtlPurgePlan, ...] = ()
     refusals: tuple[str, ...] = ()
+    #: R13 payload-predicate alignment: one loud row per hollow owning
+    #: carrier — surface, carrier root, owning-channel repair command.
+    #: ``vesma doctor heal`` exits 3 when non-empty (repair first), and
+    #: the named surfaces planned no entries (nothing to roll back).
+    hollow_carriers: tuple[str, ...] = ()
     out_of_scope: tuple[str, ...] = ()
     kept_foreign: tuple[str, ...] = ()
 
@@ -503,9 +547,11 @@ class Healer:
         matrix = him_reader.load_him_matrix(self.matrix_root)
         sightings = discover_carriers(self.home)
         faces_seen = frozenset(s.face for s in sightings)
+        payload_faces = frozenset(s.face for s in sightings if _has_skills_payload(s))
 
         surfaces: dict[str, HealSurfacePlan] = {}
         refusals: list[str] = []
+        hollow_carriers: list[str] = []
         out_of_scope: list[str] = []
         for harness in matrix.harnesses:
             for surface in harness.surfaces:
@@ -537,28 +583,59 @@ class Healer:
                     # surface row is produced for them.
                     out_of_scope.extend(self._out_of_scope_rows(key, resolved))
                     continue
-                carrier_present = bool(faces_seen & owning_faces)
-                if carrier_present:
-                    # The DUPLICATE predicate gates entry planning: without
-                    # a live owning carrier the flat layer IS the owner and
-                    # nothing is a duplicate (a CLI-only machine never
-                    # loses its skills) — entries are not even enumerated.
+                # The DUPLICATE predicate is payload-aligned (R13): the
+                # surface is healable only under an owning face that
+                # ACTUALLY CARRIES the skills payload — the same probe
+                # verifier leg 3 re-runs post-apply. An owning face
+                # detected hollow (no payload) refuses the surface —
+                # loudly (a per-carrier refusal row + exit 3) when the
+                # refusal has something to refuse (stamped duplicates
+                # exist), as a state line when the surface is clean
+                # anyway. A hollow carrier can never reach
+                # apply→rollback (the R12 live loop); a payload-carrying
+                # owning face heals the surface even when a sibling face
+                # is hollow.
+                payload_present = bool(payload_faces & owning_faces)
+                carrier_seen = bool(faces_seen & owning_faces)
+                carrier_hollow = carrier_seen and not payload_present
+                if carrier_seen:
                     entries, skipped = self._plan_surface_entries(resolved)
                 else:
                     entries, skipped = (), ()
+                if carrier_hollow and entries:
+                    # The refusal bites: stamped duplicates sit on a
+                    # surface whose only owning faces are hollow. One row
+                    # per surface: every hollow sighting named (face +
+                    # root), the refused duplicates listed, every
+                    # distinct owning-channel repair command named.
+                    hollow_seen = [s for s in sightings if s.face in owning_faces]
+                    named = "; ".join(f"'{s.face}' at {s.carrier.root}" for s in hollow_seen)
+                    commands = " / ".join(
+                        dict.fromkeys(owning_channel_command(s) for s in hollow_seen)
+                    )
+                    refused = ", ".join(entry.dest_name for entry in entries)
+                    hollow_carriers.append(
+                        f"{key}: hollow owning carrier(s) without a skills payload "
+                        f"({named}) — heal refuses this surface (stamped duplicates "
+                        f"refused: {refused}); repair first: {commands}"
+                    )
+                if not payload_present:
+                    entries = ()
                 surfaces[key] = HealSurfacePlan(
                     declared=key,
                     resolved=resolved,
                     owning_faces=owning_faces,
                     entries=entries,
                     skipped=skipped,
-                    carrier_present=carrier_present,
+                    carrier_present=payload_present,
+                    carrier_hollow=carrier_hollow,
                 )
         return HealPlan(
             matrix_schema_version=matrix.schema_version,
             surfaces=tuple(surfaces.values()),
             purges=self._plan_ttl_purges(),
             refusals=tuple(refusals),
+            hollow_carriers=tuple(hollow_carriers),
             out_of_scope=tuple(out_of_scope),
             kept_foreign=self._plan_kept_foreign(),
         )
@@ -846,9 +923,17 @@ class Healer:
     def _verify_presence(self, healed_surfaces: tuple[HealSurfacePlan, ...]) -> str:
         """Leg 3: the owning carriers still exist AND carry a skills payload.
 
-        We healed BECAUSE these carriers own the layer — a carrier whose
-        root carries no ``skills/`` payload would mean we treated a false
-        owner, so this leg is RED and rolls the batch back.
+        We healed BECAUSE these carriers own the layer — a carrier without
+        a ``skills/`` payload at its payload root would mean we treated a
+        false owner, so this leg is RED and rolls the batch back. The
+        probe follows the carrier's payload root
+        (:func:`.integration.carrier_skills_payload_dir`): the winning
+        version directory for a versioned zcode-cache layout, the carrier
+        root otherwise (R13 leg-3 fix — the parent of the version
+        directories never carries ``skills/`` itself). The plan's
+        duplicate predicate runs the same probe up front; this leg is the
+        TOCTOU net for a carrier whose payload vanished between plan and
+        verify.
         """
         faces: set[str] = set()
         for surface in healed_surfaces:
@@ -858,11 +943,7 @@ class Healer:
         owning = [s for s in discover_carriers(self.home) if s.face in faces]
         if not owning:
             return f"RED: no owning-face carrier detected after the heal (faces: {sorted(faces)})"
-        with_payload = [
-            s
-            for s in owning
-            if (s.carrier.root / "skills").is_dir() and any((s.carrier.root / "skills").iterdir())
-        ]
+        with_payload = [s for s in owning if _has_skills_payload(s)]
         if not with_payload:
             return (
                 "RED: owning carrier(s) detected but none carries a vesma-skills payload "

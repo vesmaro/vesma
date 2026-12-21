@@ -5667,6 +5667,57 @@ class TestZcodePluginCarrier:
         assert found.root == vesma
         assert found.version == "6.19.0"
 
+    def test_carrier_payload_root_is_the_winning_version_dir(self, zcode_env) -> None:
+        """R13 leg-3 fix pin: the payload root is the WINNING version
+        directory — the parent carries only version dirs, so a probe of
+        ``<parent>/skills`` (the R12 live loop) is structurally wrong."""
+        _mgr, home = zcode_env
+        vesma = self._install_zcode_carrier(home)  # 6.18.0 + 6.19.0
+        payload = vesma / "6.19.0" / "skills" / "vesma-recall" / "SKILL.md"
+        payload.parent.mkdir(parents=True)
+        payload.write_text("# payload\n", encoding="utf-8")
+        found = find_zcode_plugin_carrier(home)
+        assert found is not None
+        assert found.root == vesma, "display root stays the vesma cache dir"
+        assert found.payload == vesma / "6.19.0", "payload root = the winner version dir"
+
+    def test_carrier_flat_layout_keeps_payload_on_the_root(self, zcode_env) -> None:
+        """Flat layouts (manifest directly in the vesma dir) probe the root:
+        ``payload is None`` means «probe :attr:`PluginCarrier.root`»."""
+        _mgr, home = zcode_env
+        vesma = home / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+        vesma.mkdir(parents=True)
+        (vesma / ".zcode-plugin").mkdir()
+        (vesma / ".zcode-plugin" / "plugin.json").write_text(
+            json.dumps({"name": "vesma", "version": "7.0.0"}), encoding="utf-8"
+        )
+        found = find_zcode_plugin_carrier(home)
+        assert found is not None
+        assert found.payload is None, "flat layout: payload probes the root itself"
+
+    def test_carrier_hollow_cache_keeps_payload_on_the_root(self, zcode_env) -> None:
+        """A version-dir cache with NO readable manifests (hollow) also
+        probes the root — the hollow verdict then comes from the heal
+        plan's payload predicate, never from the detector."""
+        _mgr, home = zcode_env
+        self._install_zcode_carrier(home, versions=["6.23.5"], version_fields=False)
+        (
+            home
+            / ".zcode"
+            / "cli"
+            / "plugins"
+            / "cache"
+            / "agent-plugins"
+            / "vesma"
+            / "6.23.5"
+            / ".zcode-plugin"
+            / "plugin.json"
+        ).unlink(missing_ok=True)
+        found = find_zcode_plugin_carrier(home)
+        assert found is not None
+        assert found.version is None
+        assert found.payload is None
+
     def test_carrier_version_falls_back_to_directory_name(self, zcode_env) -> None:
         """A manifest without a version field falls back to its directory."""
         _mgr, home = zcode_env
