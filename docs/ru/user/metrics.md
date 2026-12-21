@@ -1,4 +1,4 @@
-<!-- vesma-integration: v6.23.5 -->
+<!-- vesma-integration: v6.23.6 -->
 # Метрики дашборда
 
 **🌐 Language / Язык:** [English](../../en/user/metrics.md) · Русский

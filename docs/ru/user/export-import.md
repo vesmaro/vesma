@@ -1,4 +1,4 @@
-<!-- vesma-integration: v6.23.5 -->
+<!-- vesma-integration: v6.23.6 -->
 # Экспорт и импорт
 
 **🌐 Language / Язык:** [English](../../en/user/export-import.md) · Русский

@@ -1,4 +1,4 @@
-<!-- vesma-integration: v6.23.5 -->
+<!-- vesma-integration: v6.23.6 -->
 # Федерация — пакетная синхронизация (Phase 0)
 
 **🌐 Language / Язык:** English · [Русский](./sync.md)

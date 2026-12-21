@@ -1,4 +1,4 @@
-<!-- vesma-integration: v6.23.5 -->
+<!-- vesma-integration: v6.23.6 -->
 # Integration Guide
 
 **🌐 Language / Язык:** English · [Русский](../../ru/user/integration-guide.md)
@@ -363,7 +363,7 @@ Checks:
 - All agent files present (flat `<name>.md`, frontmatter `name:`/`description:`/`tools:`).
 - Prompt mode file present with `mode:` and `tools:`.
 - Version stamp `<!-- vesma-integration: v<release> -->` in every file — the
-  stamp carries the release version of the deploying CLI (e.g. `v6.23.5`).
+  stamp carries the release version of the deploying CLI (e.g. `v6.23.6`).
 - No `ai-brain` references (except the "adapted from" comment in the prompt).
 
 Exit code `0` = all checks passed. Non-zero = missing or malformed files.
@@ -836,7 +836,7 @@ Every deployed file in the integration layer carries a version stamp, and the
 version in the stamp is the RELEASE version of the CLI that deployed it:
 
 ```html
-<!-- vesma-integration: v6.23.5 -->
+<!-- vesma-integration: v6.23.6 -->
 ```
 
 `vesma integration update` uses the stamp to find stale files — only files
