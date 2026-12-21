@@ -29,6 +29,7 @@ Real credentials never appear in this file.
 from __future__ import annotations
 
 import inspect
+import math
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -585,6 +586,103 @@ class TestDegradationContract:
             synonym_manager, project=PROJECT, session=SESSION, query="unobtanium"
         )
         assert hits  # FTS-only serving while the queue waits for the cycle
+
+
+# ── Convergence pins (SecE P2, PR #556 review) ────────────────────────────────
+
+
+class TestConvergence:
+    """The drain must CONVERGE on a row whose chunk count exceeds the
+    per-cycle budget. The pre-fix shape (requeue-to-HEAD + all-or-nothing
+    row freshness + restart-from-chunk-0) livelocked such a row: every
+    cycle re-purchased the same first-`budget` chunks and starved every
+    id behind it. The fix: per-chunk freshness (resume from the first
+    stale chunk — already-vectorized chunks are free) + requeue-to-TAIL
+    (round-robin, no head-of-line starvation)."""
+
+    def test_drain_converges_on_a_row_bigger_than_the_budget(self, tmp_path: Path) -> None:
+        """THE convergence pin (SecE P2): a row with chunks > budget is
+        fully vectorized within ceil(chunks / budget) drain cycles."""
+        mgr = MemoryManager(_settings(tmp_path, ledger_extra={"vector_chunk_budget_per_cycle": 2}))
+        try:
+            mgr._embedder = _SynonymEmbedder(SYNONYMS)
+            _flush_session(mgr, diffs=[_long_diffs(rows=1, paragraphs=12)[0]])
+            row = mgr.sqlite.ledger_rows(PROJECT, SESSION)[0]
+            chunks = ledger_chunks(row.content)
+            total = len(chunks)
+            assert total > 2  # the livelock precondition: chunks > budget
+            keys = [ledger_chunk_key(row.id, i) for i in range(total)]
+            converged_at: int | None = None
+            for cycle in range(1, total + 2):
+                mgr.drain_ledger_vector_queue()
+                metas = mgr.vectors.get_metadata(keys)
+                fresh = sum(
+                    1
+                    for key, chunk in zip(keys, chunks, strict=True)
+                    if (metas.get(key) or {}).get("content_hash") == chunk.content_hash
+                )
+                if fresh == total:
+                    converged_at = cycle
+                    break
+            assert converged_at is not None, "row never converged — livelock"
+            assert converged_at <= math.ceil(total / 2)  # the guarantee
+            # Convergence empties the queue: a further drain is a no-op.
+            final = mgr.drain_ledger_vector_queue()
+            assert final["enqueued"] == 0
+            assert final["chunks_embedded"] == 0
+        finally:
+            mgr.close()
+
+    def test_drain_resumes_from_the_first_stale_chunk(self, tmp_path: Path) -> None:
+        """Per-chunk freshness: the second cycle embeds ONLY the still-
+        stale chunks — already-vectorized chunks cost zero budget and
+        zero embedder calls (the restart-from-chunk-0 signature is
+        embedder.calls == 2*prev after two cycles; the resumed shape is
+        a strict 1x accumulation)."""
+        mgr = MemoryManager(_settings(tmp_path, ledger_extra={"vector_chunk_budget_per_cycle": 2}))
+        try:
+            embedder = _SynonymEmbedder(SYNONYMS)
+            mgr._embedder = embedder
+            _flush_session(mgr, diffs=[_long_diffs(rows=1, paragraphs=6)[0]])
+            row = mgr.sqlite.ledger_rows(PROJECT, SESSION)[0]
+            total = len(ledger_chunks(row.content))
+            assert total >= 4  # the resume arithmetic needs > 2*budget... > one cycle
+            first = mgr.drain_ledger_vector_queue()
+            assert first["chunks_embedded"] == 2
+            assert first["rows_partial"] == 1
+            calls_after_first = embedder.embed_calls
+            assert calls_after_first == 2
+            second = mgr.drain_ledger_vector_queue()
+            assert second["chunks_embedded"] == 2
+            # THE resume proof: exactly `budget` NEW embedder calls, not a
+            # re-embed of the first two chunks (which would make it 4).
+            assert embedder.embed_calls == calls_after_first + 2
+            if total > 4:
+                assert second["rows_partial"] == 1  # stale chunks remain
+            else:
+                assert second["rows_embedded"] == 1  # completed at the budget edge
+        finally:
+            mgr.close()
+
+    def test_requeue_goes_to_the_tail_not_the_head(self, tmp_path: Path) -> None:
+        """Anti head-of-line (SecE P2): a partial row re-queues at the
+        TAIL — the next pending id is served before the giant row
+        returns (round-robin, no starvation)."""
+        mgr = MemoryManager(_settings(tmp_path, ledger_extra={"vector_chunk_budget_per_cycle": 1}))
+        try:
+            mgr._embedder = _SynonymEmbedder(SYNONYMS)
+            _flush_session(mgr, diffs=_long_diffs(rows=2, paragraphs=4))
+            ids = mgr.sqlite.ledger_row_ids(PROJECT, SESSION)
+            assert len(ids) == 2
+            first_row, second_row = ids  # flush order
+            mgr.drain_ledger_vector_queue()  # budget 1: row1 → partial → requeue
+            queue_order = list(mgr._ledger_vector_queue)
+            assert queue_order == [second_row, first_row], (
+                "the partial row must re-queue at the TAIL "
+                "(round-robin), not starve the queue from the HEAD"
+            )
+        finally:
+            mgr.close()
 
 
 # ── Convention pins ───────────────────────────────────────────────────────────

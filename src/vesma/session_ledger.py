@@ -1086,19 +1086,25 @@ def vectorize_ledger_rows(
 
     The shared primitive of BOTH R14.2 surfaces — the async queue drain
     (fresh flushes) and the heal backstop (stale/missing vectors): per
-    row the chunks are recomputed deterministically, rows whose chunk
-    vectors already match the current embed inputs AND the current
-    embedder fingerprint are SKIPPED (the content-hash dedup — an
-    unchanged row never re-embeds), otherwise every chunk is embedded
-    (one embedder call per chunk) and upserted under its chunk key.
+    row the chunks are recomputed deterministically and the freshness
+    check runs PER CHUNK — a chunk whose stored vector already matches
+    its current embed input AND the current embedder fingerprint is
+    SKIPPED WITHOUT consuming budget (the content-hash dedup), and the
+    embed pass resumes from the FIRST STALE chunk. This is the
+    convergence guarantee (SecE P2 fix, PR #556 review): a row with more
+    chunks than the per-cycle budget accumulates progress across cycles
+    instead of restarting from chunk 0 every pass — a row of N chunks
+    completes in ceil(N / budget) cycles, never livelocks, and already
+    embedded chunks are never re-purchased.
 
     Budget semantics mirror ``heal_stale_embeddings``: ``chunk_budget``
     is an ATTEMPT budget — every embed call consumes one unit (success
     or failure), so a dead embedder cannot walk the queue inside one
     pass; ``LEDGER_EMBED_CONSECUTIVE_FAILURE_CUTOFF`` consecutive
-    failures stop the pass early with one warning. A row whose embedding
-    failed mid-way stays stale (freshness is all-or-nothing per row) and
-    is re-attempted by the next pass — idempotent by construction.
+    failures stop the pass early with one warning. A row left with stale
+    chunks by budget exhaustion is reported via ``rows_partial`` (the
+    queue drain re-queues it); a row whose embed FAILED is not (the heal
+    backstop retries it) — idempotent by construction either way.
 
     Returns counters only (never content).
     """
@@ -1107,6 +1113,7 @@ def vectorize_ledger_rows(
     checked = 0
     fresh_rows = 0
     embedded_rows = 0
+    partial_rows = 0
     embedded_chunks = 0
     failed_chunks = 0
     consecutive_failures = 0
@@ -1123,20 +1130,30 @@ def vectorize_ledger_rows(
         checked += 1
         keys = [ledger_chunk_key(row.id, chunk.index) for chunk in chunks]
         metas = mgr.vectors.get_metadata(keys)
-        if len(metas) == len(keys) and all(
-            (metas.get(key) or {}).get("content_hash") == chunk.content_hash
-            and (metas.get(key) or {}).get("model_fingerprint") == fingerprint
-            for key, chunk in zip(keys, chunks, strict=True)
-        ):
-            # The content-hash dedup: this row's chunks are already
-            # vectorized from the exact same embed inputs and the same
-            # embedder vintage — a re-embed would be pure waste.
+        # Per-chunk freshness (SecE P2): only the STALE chunks consume
+        # budget — a chunk already vectorized from the exact same embed
+        # input and embedder vintage is skipped for free. The row-level
+        # all-or-nothing shortcut is gone: with it, a row whose chunk
+        # count exceeded the per-cycle budget could never converge (each
+        # pass re-embedded chunk 0 first and starved the tail).
+        stale: list[tuple[LedgerChunk, str]] = []
+        for chunk, key in zip(chunks, keys, strict=True):
+            meta = metas.get(key) or {}
+            if (
+                meta.get("content_hash") == chunk.content_hash
+                and meta.get("model_fingerprint") == fingerprint
+            ):
+                continue
+            stale.append((chunk, key))
+        if not stale:
             fresh_rows += 1
             continue
         row_ok = True
-        for chunk, key in zip(chunks, keys, strict=True):
+        budget_exhausted_midrow = False
+        for chunk, key in stale:
             if budget_left <= 0:
-                row_ok = False  # unfinished row: stays stale for the next pass
+                row_ok = False  # unfinished row: stale chunks remain
+                budget_exhausted_midrow = True
                 break
             budget_left -= 1  # every ATTEMPT consumes budget (heal semantics)
             try:
@@ -1154,9 +1171,15 @@ def vectorize_ledger_rows(
                     chunk.index,
                     exc,
                 )
-                break  # the whole row re-embeds next pass (freshness all-or-nothing)
+                break  # the row is retried by the next pass (per-chunk resume)
         if row_ok:
             embedded_rows += 1
+        elif budget_exhausted_midrow:
+            # Budget exhausted with stale chunks left — the row is
+            # PARTIAL, not failed: the queue drain re-queues it and the
+            # next pass resumes from the first stale chunk (the
+            # convergence guarantee).
+            partial_rows += 1
         if consecutive_failures >= LEDGER_EMBED_CONSECUTIVE_FAILURE_CUTOFF:
             logger.warning(
                 "session_ledger: %d consecutive chunk-embed failures — embedder %r "
@@ -1174,6 +1197,7 @@ def vectorize_ledger_rows(
         "rows_checked": checked,
         "rows_fresh": fresh_rows,
         "rows_embedded": embedded_rows,
+        "rows_partial": partial_rows,
         "chunks_embedded": embedded_chunks,
         "chunks_failed": failed_chunks,
         "budget_left": budget_left,

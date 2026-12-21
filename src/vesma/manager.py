@@ -4106,6 +4106,13 @@ class MemoryManager:
             q_emb,
             limit=AUTO_DEDUPE_CANDIDATE_POOL,
             project=memory.project or None,
+            # VESMA-R14.2 (SecE P3, PR #556 review) — routing exclusion
+            # point 2 parity: this is a KNOWLEDGE-route selector (the
+            # add-time near-duplicate source for graph-edge minting), so
+            # ledger chunk vectors must drop PRE-top-k exactly like on
+            # every other vector-leg call — session material never
+            # becomes a dedupe target nor a graph-edge fuel.
+            exclude_surfaces=frozenset({SOURCE_SESSION_LEDGER}),
         )
         resolved: list[SearchResult] = []
         for mid, cosine in vector_pairs:
@@ -7987,13 +7994,19 @@ class MemoryManager:
         each to its ledger row and vectorizes them ONE ROW AT A TIME
         within ``session_ledger.vector_chunk_budget_per_cycle`` embed
         attempts — a bounded drain keeps the ≤120 s FTS-only degradation
-        contract while a big flush drains over a few cycles. A row the
-        budget could NOT complete (or never reached) is put back at the
-        HEAD of the queue — the queue keeps representing real pending
-        work; only a row whose embedding FAILED is left to the heal
-        backstop (the consecutive-failure guard lives there). Rows purged
-        between flush and drain are skipped silently (the purge already
-        removed their vectors). Returns counters only (no content).
+        contract while a big flush drains over a few cycles. The vector
+        primitive resumes each row from its FIRST STALE chunk (per-chunk
+        freshness), so progress accumulates across cycles and a row with
+        more chunks than the budget CONVERGES in ceil(chunks/budget)
+        cycles instead of livelocking (SecE P2 fix, PR #556 review). A
+        row the budget left PARTIAL (stale chunks remain, no embed
+        failure) is re-queued at the TAIL of the queue — no head-of-line
+        starvation: the other pending ids keep being served while the
+        giant row accumulates its chunks cycle by cycle. Only a row
+        whose embedding FAILED is left to the heal backstop (the
+        consecutive-failure guard lives there). Rows purged between
+        flush and drain are skipped silently (the purge already removed
+        their vectors). Returns counters only (no content).
         """
         cfg = self.settings.session_ledger
         counters: dict[str, Any] = {
@@ -8002,6 +8015,7 @@ class MemoryManager:
             "rows_checked": 0,
             "rows_fresh": 0,
             "rows_embedded": 0,
+            "rows_partial": 0,
             "chunks_embedded": 0,
             "chunks_failed": 0,
             "budget_left": 0,
@@ -8025,17 +8039,17 @@ class MemoryManager:
             for key, value in result.items():
                 if key != "budget_left":
                     counters[key] += value
-            if (
-                budget_left <= 0
-                and result["rows_checked"] > 0
-                and result["rows_fresh"] == 0
-                and result["rows_embedded"] == 0
-                and result["chunks_failed"] == 0
-            ):
-                # Budget exhausted on THIS row (mid-row or before it) —
-                # the row is still pending: back to the queue head.
+            if result["rows_partial"] > 0 and result["chunks_failed"] == 0:
+                # Budget exhausted on THIS row with stale chunks left and
+                # no embed failure — the row is still pending, but it
+                # goes to the TAIL (SecE P2: re-queue-to-HEAD plus
+                # restart-from-chunk-0 used to livelock a row whose
+                # chunk count exceeded the budget and starve every id
+                # behind it). The other pending ids are served first;
+                # the partial row returns next cycle and resumes from
+                # its first stale chunk.
                 with self._ledger_vector_lock:
-                    self._ledger_vector_queue.appendleft(memory_id)
+                    self._ledger_vector_queue.append(memory_id)
                 counters["requeued"] += 1
                 break
         counters["budget_left"] = budget_left
@@ -8075,6 +8089,7 @@ class MemoryManager:
             "rows_checked": 0,
             "rows_fresh": 0,
             "rows_embedded": 0,
+            "rows_partial": 0,
             "chunks_embedded": 0,
             "chunks_failed": 0,
             "budget_left": 0,
