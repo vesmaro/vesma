@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from vesma.danger_detectors import detect
 from vesma.models import MemoryStatus, PipelineState, PublishResult
+from vesma.session_ledger import is_session_ledger_row
 
 if TYPE_CHECKING:
     from vesma.manager import MemoryManager
@@ -59,6 +60,27 @@ def publish_memory(
         )
 
     previous = memory.status.value
+
+    # ── VESMA-R14.1 — routing pin 5: promotion ban. A ledger row can ──
+    # ── NEVER be advanced to any context-admissible state by the      ──
+    # ── pipeline (the fifth pin of the contract §2 REQUIRED           ──
+    # ── invariant: raw → cached/knowledge sector is impossible; the   ──
+    # ── ONLY door out of raw is consolidation, R14.4). The claim-path
+    # ── exclusions (cluster/run_pipeline) make this unreachable in
+    # ── normal operation; the refusal is the loud second wall for a
+    # ── direct publish call (fail-loud, never a silent skip).
+    if is_session_ledger_row(memory):
+        logger.error(
+            "publish: %s is a session-ledger row — promotion REFUSED "
+            "(raw is terminal for ledger rows; the only door is consolidation, "
+            "VESMA-R14.1 contract pin 5)",
+            memory_id[:8],
+        )
+        return PublishResult(
+            memory_id=memory_id,
+            published=False,
+            previous_status=previous,
+        )
 
     if memory.status != MemoryStatus.PROCESSED and not skip_quality_check:
         logger.warning(

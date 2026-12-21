@@ -154,6 +154,18 @@ B0_TYPE_BOOST_FACTOR: Final[float] = 10.0
 AWARENESS_CURSOR_PREFIX: Final[str] = "awr:"
 
 
+#: VESMA-R14.1 — the Session Context Ledger's assemble lane value
+#: (archcom 2026-12-21, verdict edea66ac). NOT a pinned lane and NOT in
+#: the ADR-0025 ``Lane`` enum on purpose: the session-lane is the named
+#: ADR-0018 exception route (identity-gated raw serving, strict
+#: ``(project, session)``), it always renders in the deterministic TAIL
+#: (``lane_sort_key`` maps unregistered values there — the S3 per-turn
+#: discipline; a per-turn block inside the pinned prefix would destroy
+#: the byte-stable H2 surface), and its budget is a hard sub-share of
+#: the caller budget (≤20%, ≤6 blocks) enforced in the budget stage.
+SESSION_LANE_VALUE: Final[str] = "session"
+
+
 def lane_sort_key(lane: str) -> tuple[int, str]:
     """Deterministic budget-stage sort key for one lane value.
 

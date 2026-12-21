@@ -107,3 +107,29 @@ def _append_jsonl(path: Path, entry: dict[str, Any]) -> None:
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, default=str, ensure_ascii=False) + "\n")
     harden_file(path)
+
+
+#: Relative path of the Session Context Ledger audit log under the user's
+#: home directory (VESMA-R14.1, SecE audit condition: flush / serve /
+#: purge / verify events — counters and identity slugs only, NEVER
+#: content).
+LEDGER_AUDIT_FILENAME: str = ".vesma/logs/ledger-audit.jsonl"
+
+
+def ledger_audit_path() -> Path:
+    """Return the absolute path of the ledger audit log."""
+    return Path.home() / LEDGER_AUDIT_FILENAME
+
+
+def log_ledger_audit(entry: dict[str, Any]) -> None:
+    """Append a Session Context Ledger audit entry to ``ledger-audit.jsonl``.
+
+    R14.1 (archcom contract §2, SecE condition 5): every flush / purge /
+    verify / serve event journals counters only — ``rows``, ``bytes``,
+    ``redactions``, ``deduplicated``, identity slugs (``project``,
+    ``session``). Raw content, secrets, and PII values must NEVER enter
+    this log (the same discipline as the sync/scanner audit logs); the
+    ledger's own payload is additionally at-rest redacted before it ever
+    reaches storage, and nothing of it is echoed here.
+    """
+    _append_jsonl(ledger_audit_path(), entry)

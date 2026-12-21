@@ -135,6 +135,7 @@ from vesma.lanes import (
     B0_TYPE_BOOST_FACTOR,
     PRE_LLM_LANE_VALUES,
     PRE_LLM_PINNED_LANES,
+    SESSION_LANE_VALUE,
     Lane,
     assert_foreign_lanes_tail_only,
     governance_lanes_recall,
@@ -143,6 +144,11 @@ from vesma.lanes import (
 )
 from vesma.lens import Lens, lens_active, lens_admits, resolve_lens
 from vesma.models import TASK_SLUG_RE, Memory
+from vesma.session_ledger import (
+    SOURCE_SESSION_LEDGER,
+    log_lane_serve,
+    session_lane_recall,
+)
 
 if TYPE_CHECKING:
     from vesma.manager import MemoryManager
@@ -255,6 +261,39 @@ def build_provenance(memory: Memory, retrieved_iso: str, *, project: str | None 
     segments.append(f"v={memory.marker_version}")
     segments.append(f"retrieved={retrieved_iso}")
     return " ".join(segments) + "]"
+
+
+def build_session_ledger_provenance(memory: Memory, retrieved_iso: str, *, project: str) -> str:
+    """Build the session-lane block's provenance line (VESMA-R14.1).
+
+    The named ADR-0018 exception shape (archcom 2026-12-21, verdict
+    edea66ac — SecE condition on the raw-serving lane):
+    ``[mnemos:<id> project=<slug> status=raw origin=session-ledger
+    seq=<n> role=<role> v=<n> retrieved=<iso>]``. ``status=raw`` is
+    HONEST — the lane serves raw rows by the ratified exception;
+    ``origin=session-ledger`` names the ROUTE (not the ``MemorySource``
+    column, which stays ``mcp`` — the flush arrives over the API surface
+    like every other call); ``seq``/``role`` render the minted ledger
+    envelope so the model sees the chronological position and can fetch
+    the chain by id. ``retrieved=`` keeps the manager's session-stable
+    stamp (byte-stable block prefix, same #282 discipline). This lives
+    in ``assemble.py`` because the bracket provenance marker has a
+    SINGLE construction site (pinned by
+    tests/test_pipeline_state.py::test_single_construction_site); the
+    ledger module mints the data, this module renders it. Anti-TOCTOU
+    like ``build_provenance``: built from the SAME snapshot the block
+    was cut from — never a re-read.
+    """
+    envelope = memory.metadata.get("ledger")
+    envelope_dict = envelope if isinstance(envelope, dict) else {}
+    seq = envelope_dict.get("seq", 0)
+    role = envelope_dict.get("role", "diff")
+    project_slug = memory.project or project or ""
+    return (
+        f"[mnemos:{memory.id} project={project_slug} status={memory.status.value} "
+        f"origin={SOURCE_SESSION_LEDGER} seq={seq} role={role} "
+        f"v={memory.marker_version} retrieved={retrieved_iso}]"
+    )
 
 
 # ── Validation ─────────────────────────────────────────────────────────────────
@@ -731,6 +770,8 @@ def _budget_stage(
     project: str,
     retrieved_iso: str,
     lanes_enabled: bool = False,
+    session_lane_budget_tokens: int | None = None,
+    session_lane_max_blocks: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     """Greedy rank-ordered inclusion of whole provenance-wrapped blocks.
 
@@ -746,6 +787,18 @@ def _budget_stage(
     lands inside the pinned prefix. With lanes off there is NO sort
     (recall order stands, exactly as pre-E1) and blocks carry no
     ``lane`` key — the flag-off output stays byte-identical.
+
+    VESMA-R14.1 session-lane budget (contract §3 reading): the lane's
+    blocks (``SESSION_LANE_VALUE`` — always in the deterministic tail)
+    are bounded by a HARD SUB-SHARE of the caller budget
+    (``session_lane_budget_tokens`` = the configured share of the
+    budget) and ``session_lane_max_blocks`` whole blocks — a lane block
+    that no longer fits its share (or the block cap) is SKIPPED whole
+    (the no-mid-block-truncation rule), counted for the lane stats. The
+    share bounds ONLY the lane: it can never crowd the pinned lanes
+    out of their own budget (the lane spends from its own allowance
+    first, then from whatever main budget remains — the greedy order
+    puts the tail after the pinned prefix anyway).
     """
     if lanes_enabled:
         candidates.sort(key=lambda c: (*lane_sort_key(c.lane), -c.score))
@@ -761,16 +814,38 @@ def _budget_stage(
     # number leaves in ``stats`` for the hooks/MCP BOUNDARY to record
     # (the M10 write rule — no sidecar write inside the pipeline).
     candidates_tokens = 0
+    # VESMA-R14.1 session-lane bookkeeping (zero-cost when the lane is
+    # absent: the counters only move for SESSION_LANE_VALUE candidates).
+    session_lane_seen = any(c.lane == SESSION_LANE_VALUE for c in candidates)
+    session_lane_tokens_used = 0
+    session_lane_included = 0
+    session_lane_skipped_budget = 0
+    session_lane_skipped_blocks = 0
 
     for cand in candidates:
         mem = cand.memory
-        provenance = build_provenance(mem, retrieved_iso, project=project)
+        if cand.lane == SESSION_LANE_VALUE:
+            provenance = build_session_ledger_provenance(mem, retrieved_iso, project=project)
+        else:
+            provenance = build_provenance(mem, retrieved_iso, project=project)
         block_text = f"{provenance}\n{cand.content}"
         tokens = estimate_tokens(block_text)
         candidates_tokens += tokens
+        if cand.lane == SESSION_LANE_VALUE and session_lane_budget_tokens is not None:
+            if session_lane_max_blocks is not None and session_lane_included >= (
+                session_lane_max_blocks
+            ):
+                session_lane_skipped_blocks += 1
+                continue
+            if session_lane_tokens_used + tokens > session_lane_budget_tokens:
+                session_lane_skipped_budget += 1
+                continue
         if tokens > remaining:
             skipped += 1
             continue
+        if cand.lane == SESSION_LANE_VALUE:
+            session_lane_tokens_used += tokens
+            session_lane_included += 1
         remaining -= tokens
         block: dict[str, Any] = {
             "memory_id": mem.id,
@@ -795,16 +870,19 @@ def _budget_stage(
             # wrapper format is unchanged (it names the outer memory).
             "ccr_hashes": list(cand.ccr_hashes),
         }
-        if lanes_enabled:
+        if lanes_enabled or cand.lane == SESSION_LANE_VALUE:
             # ADR-0025 E1 — additive lane field; OMITTED entirely when
             # lanes are off so the flag-off block shape is unchanged.
+            # VESMA-R14.1: session-lane blocks ALWAYS carry the field
+            # (they exist only on the session_ledger-enabled path, and
+            # the serve telemetry + provenance envelope key on it).
             block["lane"] = cand.lane
         if cand.redactions:
             block["redacted_patterns"] = cand.redacted_patterns
         included.append(block)
         texts.append(block_text)
 
-    stats = {
+    stats: dict[str, Any] = {
         "budget": budget,
         "estimated_tokens": budget - remaining,
         "blocks_included": len(included),
@@ -813,6 +891,18 @@ def _budget_stage(
         # hooks/MCP boundary (manager.record_assemble_vitals), never here.
         "candidates_tokens": candidates_tokens,
     }
+    if session_lane_seen:
+        # VESMA-R14.1 — additive ONLY when the session-lane actually had
+        # candidates this assembly (knob-off / no-ledger sessions keep
+        # the stats shape byte-identical — the pinned zero-delta rule).
+        stats["session_lane_budget"] = {
+            "budget_tokens": session_lane_budget_tokens,
+            "max_blocks": session_lane_max_blocks,
+            "included": session_lane_included,
+            "skipped_budget": session_lane_skipped_budget,
+            "skipped_blocks": session_lane_skipped_blocks,
+            "tokens_used": session_lane_tokens_used,
+        }
     return included, texts, stats
 
 
@@ -1014,6 +1104,44 @@ def assemble_context(
         task=task,
         lens=resolved_lens,
     )
+    # ── VESMA-R14.1 session-lane (named ADR-0018 exception; archcom ──────
+    # ── 2026-12-21 verdict edea66ac, SecE conditions 1/3/4). Runs as a ──
+    # ── recall SUB-STAGE like the governance lanes: the candidates join
+    # ── the SAME pipeline (ccr → filter → scan → align → budget), so
+    # ── stage-4 issuance scan stays MANDATORY and fail-closed for raw
+    # ── ledger material too. Identity gate STRICT (project, session) —
+    # ── inside session_lane_recall; the lane value is unregistered in
+    # ── the pinned order, so its blocks render ONLY in the
+    # ── deterministic tail (S3 discipline). Knob-off / no-rows /
+    # ── query-less paths add ZERO candidates and ZERO stats keys — the
+    # ── output is byte-identical to the ledger-absent pipeline (pinned).
+    session_lane_stats: dict[str, Any] | None = None
+    if mgr.settings.session_ledger.enabled:
+        lane_hits, lane_meta = session_lane_recall(
+            mgr, project=project, session=session, query=recall_stats["query"]
+        )
+        lane_fallbacks = [0]
+        lane_type_filtered = 0
+        for memory, score in lane_hits:
+            ct = _content_type_of(memory, fallbacks=lane_fallbacks)
+            if content_type is not None and ct != content_type:
+                lane_type_filtered += 1
+                continue
+            candidates.append(
+                _Candidate(
+                    memory=memory,
+                    score=score,
+                    search_type="session_lane",
+                    content_type=ct,
+                    content=memory.effective_content(),
+                    lane=SESSION_LANE_VALUE,
+                )
+            )
+        if lane_meta["candidates"] > 0:
+            session_lane_stats = {
+                **lane_meta,
+                "content_type_filtered": lane_type_filtered,
+            }
     ccr_stats = _ccr_stage(
         mgr,
         candidates,
@@ -1026,13 +1154,40 @@ def assemble_context(
     filter_stats = _filter_stage(candidates)
     scan_stats = _scan_stage(mgr, candidates)
     align_stats = _align_stage(mgr, candidates)
+    lane_budget_tokens: int | None = None
+    lane_max_blocks: int | None = None
+    if session_lane_stats is not None:
+        lane_budget_tokens = int(budget * mgr.settings.session_ledger.lane_budget_share)
+        lane_max_blocks = mgr.settings.session_ledger.lane_max_blocks
     blocks, texts, budget_stats = _budget_stage(
         candidates,
         budget=budget,
         project=project,
         retrieved_iso=retrieved_iso,
         lanes_enabled=lanes_enabled,
+        session_lane_budget_tokens=lane_budget_tokens,
+        session_lane_max_blocks=lane_max_blocks,
     )
+    if session_lane_stats is not None:
+        lane_budget_bookkeeping = budget_stats.pop("session_lane_budget", None)
+        if lane_budget_bookkeeping is not None:
+            session_lane_stats.update(lane_budget_bookkeeping)
+        served_blocks = int(session_lane_stats.get("included", 0))
+        served_tokens = int(session_lane_stats.get("tokens_used", 0))
+        served_redactions = sum(
+            int(b.get("redactions", 0))
+            for b in blocks
+            if isinstance(b, dict) and b.get("lane") == SESSION_LANE_VALUE
+        )
+        session_lane_stats["redactions"] = served_redactions
+        log_lane_serve(
+            mgr,
+            project=project,
+            session=session,
+            blocks=served_blocks,
+            tokens=served_tokens,
+            redactions=served_redactions,
+        )
 
     result: dict[str, Any] = {
         "session": session,
@@ -1053,6 +1208,11 @@ def assemble_context(
             "budget": budget_stats,
         },
     }
+    if session_lane_stats is not None:
+        # VESMA-R14.1 — additive stats key ONLY when the session-lane
+        # had candidates this assembly (knob-off / no-ledger sessions
+        # keep the whole result shape byte-identical — pinned).
+        result["stats"]["session_lane"] = session_lane_stats
     # ADR-0032 §6/§8 — the PG-1 repo-map section: rides OUTSIDE the
     # budget blocks in its OWN hard sub-budget (the ADR-0030 §B.3
     # reserved-quota pattern): blocks/tokens.estimated stay byte-

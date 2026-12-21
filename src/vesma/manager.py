@@ -91,6 +91,7 @@ from vesma.models import (
     CHECKPOINT_SECTION_TITLES,
     CHECKPOINT_STAMP_KEYS,
     CONTEXT_ADMISSIBLE_STATUSES,
+    LEDGER_STAMP_KEYS,
     NO_FEDERATE_TAG,
     PIPELINE_RETRY_METADATA_KEYS,
     TASK_SLUG_RE,
@@ -108,6 +109,7 @@ from vesma.models import (
     is_context_admissible,
     is_quarantined,
     render_retraction,
+    strip_ledger_stamps,
     strip_pipeline_retry_keys,
 )
 from vesma.pipeline import (
@@ -117,6 +119,13 @@ from vesma.pipeline import (
     SynthesisResult,
 )
 from vesma.policy.engine import PolicyAction
+from vesma.session_ledger import (
+    SOURCE_SESSION_LEDGER,
+    is_session_ledger_row,
+    ledger_flush,
+    ledger_purge,
+    ledger_verify,
+)
 from vesma.storage.sqlite_store import (
     EDGE_STATS_KINDS,
     FTS_SNIPPET_ELLIPSIS,
@@ -254,7 +263,15 @@ _NOT_BUILT: Final[_SeamNotBuilt] = _SeamNotBuilt()
 # client-supplied copies (below, via ``models.strip_pipeline_retry_keys``)
 # — a client must not mint retry state on a row that never had it
 # (CWE-346 spoofed source, same class as the forged checkpoint stamps).
-INTERNAL_METADATA_KEYS: frozenset[str] = PIPELINE_RETRY_METADATA_KEYS | CHECKPOINT_STAMP_KEYS
+# VESMA-R14.1: the ledger envelope (``LEDGER_STAMP_KEYS``) joins the same
+# class (SecE condition 2) — its single writer is the ledger flush
+# (``vesma.session_ledger.ledger_flush``, behind ``trusted_ledger_stamps``);
+# the update merge-back restores the row's own minted envelope so an
+# external metadata replacement can neither forge nor drop the
+# load-bearing exclusion/identity stamp.
+INTERNAL_METADATA_KEYS: frozenset[str] = (
+    PIPELINE_RETRY_METADATA_KEYS | CHECKPOINT_STAMP_KEYS | LEDGER_STAMP_KEYS
+)
 
 # Cascade review SEC P2-2 (TL ruling: engine returns to ratified canon §2).
 # ADR-0003 obligation 3 was read over-broad in W2-S1: canon §2 defines
@@ -1255,12 +1272,25 @@ class MemoryManager:
           is unchanged, but the old-geometry vector no longer matches
           the space the queries are embedded into.
         """
-        return {
+        # VESMA-R14.1 — routing exclusion point 2 (vector-leg marker):
+        # ledger rows stamp ``surface=session-ledger`` so the store-level
+        # filter (``VectorStore.search(exclude_surfaces=...)``) can drop
+        # them pre-top-k. R14.1 rows stay raw and are never embedded in
+        # normal operation, so the marker is the backstop that keeps a
+        # future embed path (or a manual upsert) from leaking session
+        # material into the semantic leg (contract §2 REQUIRED
+        # invariant, SecE condition 3). Non-ledger metadata is UNCHANGED
+        # (the key is absent — existing vector metadata shapes stay
+        # byte-identical).
+        vector_metadata: dict[str, Any] = {
             "project": memory.project,
             "agent": memory.agent,
             "content_hash": self._embed_content_hash(self._embedding_text(memory)),
             "model_fingerprint": self._embedder_fingerprint(),
         }
+        if is_session_ledger_row(memory):
+            vector_metadata["surface"] = "session-ledger"
+        return vector_metadata
 
     def upsert_embedding(self, memory: Memory) -> None:
         """Embed ``memory`` and upsert it — the SINGLE embedding write point.
@@ -1517,6 +1547,7 @@ class MemoryManager:
         agent: str = "",
         trusted_rewrite_provenance: bool = False,
         trusted_checkpoint_stamps: bool = False,
+        trusted_ledger_stamps: bool = False,
         mint_relates_to: bool = True,
     ) -> Memory:
         """Create a new memory entry.
@@ -1672,6 +1703,25 @@ class MemoryManager:
                 retry_forged,
             )
             data.metadata = cleaned_metadata
+
+        # ── VESMA-R14.1 (SecE condition 2): the ledger envelope is ──────
+        # ── server-minted — its single writer is the ledger flush       ──
+        # ── (``session_ledger.ledger_flush``, the only caller passing   ──
+        # ── ``trusted_ledger_stamps=True``). A forged ``metadata.ledger``
+        # ── on a generic create must never persist: the envelope is the
+        # ── load-bearing marker of the routing-exclusion contract (a
+        # ── forged one would fabricate session-lane admissibility for
+        # ── arbitrary content or silently hide a row from every
+        # ── knowledge leg) — the same #251 strip class, CWE-346.
+        if not trusted_ledger_stamps:
+            cleaned_metadata, ledger_forged = strip_ledger_stamps(data.metadata)
+            if ledger_forged:
+                logger.warning(
+                    "generic create: stripped client-supplied ledger stamps "
+                    "(server-minted only, VESMA-R14.1 SecE condition 2): keys=%s",
+                    ledger_forged,
+                )
+                data.metadata = cleaned_metadata
 
         # ── Layer 1: write-path secrets scanner ───────────────────────────
         # Run before Memory construction so the tag is part of the persisted
@@ -1872,6 +1922,22 @@ class MemoryManager:
         if not memory:
             return None
 
+        # ── VESMA-R14.1: ledger rows are IMMUTABLE through the generic ──
+        # ── update surface. Their content is at-rest-redacted and       ──
+        # ── hash-pinned (the envelope's ``content_hash`` + the byte-    ──
+        # ── verify receipt); a content edit here would silently break  ──
+        # ── the zero-loss contract (``ledger verify`` would flag it    ──
+        # ── only after the fact). Access to ledger material is BY ID /
+        # ── session-lane / ``vesma ledger`` CLI only — mutability is   ──
+        # ── reserved to the ledger's own lifecycle (consolidation,
+        # ── R14.4). Metadata edits (title/tags/metadata) stay possible
+        # ── but the minted envelope is stripped + merged back below.
+        if data.content is not None and is_session_ledger_row(memory):
+            raise ValueError(
+                "session-ledger rows are immutable via the generic update surface "
+                "(content is hash-pinned; use the ledger lifecycle surfaces)"
+            )
+
         previous_status = memory.status
         previous_metadata: dict[str, Any] = dict(memory.metadata)
         update_kwargs: dict[str, Any] = {}
@@ -1975,6 +2041,22 @@ class MemoryManager:
                     "(server-minted only, vesma #432): id=%s keys=%s",
                     memory_id[:8],
                     retry_forged,
+                )
+                memory.metadata = cleaned_metadata
+            # VESMA-R14.1 (SecE condition 2): the ledger envelope joins the
+            # strip class on the update path too — a client metadata
+            # replacement can neither FORGE an envelope onto a plain row
+            # nor DROP the minted one from a ledger row (the merge-back
+            # below restores it from the row's own previous metadata; the
+            # flush is its single writer). The content-change guard above
+            # keeps the hash-pinned payload intact.
+            cleaned_metadata, ledger_forged = strip_ledger_stamps(memory.metadata)
+            if ledger_forged:
+                logger.warning(
+                    "update: stripped client-supplied ledger stamps "
+                    "(server-minted only, VESMA-R14.1 SecE condition 2): id=%s keys=%s",
+                    memory_id[:8],
+                    ledger_forged,
                 )
                 memory.metadata = cleaned_metadata
             internal = {
@@ -3263,6 +3345,19 @@ class MemoryManager:
         # ``get`` by id stays the documented residual until B2.
         fts_pairs = [(m, s) for m, s in fts_pairs if not is_quarantined(m)]
 
+        # VESMA-R14.1 — the knowledge-leg routing exclusion (contract §2,
+        # REQUIRED invariant point 3, incl. the ``include_raw`` widening):
+        # ledger rows are server-only session material — they surface
+        # through the identity-gated session-lane (assemble), by id, or
+        # the ``vesma ledger`` CLI, NEVER through the general recall. The
+        # predicate consults the server-minted ``metadata.ledger``
+        # envelope, so a client-planted ``source`` copy alone cannot sneak
+        # content back INTO the ledger routes either (it can only route a
+        # row out — a self-restriction). Quarantine-class absoluteness
+        # applies here too: no status mode (explicit ``status=`` included)
+        # re-admits a ledger row to the knowledge legs.
+        fts_pairs = [pair for pair in fts_pairs if not is_session_ledger_row(pair[0])]
+
         # ADR-0019 §4 — "refined only" query flag: keep exclusively
         # refined projections on the FTS leg (applied after the status
         # gates; NULL/legacy pipeline_state never matches).
@@ -3286,6 +3381,12 @@ class MemoryManager:
                 q_emb,
                 limit=limit * VECTOR_LEG_OVERFETCH_FACTOR,
                 project=project,
+                # VESMA-R14.1 — routing exclusion point 2 (store-level):
+                # ledger vectors (marker ``surface=session-ledger``, R14.2
+                # is the first legit writer) drop PRE-top-k, symmetric
+                # with the A9 project predicate; the resolve-time row
+                # gate below stays the authoritative mirror.
+                exclude_surfaces=frozenset({SOURCE_SESSION_LEDGER}),
             )
         except Exception as exc:
             logger.warning("Vector search failed: %s", exc)
@@ -3330,6 +3431,15 @@ class MemoryManager:
                 # FTS-leg note above): an explicit-status query must not
                 # resurrect the row through a stale embed either.
                 if is_quarantined(candidate):
+                    continue
+                # VESMA-R14.1 — routing exclusion point 2/3 (vector leg):
+                # a ledger row must never reach the fused ranking through
+                # a vector (R14.2 will add the store-level
+                # ``surface=session-ledger`` metadata filter — see
+                # ``VectorStore.search(exclude_surfaces=...)`` — this
+                # resolve-time mirror is the authoritative guard, the
+                # same defence-in-depth shape as the A9 project guard).
+                if is_session_ledger_row(candidate):
                     continue
                 # ADR-0019 §4 — refined_only guards the vector resolve leg
                 # with the same predicate as the FTS leg.
@@ -3593,6 +3703,14 @@ class MemoryManager:
                     # ADR-0019 §5 — absolute quarantine exclusion on the graph path.
                     if is_quarantined(neighbour):
                         continue
+                    # VESMA-R14.1 — routing exclusion point 3 (graph edge
+                    # leg): an edge must never route ledger session
+                    # material into the knowledge legs (the flush mints
+                    # no edges — ``mint_relates_to=False`` — so this gate
+                    # is the belt to that suspenders; same absolute
+                    # posture as the quarantine gate above).
+                    if is_session_ledger_row(neighbour):
+                        continue
                     # ADR-0019 §4 — refined_only gates the graph leg identically.
                     if refined_only and neighbour.pipeline_state != PipelineState.REFINED:
                         continue
@@ -3712,6 +3830,10 @@ class MemoryManager:
                     continue
                 # ADR-0019 §5 — absolute quarantine exclusion on the graph path.
                 if is_quarantined(neighbour):
+                    continue
+                # VESMA-R14.1 — routing exclusion point 3 (flag-OFF graph
+                # leg mirror of the flag-ON gate above).
+                if is_session_ledger_row(neighbour):
                     continue
                 # ADR-0019 §4 — refined_only gates the graph leg identically.
                 if refined_only and neighbour.pipeline_state != PipelineState.REFINED:
@@ -5649,7 +5771,19 @@ class MemoryManager:
         # Degraded: published memories exist but none are embedded —
         # vector search is silently unavailable, search degrades to FTS-only.
         degraded = vector_count == 0 and published_count > 0
-        queue_depth = int(by_status.get("raw", 0)) + int(by_status.get("processing", 0))
+        # VESMA-R14.1 — routing exclusion point 4 (stats/queue_depth):
+        # ledger rows sit in raw for their whole session life and must
+        # never read as processor backlog (the pipeline cannot claim
+        # them — exclusion point 1 — so counting them would be a
+        # permanently-stuck phantom queue). The ledger volume is
+        # reported in its OWN health block below (rows/bytes/sessions +
+        # at-rest redaction counters, content excluded — SecE
+        # condition on health metrics).
+        ledger_rows_count, ledger_bytes = self.sqlite.ledger_totals()
+        ledger_redactions = self.sqlite.ledger_redactions_total()
+        queue_depth = (
+            int(by_status.get("raw", 0)) + int(by_status.get("processing", 0)) - ledger_rows_count
+        )
         # ADR-0019 B2a: the processor now drains TWO queues in parallel —
         # the legacy RAW→PROCESSING clustering flow AND the async
         # refinement intake (pending + retry-budgeted failed rows; a
@@ -5692,6 +5826,19 @@ class MemoryManager:
                 # Pipeline runs record their finish time in the meta table;
                 # None means the pipeline has never run yet.
                 "last_processed_at": self.sqlite.get_meta("pipeline_last_run"),
+            },
+            # VESMA-R14.1 — ledger health (contract hygiene §3: metrics
+            # without content). ``session_ledger.enabled`` is the global
+            # knob; per-project opt-outs live in the meta plane and are
+            # reported as a count (the slugs themselves are
+            # operator-facing config, listed by `vesma ledger status`).
+            "session_ledger": {
+                "enabled": self.settings.session_ledger.enabled,
+                "rows": ledger_rows_count,
+                "bytes": ledger_bytes,
+                "max_total_bytes": self.settings.session_ledger.max_total_bytes,
+                "ttl_days": self.settings.session_ledger.ttl_days,
+                "redactions_total": ledger_redactions,
             },
             # ADR-0027 F3 (epic #308, review round P2-2): the doc-chunk
             # ccr_cache invalidation counter — the graph_epoch posture:
@@ -6644,6 +6791,14 @@ class MemoryManager:
             project=project,
             agent=agent,
         )
+        # VESMA-R14.1 — routing exclusion point 1 (processor queue): raw
+        # ledger rows are NEVER claimed by the pipeline — no clustering,
+        # no single-memory promotion, no refinement. The pin contract is
+        # behavioral (``run_pipeline`` cycles never advance a ledger row
+        # out of raw); ``publish()`` refuses them outright as the second
+        # wall (promotion ban — the only door out of raw is
+        # consolidation, R14.4).
+        raw_remaining = [mem for mem in raw_remaining if not is_session_ledger_row(mem)]
         for mem in raw_remaining:
             if mem.id in clustered_ids:
                 continue
@@ -6662,6 +6817,11 @@ class MemoryManager:
             project=project,
             agent=agent,
         )
+        # VESMA-R14.1 — exclusion point 1 mirror: a ledger row can never
+        # legitimately sit in PROCESSING (the flush writes raw and the
+        # claim path above refuses it), so a stuck-processing ledger row
+        # would be a state-machine defect — excluded from the rescue too.
+        stuck_processing = [mem for mem in stuck_processing if not is_session_ledger_row(mem)]
         stuck_rescued = 0
         for mem in stuck_processing:
             rescued = self._promote_single_memory(mem.id, from_status=MemoryStatus.PROCESSING)
@@ -7699,6 +7859,77 @@ class MemoryManager:
             diff=diff,
             include_marker=include_marker,
         )
+
+    # ── VESMA-R14.1 — Session Context Ledger facade ────────────────────────
+    #
+    # Thin delegations to :mod:`vesma.session_ledger` (the one-core-over-
+    # three-surfaces pattern: MCP/REST/CLI all call the manager; the
+    # logic lives in the module). Error mapping is the surfaces' job:
+    # ``LedgerRateLimitError`` / ``LedgerBackpressureError`` → 429,
+    # ``LedgerDisabledError`` → 409, ``ValueError`` → 422.
+
+    def ledger_flush(
+        self,
+        *,
+        project: str,
+        agent: str,
+        session: str,
+        anchor: str | None = None,
+        diffs: list[str] | None = None,
+        summary: str | None = None,
+        close_note: str | None = None,
+        priority: str = "normal",
+    ) -> dict[str, Any]:
+        """Store one flush batch into the session ledger (see the module).
+
+        The single write surface of the ledger (design W4). Raises
+        ``ValueError`` (boundary), ``LedgerDisabledError`` (kill switch),
+        ``LedgerRateLimitError`` (quota) or ``LedgerBackpressureError``
+        (global byte ceiling).
+        """
+        return ledger_flush(
+            self,
+            project=project,
+            agent=agent,
+            session=session,
+            anchor=anchor,
+            diffs=diffs,
+            summary=summary,
+            close_note=close_note,
+            priority=priority,
+        )
+
+    def ledger_verify(self, *, project: str, session: str) -> dict[str, Any]:
+        """Byte-verify one session's ledger rows against their minted hashes."""
+        return ledger_verify(self, project=project, session=session)
+
+    def ledger_purge(self, *, project: str, session: str) -> dict[str, Any]:
+        """Cascade-purge one session's ledger (rows + vectors + FTS + counters)."""
+        return ledger_purge(self, project=project, session=session)
+
+    def ledger_session_rows(self, *, project: str, session: str) -> list[Memory]:
+        """CLI/status read of one session's ledger rows (seq order, no gating).
+
+        Operator-facing only (``vesma ledger status/verify``) — it is NOT
+        an issuance path and never feeds assemble.
+        """
+        return self.sqlite.ledger_rows(project, session)
+
+    def ledger_set_project_enabled(self, *, project: str, enabled: bool) -> None:
+        """Per-project opt-out plane (``vesma ledger disable/enable``).
+
+        The meta-table config-free pattern (awareness cursors): a
+        disabled project refuses flushes and keeps the session-lane
+        silent; the global knob stays authoritative for kill-everything.
+        Enabling DELETES the opt-out key (absent = canonical no-opt-out).
+        """
+        from vesma.session_ledger import PROJECT_DISABLED_PREFIX
+
+        key = f"{PROJECT_DISABLED_PREFIX}{project}"
+        if enabled:
+            self.sqlite.delete_meta(key)
+        else:
+            self.sqlite.set_meta(key, "1")
 
     # ── CCR (P1-4) ─────────────────────────────────────────────────────────
 
