@@ -1,4 +1,4 @@
-<!-- vesma-integration: v6.23.5 -->
+<!-- vesma-integration: v6.23.6 -->
 # Federation — Batch Sync (Phase 0)
 
 **🌐 Language / Язык:** English · [Русский](../../ru/user/sync.md)

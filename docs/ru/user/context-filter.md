@@ -1,4 +1,4 @@
-<!-- vesma-integration: v6.23.5 -->
+<!-- vesma-integration: v6.23.6 -->
 # Руководство по контекстному фильтру
 
 **🌐 Language / Язык:** [English](../../en/user/context-filter.md) · Русский
