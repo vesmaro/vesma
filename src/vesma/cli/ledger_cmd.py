@@ -56,7 +56,12 @@ def status(
         str | None, typer.Option("--session", help="Restrict to one session id")
     ] = None,
 ) -> None:
-    """Ledger volume overview (rows / bytes / sessions — no content)."""
+    """Ledger volume overview (rows / bytes / sessions — no content).
+
+    Prints the global ledger counters and the per-session rollup (rows,
+    bytes, seq span) filtered by --project / --session. Counters only:
+    row content is never printed by any ledger command.
+    """
     mgr = get_manager(config)
     rows, bytes_total = mgr.sqlite.ledger_totals()
     console.print(f"[bold]session ledger[/bold] enabled={mgr.settings.session_ledger.enabled}")
@@ -107,7 +112,12 @@ def verify(
     config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
     project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
 ) -> None:
-    """Byte-verify one session's ledger rows (exit 1 on mismatch)."""
+    """Byte-verify one session's ledger rows (exit 1 on mismatch).
+
+    Recomputes every row's SHA-256 over the bytes at rest and compares
+    against the minted ledger.content_hash — the zero-loss check the
+    compact flow relies on; a mismatch exits 1 and names the rows.
+    """
     mgr = get_manager(config)
     if not project:
         console.print("[red]--project is required[/red]")
@@ -136,7 +146,12 @@ def purge(
     project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
     force: Annotated[bool, typer.Option("--force", help="Skip the typed confirmation")] = False,
 ) -> None:
-    """Cascade-purge one session (rows + vectors + FTS + counters)."""
+    """Cascade-purge one session (rows + vectors + FTS + counters).
+
+    Destructive by nature: the typed session-id confirmation is required
+    unless --force. Removes the memory rows, their chunk vectors and the
+    FTS entries, journals counters only, and recomputes the byte counter.
+    """
     mgr = get_manager(config)
     if not project:
         console.print("[red]--project is required[/red]")
@@ -161,7 +176,12 @@ def disable(
     config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
     project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
 ) -> None:
-    """Per-project opt-out: flush refuses, the session-lane stays silent."""
+    """Per-project opt-out: flush refuses, the session-lane stays silent.
+
+    Writes the opt-out key on the meta-table plane (``vesma ledger
+    enable`` clears it). The global kill switch
+    ``vesma.session_ledger.enabled`` stays authoritative over it.
+    """
     if not project:
         console.print("[red]--project is required[/red]")
         raise typer.Exit(1)
@@ -175,7 +195,12 @@ def enable(
     config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
     project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
 ) -> None:
-    """Clear a per-project opt-out (the global knob stays authoritative)."""
+    """Clear a per-project opt-out (the global knob stays authoritative).
+
+    Deletes the opt-out meta key so flushes are accepted again and the
+    session-lane serves this project's own sessions; per-project state
+    never overrides the global kill switch in either direction.
+    """
     if not project:
         console.print("[red]--project is required[/red]")
         raise typer.Exit(1)
