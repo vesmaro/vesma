@@ -887,8 +887,10 @@ def _check_him_surfaces(
           healer/audit commands, never in the background, live surfaces
           untouched — amendment A4, 2026-12-18); healable surfaces are the
           bounded table in ``vesma.cli.healer.HEALABLE_SURFACES``
-          (``~/.agents/skills``, ``~/.copilot/skills``) — stamped entries on
-          surfaces outside the table stay named as out-of-scope warnings;
+          (``~/.agents/skills``, ``~/.copilot/skills``, ``~/.zcode/skills``
+          — the host zcode surface joined in Phase 3, slice VESMA-R13) —
+          stamped entries on surfaces outside the table stay named as
+          out-of-scope warnings;
     (feat(doctor): explicit heal command, per-owning-face HIM freshness (F2), fix hint)
         - ``carrier-owned stale`` — the plugin carrier serving this machine
           is older than this release: reported with the OWNING channel
@@ -1095,8 +1097,9 @@ def _check_him_surfaces(
                     "no longer in the pack: `vesma integration update` removes it for the "
                     "detected targets it processes (it clears what verify flags; "
                     "live-verified 2026-12-18); an UNDETECTED target's duplicate copies on "
-                    "the healable surfaces (~/.agents/skills, ~/.copilot/skills) relocate "
-                    "now via `vesma doctor heal --apply` (recoverable backups, mv-only)"
+                    "the healable surfaces (~/.agents/skills, ~/.copilot/skills, "
+                    "~/.zcode/skills) relocate now via `vesma doctor heal --apply` "
+                    "(recoverable backups, mv-only)"
                 )
             else:
                 inpack.append(
@@ -2122,6 +2125,7 @@ def _serialize_plan(plan: Any) -> dict[str, Any]:
             for purge in plan.purges
         ],
         "refusals": list(plan.refusals),
+        "hollow_carriers": list(plan.hollow_carriers),
         "out_of_scope": list(plan.out_of_scope),
         "kept_foreign": list(plan.kept_foreign),
     }
@@ -2194,9 +2198,20 @@ def _run_heal(*, apply: bool, json_output: bool, home: Path | None) -> None:
     defect = (outcome.defect is not None or bool(outcome.un_restored)) if outcome else False
     # Exit semantics (review fix round): "0 = clean" must not lie to
     # scripts — an apply with honest skip rows (TOCTOU vanished, rename
-    # refused, TTL purge failed) is a WARNING run (2), never 0.
+    # refused, TTL purge failed) is a WARNING run (2), never 0. R13: a
+    # hollow owning carrier (detected WITHOUT a skills payload) refuses
+    # the surfaces it owns at PLAN time — the loud, distinct exit 3
+    # (matching the live-gate redirect's «carrier action required»
+    # vocabulary): repair the carrier via the named owning-channel
+    # command and re-run; precedence over 1/2 because the carrier repair
+    # dominates the post-run action list.
     warnings = bool(plan.out_of_scope) or bool(outcome and outcome.skipped_rows)
-    exit_code = 1 if (plan.refusals or defect) else (2 if warnings else 0)
+    if plan.hollow_carriers:
+        exit_code = 3
+    elif plan.refusals or defect:
+        exit_code = 1
+    else:
+        exit_code = 2 if warnings else 0
 
     if json_output:
         console.print_json(
@@ -2221,14 +2236,17 @@ def _run_heal(*, apply: bool, json_output: bool, home: Path | None) -> None:
         )
     for surface in plan.surfaces:
         # Only healable-table surfaces reach the plan (out-of-table ones
-        # are named in the out-of-scope rows below) — so this two-way
-        # state line can no longer lie about the CLI being the owner of
-        # a surface the table does not cover (review fix round).
-        state = (
-            "owning carrier present"
-            if surface.carrier_present
-            else "no owning carrier — the CLI layer IS the owner (nothing is a duplicate)"
-        )
+        # are named in the out-of-scope rows below) — so this state line
+        # can no longer lie about the CLI being the owner of a surface
+        # the table does not cover (review fix round); R13 adds the
+        # hollow state (owning carrier detected without a payload — the
+        # surface is refused, see the hollow rows below).
+        if surface.carrier_hollow:
+            state = "owning carrier detected WITHOUT a skills payload — heal refused (see below)"
+        elif surface.carrier_present:
+            state = "owning carrier present"
+        else:
+            state = "no owning carrier — the CLI layer IS the owner (nothing is a duplicate)"
         console.print(f"  surface {surface.declared}: {state}")
         for entry in surface.entries:
             if outcome is not None:
@@ -2241,6 +2259,8 @@ def _run_heal(*, apply: bool, json_output: bool, home: Path | None) -> None:
             console.print(f"    [dim]kept (not provably ours): {', '.join(surface.skipped)}[/dim]")
     for row in plan.refusals:
         console.print(f"  [red]✗ refusal: {row}[/red]")
+    for row in plan.hollow_carriers:
+        console.print(f"  [red]✗ hollow carrier: {row}[/red]")
     for row in plan.out_of_scope:
         console.print(f"  [yellow]⚠ out of scope: {row}[/yellow]")
     for purge in plan.purges:
@@ -2278,6 +2298,11 @@ def _run_heal(*, apply: bool, json_output: bool, home: Path | None) -> None:
             console.print(
                 f"{prefix}{verb} {moved_total} duplicate(s) — re-run with [bold]--apply[/bold]."
             )
+        elif plan.hollow_carriers:
+            console.print(
+                f"{prefix}Nothing to heal — hollow owning carrier(s) refuse the surfaces "
+                "they own (repair first, see above)."
+            )
         else:
             console.print(
                 f"{prefix}Nothing to heal — no stamped duplicates under an owning carrier."
@@ -2288,6 +2313,11 @@ def _run_heal(*, apply: bool, json_output: bool, home: Path | None) -> None:
     elif exit_code == 2:
         console.print(
             "[yellow]⚠ warnings only — out-of-scope stamped entries left untouched.[/yellow]"
+        )
+    elif exit_code == 3:
+        console.print(
+            "[red]✗ hollow owning carrier — repair it (owning-channel command above) "
+            "and re-run the heal.[/red]"
         )
     raise typer.Exit(exit_code)
 
@@ -2322,8 +2352,9 @@ def doctor_heal(
 
     Phase 2 duplicate healer (archcom 2026-12-18 contract v1.1, amendments
     A2/A4): relocates OUR stamped ``vesma-*`` duplicates off the healable
-    skill surfaces (``~/.agents/skills``, ``~/.copilot/skills``) into a
-    timestamped backup directory under ``~/.local/share/vesma/backups/``
+    skill surfaces (``~/.agents/skills``, ``~/.copilot/skills``,
+    ``~/.zcode/skills``) into a timestamped backup directory under
+    ``~/.local/share/vesma/backups/``
     — 100% move, 0 deletion, 0 edits of foreign content, ``mcp.json`` and
     every vendor_state surface untouchable by design — then runs the
     composite verifier (stamp inventory + MCP smoke probe + carrier
@@ -2333,12 +2364,16 @@ def doctor_heal(
 
     Exit codes: 0 = healed / clean / nothing to heal, with NO skips;
     1 = refusals, verify defect or rolled-back batch; 2 = warnings only —
-    stamped entries on surfaces the bounded Phase 2 table does not cover
+    stamped entries on surfaces the bounded healable table does not cover
     yet, OR an apply run with honest skip rows (an entry that vanished /
     re-stamped between plan and apply, a rename the OS refused, a TTL
     purge that failed — «0» must never lie to a script about a run that
-    did not fully complete). An unproven matrix provenance refuses the
-    mutation with 1. The «verify after restart» note always applies.
+    did not fully complete); 3 = a hollow owning carrier (an owning-face
+    carrier detected WITHOUT a skills payload) refuses the surfaces it
+    owns at PLAN time — repair it via the owning-channel command named in
+    the report (e.g. ``plugin-sync install`` for the zcode cache) and
+    re-run; precedence over 1/2. An unproven matrix provenance refuses
+    the mutation with 1. The «verify after restart» note always applies.
     """
     _run_heal(apply=apply, json_output=json_output, home=home)
 

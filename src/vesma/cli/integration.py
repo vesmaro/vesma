@@ -386,10 +386,32 @@ class PluginCarrier:
     manifest is readable and carries a string ``version``; ``None``
     otherwise (the carrier still counts — presence of the manifest is the
     carrier signal, the version is display metadata).
+
+    ``payload`` is the directory whose ``skills/`` subdirectory carries
+    the vesma skills payload — for a versioned zcode-cache layout that is
+    the WINNING version directory (the one whose
+    ``.zcode-plugin/plugin.json`` was selected), not the ``vesma`` parent
+    (:func:`find_zcode_plugin_carrier`; R13 leg-3 fix). ``None`` means
+    «probe :attr:`root` itself» — the flat layouts keep the payload
+    beside the manifest. Display surfaces (doctor, redirect report) keep
+    showing :attr:`root`; payload consumers go through
+    :func:`carrier_skills_payload_dir`.
     """
 
     root: Path
     version: str | None
+    payload: Path | None = None
+
+
+def carrier_skills_payload_dir(carrier: PluginCarrier) -> Path:
+    """The directory whose ``skills/`` subdirectory carries the payload.
+
+    The single payload-probe root for every consumer (healer leg 3, the
+    heal plan's duplicate predicate): ``carrier.payload`` when the
+    detector pinned one (versioned zcode-cache layout), else
+    ``carrier.root`` (flat layouts, store faces).
+    """
+    return carrier.payload if carrier.payload is not None else carrier.root
 
 
 def _is_carrier_dir_name(name: str) -> bool:
@@ -404,7 +426,35 @@ def _is_carrier_dir_name(name: str) -> bool:
     return name == PLUGIN_CARRIER_DIR_NAME or name.endswith(f"-{PLUGIN_CARRIER_DIR_NAME}")
 
 
-def _scan_store_for_carrier(root: Path) -> PluginCarrier | None:
+def _manifest_declares_skills_payload(manifest: Path, carrier_dir: Path) -> bool:
+    """True when ``plugin.json`` declares skills AND the directory exists.
+
+    The payload sign for a tail-matched store directory (R13 match
+    narrowing): the manifest carries a non-empty ``skills`` field (the
+    published vesma shape is ``"skills": "./skills"``; store manifests
+    may list skill names) and the ``skills/`` directory exists on disk
+    beside the manifest. A tail-matched plugin of ANOTHER product
+    (``gcw-vesma`` v0.6.0 declares two skills but ships no ``skills/``
+    directory) fails the sign and is not our carrier.
+    """
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    skills = data.get("skills")
+    declared = (isinstance(skills, str) and bool(skills.strip())) or (
+        isinstance(skills, list) and bool(skills)
+    )
+    if not declared:
+        return False
+    return (carrier_dir / "skills").is_dir()
+
+
+def _scan_store_for_carrier(
+    root: Path, *, tail_requires_payload: bool = False
+) -> PluginCarrier | None:
     """Bounded depth-first scan of one store root for a carrier directory.
 
     A carrier directory tail-matches the carrier name
@@ -413,6 +463,16 @@ def _scan_store_for_carrier(root: Path) -> PluginCarrier | None:
     filesystem, no network, early-exit on the first hit (deterministic
     order); an unreadable subtree is skipped, never fatal for a presence
     scan.
+
+    ``tail_requires_payload`` narrows the match for the Copilot harness
+    store: there the ``-vesma`` tail alone is not enough — a tail-matched
+    directory ALSO needs the manifest payload sign
+    (:func:`_manifest_declares_skills_payload`), because that store
+    hosts third-party plugins whose names legitimately end in
+    ``-vesma`` (``gcw-vesma``). The exact name keeps the bare presence
+    contract. The vscode face leaves the flag off: its synced
+    customizations store namespaces OUR plugin into a long tail-matched
+    name, so the tail-match is load-bearing there.
     """
     if not root.is_dir():
         return None
@@ -427,7 +487,13 @@ def _scan_store_for_carrier(root: Path) -> PluginCarrier | None:
             if not child.is_dir():
                 continue
             manifest = child / PLUGIN_CARRIER_MANIFEST
-            if _is_carrier_dir_name(child.name) and manifest.is_file():
+            name_hit = child.name == PLUGIN_CARRIER_DIR_NAME or (
+                _is_carrier_dir_name(child.name)
+                and (
+                    not tail_requires_payload or _manifest_declares_skills_payload(manifest, child)
+                )
+            )
+            if manifest.is_file() and name_hit:
                 return PluginCarrier(root=child, version=_read_plugin_version(manifest))
             if depth + 1 < PLUGIN_CARRIER_MAX_DEPTH:
                 stack.append((child, depth + 1))
@@ -482,6 +548,13 @@ def find_zcode_plugin_carrier(home: Path) -> PluginCarrier | None:
     this carrier as the MCP owner — the CLI never mints harness-config
     records beside it (one-organism wave, 2026-12-11; zcode dedup canon
     wave-3, incident 9e3d363f).
+
+    The payload root (:attr:`PluginCarrier.payload`) is pinned to the
+    WINNING version directory when a versioned layout is selected — the
+    skills payload lives beside the version's own manifest, not in the
+    ``vesma`` parent (the parent carries only the version directories;
+    R13 leg-3 fix, the live R12 heal loop). Flat layouts and hollow
+    caches keep ``payload=None`` (probe :attr:`PluginCarrier.root`).
     """
     vesma = home / ZCODE_CARRIER_ROOT / PLUGIN_CARRIER_DIR_NAME
     if not vesma.is_dir():
@@ -496,17 +569,18 @@ def find_zcode_plugin_carrier(home: Path) -> PluginCarrier | None:
         children = sorted(vesma.iterdir())
     except OSError:
         return PluginCarrier(root=vesma, version=None)
-    versions: list[tuple[tuple[int, ...], str]] = []
+    versions: list[tuple[tuple[int, ...], str, Path]] = []
     for child in children:
         manifest = child / ".zcode-plugin" / PLUGIN_CARRIER_MANIFEST
         if not (child.is_dir() and manifest.is_file()):
             continue
         version = _read_plugin_version(manifest) or child.name
-        versions.append((_version_sort_key(version), version))
+        versions.append((_version_sort_key(version), version, child))
     if not versions:
         return PluginCarrier(root=vesma, version=None)
-    versions.sort(key=lambda item: item[0])
-    return PluginCarrier(root=vesma, version=versions[-1][1])
+    versions.sort(key=lambda item: (item[0], item[1]))
+    _key, version, winner = versions[-1]
+    return PluginCarrier(root=vesma, version=version, payload=winner)
 
 
 def _read_plugin_version(manifest: Path) -> str | None:
@@ -526,12 +600,16 @@ def find_copilot_store_carrier(home: Path) -> PluginCarrier | None:
     Copilot harness produces when the hub ``agent-plugins`` marketplace
     installs the plugin (``installed-plugins/<marketplace>/<plugin>/``,
     the plugin directory tail-matching the carrier name and carrying a
-    ``plugin.json`` manifest; Phase 1 store layout, 6.23.4). Same bounded
-    scan and presence contract as the vscode face: the manifest's
-    presence is the carrier signal, its readable version is display
-    metadata.
+    ``plugin.json`` manifest; Phase 1 store layout, 6.23.4). Match
+    narrowed (R13): the carrier is a directory named EXACTLY ``vesma``,
+    or a ``-vesma``-tailed directory whose manifest carries the payload
+    sign (:func:`_manifest_declares_skills_payload`) — the store hosts
+    third-party plugins with legitimate ``-vesma`` tails (``gcw-vesma``),
+    which a bare tail-match wrongly claimed. The exact name keeps the
+    presence contract (a hollow exact-name carrier still counts; the
+    heal plan's payload predicate refuses it loudly).
     """
-    return _scan_store_for_carrier(home / COPILOT_STORE_ROOT)
+    return _scan_store_for_carrier(home / COPILOT_STORE_ROOT, tail_requires_payload=True)
 
 
 # ── Cross-home carrier probe (Phase 1, 6.23.4) ───────────────────────────────

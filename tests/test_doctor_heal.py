@@ -5,14 +5,15 @@ VESMA-R3): the acceptance gate is «100% mv / 0 rm / 0 edits of foreign
 content / a re-heal finds nothing / smoke green or auto-rollback». The
 pins below hold the healer to exactly that: selection needs the DOUBLE
 ownership proof (``vesma-`` prefix + current stamp) AND the duplicate
-predicate (a live carrier of an OWNING face — presence, not freshness);
-``mcp.json`` and any config surface are refused even when the matrix
-lies; every move is an atomic ``os.rename`` journaled before the next
-one runs; a red verifier leg (stamp inventory, MCP smoke probe, carrier
-presence with a real skills payload) rolls the batch back in reverse
-order; the A4 TTL purge (14 days, age FROM THE NAME, ownership proof)
-runs only inside ``--apply`` and only over our namespaced backup
-directories.
+predicate (a live carrier of an OWNING face carrying a real skills
+payload — presence, not freshness; hollow carriers refuse at PLAN with
+exit 3, slice VESMA-R13); ``mcp.json`` and any config surface are
+refused even when the matrix lies; every move is an atomic ``os.rename``
+journaled before the next one runs; a red verifier leg (stamp inventory,
+MCP smoke probe, carrier presence with a real skills payload) rolls the
+batch back in reverse order; the A4 TTL purge (14 days, age FROM THE
+NAME, ownership proof) runs only inside ``--apply`` and only over our
+namespaced backup directories.
 
 Hermeticity: every test runs under a fake ``HOME`` (tmp), the extra-homes
 env is cleared so the cross-home probe cannot leave the fixture, and the
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -158,6 +160,33 @@ def _install_vscode_carrier(home: Path, *, version: str = STALE, with_payload: b
         skill.parent.mkdir(parents=True)
         skill.write_text("# carrier payload skill\n", encoding="utf-8")
     return carrier
+
+
+def _install_zcode_cache_carrier(
+    home: Path,
+    *,
+    versions: tuple[str, ...] = ("6.23.5",),
+    with_payload: bool = True,
+) -> Path:
+    """The zcode-cache carrier in the VERSIONED harness layout.
+
+    Each version directory carries ``.zcode-plugin/plugin.json`` and —
+    when ``with_payload`` — its own ``skills/`` payload (the real
+    6.23.5 shape: payload beside the version's manifest, never in the
+    ``vesma`` parent).
+    """
+    vesma = home / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+    for v in versions:
+        pkg = vesma / v / ".zcode-plugin"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "plugin.json").write_text(
+            json.dumps({"name": "vesma", "version": v}), encoding="utf-8"
+        )
+        if with_payload:
+            skill = vesma / v / "skills" / "vesma-recall" / "SKILL.md"
+            skill.parent.mkdir(parents=True, exist_ok=True)
+            skill.write_text("# carrier payload skill\n", encoding="utf-8")
+    return vesma
 
 
 def _seed_stamped(home: Path, rel: str, *, version: str = STALE) -> Path:
@@ -488,19 +517,65 @@ class TestRollback:
         assert actions.count("move") == 2
         assert actions.count("rollback") == 2, "every move got its rollback line"
 
-    def test_carrier_without_skills_payload_rolls_back(self, heal_env: tuple[Path, Path]) -> None:
-        """Verifier leg 3: we healed under a FALSE owner — RED and restore.
-
-        A carrier manifest without a ``skills/`` payload does not carry the
-        layer the flat copies duplicate; treating it as the owner would
-        strand the skills. The batch restores.
+    def test_hollow_carrier_refuses_at_plan_never_reaches_apply(
+        self, heal_env: tuple[Path, Path]
+    ) -> None:
+        """R13 payload-predicate alignment: a HOLLOW owning carrier (manifest
+        present, no ``skills/`` payload) is a loud PLAN refusal — carrier
+        root + owning-channel repair command in ``plan.hollow_carriers``,
+        NO entries, nothing moved, no rollback loop. The R12 live defect
+        (plan green → apply → leg 3 RED → auto-rollback, forever) is
+        structurally closed: the plan runs the same payload probe leg 3
+        re-runs post-apply.
         """
         home, pack = heal_env
         _install_vscode_carrier(home, with_payload=False)
         a = _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+        healer = _healer(home, pack)
+
+        plan = healer.plan()
+
+        agents = {s.declared: s for s in plan.surfaces}["~/.agents/skills"]
+        assert agents.carrier_present is False
+        assert agents.carrier_hollow is True
+        assert agents.entries == (), "a hollow carrier plans no entries"
+        assert len(plan.hollow_carriers) == 1, "one refusal row per refused surface"
+        row = plan.hollow_carriers[0]
+        assert "~/.agents/skills" in row, "the refused surface is named"
+        assert ".vscode" in row, "the carrier path is named"
+        assert "skills payload" in row
+        assert "vesma-recall" in row, "the refused duplicates are listed"
+        assert "hub release train" in row, "the owning-channel repair command is named"
+
+        outcome = healer.apply(plan)
+
+        assert outcome.moved == [] and outcome.rolled_back is False
+        assert a.exists(), "the stamped duplicate is never touched under a hollow carrier"
+
+    def test_leg3_red_still_rolls_back_when_payload_vanishes_midflight(
+        self, heal_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Defense in depth stays pinned: the plan predicate and leg 3 run
+        the SAME probe, and leg 3 remains the TOCTOU net — a carrier whose
+        payload vanishes between plan and verify still rolls the batch
+        back (RED), byte-identical restore."""
+        home, pack = heal_env
+        carrier = _install_vscode_carrier(home)
+        a = _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
         content_a = a.read_text(encoding="utf-8")
+        calls = {"n": 0}
+        real = discover_carriers
+
+        def payload_vanishes_at_verify(probe_home: Path) -> list:
+            calls["n"] += 1
+            if calls["n"] >= 2:  # plan=1, verify=2 — payload gone by then
+                shutil.rmtree(carrier / "skills")
+            return real(probe_home)
+
+        monkeypatch.setattr("vesma.cli.healer.discover_carriers", payload_vanishes_at_verify)
         healer = _healer(home, pack)
         plan = healer.plan()
+        assert calls["n"] == 1, "the plan probe ran with the payload still present"
 
         outcome = healer.apply(plan)
 
@@ -779,6 +854,61 @@ class TestCli:
         assert payload["outcome"]["verify_legs"]["1-stamps-journal"].startswith("OK")
         assert payload["outcome"]["restart_note"].startswith("verify after restart")
 
+    # ── R13: hollow owning carrier = loud plan refusal, distinct exit 3 ──
+
+    def test_hollow_carrier_exit_three_names_repair_command(
+        self, heal_env: tuple[Path, Path]
+    ) -> None:
+        """Dry-run over a hollow owning carrier: exit 3 (the live-gate
+        «carrier action required» vocabulary), the row names carrier path
+        + repair command, and the run is honest about healing nothing."""
+        home, _pack = heal_env
+        _install_vscode_carrier(home, with_payload=False)
+        _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        result = runner.invoke(app, ["doctor", "heal", "--home", str(home)])
+
+        assert result.exit_code == 3, result.output
+        assert "✗ hollow carrier:" in result.output
+        assert "hub release train" in result.output, "the repair command is named"
+        assert "Nothing to heal — hollow owning carrier(s)" in result.output
+        assert "repair it" in result.output
+
+    def test_hollow_carrier_json_payload_carries_exit_three(
+        self, heal_env: tuple[Path, Path]
+    ) -> None:
+        home, _pack = heal_env
+        _install_vscode_carrier(home, with_payload=False)
+        _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        result = runner.invoke(app, ["doctor", "heal", "--home", str(home), "--json"])
+
+        assert result.exit_code == 3
+        payload = json.loads(result.output)
+        assert payload["exit_code"] == 3
+        assert payload["plan"]["hollow_carriers"], "the machine-readable rows ride"
+        assert payload["plan"]["surfaces"][0]["carrier_present"] is False
+        assert payload["plan"]["surfaces"][0]["entries"] == []
+
+    def test_hollow_carrier_apply_is_a_no_op_without_mutations(
+        self, heal_env: tuple[Path, Path]
+    ) -> None:
+        """--apply under a hollow carrier: the surfaces it owns planned no
+        entries, so nothing moves and no backup root is even created —
+        the refusal lived at plan, the rollback loop is gone."""
+        home, _pack = heal_env
+        _install_vscode_carrier(home, with_payload=False)
+        stamped = _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        result = runner.invoke(app, ["doctor", "heal", "--home", str(home), "--apply"])
+
+        assert result.exit_code == 3, result.output
+        assert stamped.exists(), "nothing moved under a hollow carrier"
+        assert not (home / ".local" / "share" / "vesma" / "backups").exists(), (
+            "no backup root — the batch never started"
+        )
+        assert "DEFECT" not in result.output, "a plan refusal is not a verify defect"
+
     def test_copilot_skills_surface_healable_after_retire(
         self, heal_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -854,6 +984,111 @@ class TestPresenceNotFreshness:
         assert [entry.source for entry in agents.entries] == [stamped.parent], (
             "FRESH carrier — the transfer is still planned (presence, not freshness)"
         )
+
+
+class TestVersionedZcodeCarrier:
+    """R13 leg-3 fix (slice VESMA-R13, owner word 2026-12-21): the
+    versioned zcode-cache layout — payload in the WINNING version
+    directory, parent carrying only version dirs — plans and verifies
+    GREEN. The live R12 loop (probe at the parent → leg 3 RED →
+    auto-rollback, forever) is closed at both ends: the plan predicate
+    and leg 3 probe the payload root, not the parent."""
+
+    def test_versioned_carrier_plans_and_verifies_green(self, heal_env: tuple[Path, Path]) -> None:
+        home, pack = heal_env
+        _install_zcode_cache_carrier(home, versions=("6.22.0", "6.23.5"))
+        stamped = _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        healer = _healer(home, pack)
+        plan = healer.plan()
+
+        agents = {s.declared: s for s in plan.surfaces}["~/.agents/skills"]
+        assert agents.carrier_present is True and agents.carrier_hollow is False
+        assert [entry.source for entry in agents.entries] == [stamped.parent]
+        assert plan.hollow_carriers == ()
+
+        outcome = healer.apply(plan)
+
+        assert outcome.rolled_back is False
+        assert outcome.defect is None
+        assert outcome.verify_legs["3-carrier-presence"].startswith("OK"), (
+            "leg 3 probes the winning version dir and finds the payload"
+        )
+
+    def test_versioned_hollow_carrier_refuses_at_plan_with_repair_command(
+        self, heal_env: tuple[Path, Path]
+    ) -> None:
+        """Version dirs whose payload never shipped (the hollow-cache
+        class): the plan refuses loudly and names the zcode-cache repair
+        command — ``plugin-sync install``."""
+        home, pack = heal_env
+        _install_zcode_cache_carrier(home, versions=("6.23.5",), with_payload=False)
+        stamped = _seed_stamped(home, ".agents/skills/vesma-recall/SKILL.md")
+
+        plan = _healer(home, pack).plan()
+
+        agents = {s.declared: s for s in plan.surfaces}["~/.agents/skills"]
+        assert agents.carrier_hollow is True and agents.entries == ()
+        assert len(plan.hollow_carriers) == 1
+        assert "plugin-sync install" in plan.hollow_carriers[0], (
+            "the zcode-cache owning-channel repair command is named"
+        )
+        assert stamped.exists()
+
+
+class TestHostZcodeSkillsSurface:
+    """Phase 3 (owner word 2026-12-21): ``~/.zcode/skills`` — the zcode
+    harness's HOST skills surface with its stamped flat copies — joins
+    the healable table. Same stamp semantics (vesma-* prefix + stamp),
+    owned by the zcode-cache carrier face; the surface simultaneously
+    LEAVES the out-of-scope class (the honest doctor removal)."""
+
+    @staticmethod
+    def _matrix_with_zcode(pack: Path) -> None:
+        (pack / "him.json").write_text(
+            json.dumps(
+                _matrix(
+                    {
+                        "vscode-copilot": [_surface("~/.agents/skills/")],
+                        "zcode-cli": [_surface("~/.zcode/skills/")],
+                    }
+                )
+            ),
+            encoding="utf-8",
+        )
+
+    def test_host_zcode_skills_heals_under_versioned_zcode_carrier(
+        self, heal_env: tuple[Path, Path]
+    ) -> None:
+        home, pack = heal_env
+        self._matrix_with_zcode(pack)
+        _install_zcode_cache_carrier(home, versions=("6.23.5",))
+        stamped = _seed_stamped(home, ".zcode/skills/vesma-recall/SKILL.md")
+
+        healer = _healer(home, pack)
+        plan = healer.plan()
+
+        zsurface = {s.declared: s for s in plan.surfaces}["~/.zcode/skills"]
+        assert zsurface.carrier_present is True
+        assert [entry.source for entry in zsurface.entries] == [stamped.parent]
+        assert plan.out_of_scope == (), "the surface left the out-of-scope class (Phase 3)"
+
+        outcome = healer.apply(plan)
+
+        assert outcome.rolled_back is False and outcome.defect is None
+        assert not stamped.exists(), "the host surface's stamped duplicate relocated"
+        assert any(src == stamped.parent for src, _dest in outcome.moved)
+
+    def test_host_zcode_skills_cli_only_is_never_touched(self, heal_env: tuple[Path, Path]) -> None:
+        home, pack = heal_env
+        self._matrix_with_zcode(pack)
+        stamped = _seed_stamped(home, ".zcode/skills/vesma-recall/SKILL.md")
+
+        plan = _healer(home, pack).plan()
+
+        zsurface = {s.declared: s for s in plan.surfaces}["~/.zcode/skills"]
+        assert zsurface.carrier_present is False and zsurface.entries == ()
+        assert stamped.exists(), "a CLI-only machine never loses its host skills"
 
 
 class TestMatrixProvenance:

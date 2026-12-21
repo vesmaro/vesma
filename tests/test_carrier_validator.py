@@ -155,6 +155,69 @@ class TestStoreLayouts:
         found = find_copilot_store_carrier(tmp_path)
         assert found is not None and found.version is None
 
+    # ── R13 match narrowing: copilot-store = exact name OR payload sign ──
+
+    def _write_store_manifest(self, carrier_dir: Path, manifest: dict) -> Path:
+        carrier_dir.mkdir(parents=True, exist_ok=True)
+        path = carrier_dir / "plugin.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return path
+
+    def test_copilot_store_tail_name_without_skills_dir_is_not_a_carrier(
+        self, tmp_path: Path
+    ) -> None:
+        """The gcw-vesma class (live R12 defect): a THIRD-PARTY plugin whose
+        name legitimately ends in ``-vesma`` and whose manifest declares
+        skills — but ships NO ``skills/`` directory — is not our carrier."""
+        carrier = tmp_path / ".copilot" / "installed-plugins" / "_local" / "gcw-vesma"
+        self._write_store_manifest(
+            carrier,
+            {
+                "name": "gcw-vesma",
+                "version": "0.6.0",
+                "skills": ["compaction-resilience", "context-compression"],
+            },
+        )
+        assert find_copilot_store_carrier(tmp_path) is None
+
+    def test_copilot_store_tail_name_with_present_skills_dir_is_a_carrier(
+        self, tmp_path: Path
+    ) -> None:
+        """A tail-matched directory that carries the payload sign (manifest
+        declares skills AND ``skills/`` exists) still counts — the store
+        layouts that namespace OUR plugin under a long tail keep working."""
+        carrier = tmp_path / ".copilot" / "installed-plugins" / "korrnals" / "hub-vesma"
+        self._write_store_manifest(
+            carrier, {"name": "vesma", "version": FRESH, "skills": "./skills"}
+        )
+        (carrier / "skills" / "vesma-recall").mkdir(parents=True)
+        (carrier / "skills" / "vesma-recall" / "SKILL.md").write_text("# p\n", encoding="utf-8")
+        found = find_copilot_store_carrier(tmp_path)
+        assert found is not None and found.version == FRESH and found.root == carrier
+
+    def test_copilot_store_exact_name_counts_even_without_payload(self, tmp_path: Path) -> None:
+        """The exact name keeps the bare presence contract (hollow verdicts
+        belong to the heal plan's payload predicate, not the detector)."""
+        carrier = tmp_path / ".copilot" / "installed-plugins" / "korrnals" / "vesma"
+        self._write_store_manifest(carrier, {"name": "vesma", "version": STALE})
+        found = find_copilot_store_carrier(tmp_path)
+        assert found is not None and found.version == STALE
+
+    def test_vscode_face_tail_match_is_not_narrowed(self, tmp_path: Path) -> None:
+        """The narrowing is the copilot-store face ONLY: the vscode synced
+        customizations store namespaces OUR plugin into a long tail-matched
+        name, so its tail-match stays load-bearing even without payload."""
+        carrier = (
+            tmp_path
+            / ".config"
+            / "Code"
+            / "agentPlugins"
+            / "vscode-synced-customization-agent-host-copilotcli-vesma"
+        )
+        self._write_store_manifest(carrier, {"name": "vesma", "version": FRESH})
+        found = find_plugin_carrier(tmp_path)
+        assert found is not None and found.root == carrier
+
 
 # ── cross-home discovery ──────────────────────────────────────────────────────
 
