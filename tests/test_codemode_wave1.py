@@ -487,7 +487,11 @@ class TestToolSeam:
         names = [t.name for t in tools]
         assert "vesma_code" in names
         tool = next(t for t in tools if t.name == "vesma_code")
-        assert tool.input_schema["required"] == ["code"]
+        # the wire contract is «code OR operations» (board 76ec02b3 — a
+        # top-level required:["code"] made clients reject the batch mode
+        # client-side; NO top-level required lets the empty call reach
+        # the handler, which answers protocol_error/missing_code).
+        assert "required" not in tool.input_schema
         # the docstring API digest rides the description
         for verb in PHASE1_VERBS:
             assert _camel(verb) in tool.description

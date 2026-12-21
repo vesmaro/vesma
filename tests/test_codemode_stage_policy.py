@@ -272,6 +272,26 @@ class TestPolicyMatrix:
         assert envelope["detail"] == "missing_code"
         assert seam.stub.run_calls == []
 
+    async def test_empty_call_is_protocol_error_for_permitted_agent(
+        self, seam_factory: Any
+    ) -> None:
+        """Neither code nor operations — schema-VALID since board 76ec02b3
+        (no top-level required: the client SENDS it) — still fails closed
+        at the handler with the structured protocol_error envelope; the
+        sandbox is never entered. Direct ``call_tool`` (NOT the
+        ``_call_code`` helper, whose ``or``-default would replace the
+        falsy empty args)."""
+        seam = seam_factory(_PolicySettings(stage="on", agents=["zcode"]))
+        from vesma.mcp_server import call_tool
+
+        with as_agent("zcode"):
+            result = await call_tool("vesma_code", {})
+        envelope = json.loads(result[0].text)
+        assert envelope["reason"] == "protocol_error"
+        assert envelope["detail"] == "missing_code"
+        assert seam.stub.run_calls == []
+        assert seam.stub.batch_calls == []
+
 
 class TestKillSwitchIndependence:
     async def test_tripped_switch_beats_policy(self, seam_factory: Any) -> None:
