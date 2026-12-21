@@ -11,7 +11,10 @@ conditional on the §4 phase gates, owner amendments A1–A4 binding.
 All `§n` references below point to that contract.
 **Companion:** hub-side decision record `docs/adr/0002-him-matrix-selfheal.md`
 in the agent-plugins repository; reference implementation `tools/plugin-sync`
-in the same repository (pinned build `0d672aea` at contract time).
+in the same repository (pinned build `0d672aea` at contract time;
+re-vendored to hub `edd11ff` / sha256 `82dbb018…c5fb` by the 6.23.6
+train — the contract-time build broke on Python 3.14.4 argparse
+`SUPPRESS`).
 
 ## Why the seam exists
 
@@ -122,6 +125,7 @@ note together with the acceptance gate.
 - Hub decision record: `docs/adr/0002-him-matrix-selfheal.md`
   (agent-plugins repository).
 - Reference implementation: `tools/plugin-sync`, agent-plugins repository,
-  pinned build `0d672aea` at contract time.
+  pinned build `0d672aea` at contract time (re-vendored to hub `edd11ff` /
+  sha256 `82dbb018…c5fb` by the 6.23.6 train).
 - vesma-side executor: `vesma doctor heal`, Phase 2 self-heal, this
   repository (plan line VESMA-R3).
