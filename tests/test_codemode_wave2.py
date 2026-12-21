@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import jsonschema
 import pytest
 
 from vesma.codemode import (
@@ -211,6 +212,54 @@ class TestMutationSet:
         workflow.input_schema["required"] = [*workflow.input_schema.get("required", []), "force"]
         with pytest.raises(ValueError, match="REQUIRED"):
             generate_stubs(tools)
+
+
+# ── the vesma_code input-schema contract (board 76ec02b3) ────────────────────
+
+
+class TestVesmaCodeInputSchemaContract:
+    """The wire schema must admit BOTH call modes AND the empty call.
+
+    The tool contract is «code OR operations»; a top-level
+    ``required: ["code"]`` made MCP clients reject the operations batch
+    BEFORE the call ever left the client (the handler always supported
+    it). The fix drops the top-level required entirely (board 76ec02b3):
+    an ``anyOf(required code, required operations)`` clause was REJECTED
+    because it makes the call carrying neither schema-invalid — the
+    client would again pre-empt the server's structured
+    protocol_error/missing_code answer. The legs below run the same
+    jsonschema validation a conforming client performs against
+    ``input_schema``; the SCHEMA SHAPE itself is pinned in
+    test_codemode_wave1 (the manifest seam test).
+    """
+
+    @staticmethod
+    def _code_schema() -> dict[str, Any]:
+        tools = asyncio.run(_live_tools())
+        return next(t.input_schema for t in tools if t.name == "vesma_code")
+
+    def test_operations_only_passes_input_schema_validation(self) -> None:
+        jsonschema.validate(
+            {"operations": [{"verb": "vesma_stats", "args": {}}]}, self._code_schema()
+        )  # must not raise
+
+    def test_code_only_passes_input_schema_validation(self) -> None:
+        jsonschema.validate({"code": "return 1;"}, self._code_schema())  # must not raise
+
+    def test_neither_code_nor_operations_is_schema_valid(self) -> None:
+        """The empty call is SENT (the schema does not stop it); the
+        SERVER answers protocol_error/missing_code — pinned on the
+        handler in test_codemode_stage_policy."""
+        jsonschema.validate({}, self._code_schema())  # must not raise
+        jsonschema.validate({"timeout_sec": 5}, self._code_schema())  # must not raise
+
+    def test_malformed_batch_still_fails_validation(self) -> None:
+        """Dropping the top-level required does NOT loosen the batch
+        item shape: each operation still needs verb + args."""
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate({"operations": [{"verb": "vesma_stats"}]}, self._code_schema())
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate({"code": 42}, self._code_schema())
 
 
 # ── M5/A-12: the mutation invariant in code ───────────────────────────────────
@@ -1030,7 +1079,7 @@ class TestHandlerSeam:
         tools = await list_tools()
         tool = next(t for t in tools if t.name == "vesma_code")
         assert "operations" in tool.input_schema["properties"]
-        assert tool.input_schema["required"] == ["code"]
+        assert "required" not in tool.input_schema
         for marker in ("operations", "partial", "[MUTATION]"):
             assert marker in tool.description
         ops_schema = tool.input_schema["properties"]["operations"]

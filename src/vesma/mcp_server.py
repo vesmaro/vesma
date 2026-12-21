@@ -2341,7 +2341,16 @@ def _vesma_code_tool(*, api_reference: str) -> Tool:
                     "description": "Optional wall-time cap in seconds (1-30, default 30).",
                 },
             },
-            "required": ["code"],
+            # The wire contract is «code OR operations» (board 76ec02b3):
+            # a top-level required:["code"] made MCP clients reject the
+            # operations mode BEFORE the call ever left the client. NO
+            # top-level required instead of an anyOf clause — an
+            # anyOf(required code, required operations) makes the call
+            # carrying NEITHER schema-invalid, i.e. the client would
+            # again pre-empt the server's structured answer; without a
+            # required the empty call is SENT and fails closed at the
+            # handler with protocol_error/missing_code (below) — the
+            # machine envelope the caller can act on.
         },
     )
 
