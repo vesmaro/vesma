@@ -105,12 +105,19 @@ def auto_manager() -> Iterator[MemoryManager]:
     The compression-automation pair is mandatory since nhi-3 secure
     defaults: the knob requires ``ccr.validate_markers=true`` in the SAME
     config (pinned by tests/test_config.py), so the fixture carries the
-    strict gate too.
+    strict gate too. The ADR-0053 compression timebox is raised at the
+    CONFIG level (10 s) — the knob test must measure the knob's
+    semantics, not the runner's speed: on a cold CI runner the first
+    compress legitimately exceeded the 300 ms default and the timebox
+    skip (a correct behavior) flipped the assertion (CI finding
+    2026-12-22; the timebox itself is pinned deterministically by
+    ``test_over_budget_deadline_skips_loudly`` with an explicit tiny
+    deadline, never by env speed).
     """
     with tempfile.TemporaryDirectory() as tmpdir:
-        mgr = MemoryManager(
-            _settings(Path(tmpdir), hooks_auto_compress=True, validate_markers=True)
-        )
+        settings = _settings(Path(tmpdir), hooks_auto_compress=True, validate_markers=True)
+        settings.hooks.post_tool_call_deadline_ms = 10_000
+        mgr = MemoryManager(settings)
         yield mgr
         mgr.close()
 
@@ -388,6 +395,33 @@ class TestPostToolCall:
 
         assert result["auto_compress"] is True
         assert result["compressed"] is True
+
+    def test_over_budget_deadline_skips_loudly(self, manager: MemoryManager) -> None:
+        """The ADR-0053 B1.2 timebox pin — DETERMINISTIC (env-speed-free).
+
+        An explicit 0.001 ms deadline cannot be met by any real
+        compress, so the timeout skip fires on every runner: the raw
+        passthrough carries the ``unscanned`` mark, the typed
+        ``skip_reason='timeout'`` and NO content — the §Контролы B
+        «молчаливый fail-open не акцептируем» contract. (The knob test
+        above deliberately does NOT depend on this path: its deadline
+        is a config-level 10 s so runner speed never flips it.)
+        """
+        result = dispatch_hook(
+            manager,
+            action="post_tool_call",
+            session=SESSION,
+            project=PROJECT,
+            agent=AGENT,
+            tool_name="bash",
+            output_text=TOOL_OUTPUT,
+            auto_compress=True,
+            deadline_ms=0.001,
+        )
+        assert result["compressed"] is False
+        assert result["skip_reason"] == "timeout"
+        assert result["unscanned"] is True
+        assert "compressed_text" not in result
 
     def test_identity_required(self, manager: MemoryManager) -> None:
         with pytest.raises(ValueError, match="agent is required"):
