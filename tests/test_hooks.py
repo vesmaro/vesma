@@ -24,7 +24,9 @@ the detector's own pattern catalogue; real credentials never appear.
 from __future__ import annotations
 
 import asyncio
+import shutil
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,29 @@ FAKE_AWS_KEY = "AKIAEXAMPLEABCDEFGH1"
 PROJECT = "hooks-proj"
 AGENT = "hooks-agent"
 SESSION = "hooks-session"
+
+
+def _rmtree_tolerant(path: Path) -> None:
+    """rmtree with a bounded retry — the teardown tolerance belt.
+
+    A late BACKGROUND writer may create a store file WHILE the deletion
+    is in flight (Errno 39, «Directory not empty»), making the deletion
+    fail. The known producer in this suite is the ADR-0053 B1.2
+    abandoned compress: a timeboxed-out compress MAY still land in the
+    background (the accepted fail-open window, hooks.py), so its cache
+    row can race the fixture's ``TemporaryDirectory`` cleanup on a slow
+    runner. Retry a few times instead of masking the failure: a
+    persistent OSError after the retries is a REAL leak and still
+    fails loudly.
+    """
+    for attempt in range(5):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2)
 
 
 def _settings(
@@ -92,10 +117,13 @@ def _settings(
 
 @pytest.fixture
 def manager() -> Iterator[MemoryManager]:
-    with tempfile.TemporaryDirectory() as tmpdir:
+    tmpdir = tempfile.mkdtemp()
+    try:
         mgr = MemoryManager(_settings(Path(tmpdir)))
         yield mgr
         mgr.close()
+    finally:
+        _rmtree_tolerant(Path(tmpdir))
 
 
 @pytest.fixture
@@ -114,24 +142,30 @@ def auto_manager() -> Iterator[MemoryManager]:
     ``test_over_budget_deadline_skips_loudly`` with an explicit tiny
     deadline, never by env speed).
     """
-    with tempfile.TemporaryDirectory() as tmpdir:
+    tmpdir = tempfile.mkdtemp()
+    try:
         settings = _settings(Path(tmpdir), hooks_auto_compress=True, validate_markers=True)
         settings.hooks.post_tool_call_deadline_ms = 10_000
         mgr = MemoryManager(settings)
         yield mgr
         mgr.close()
+    finally:
+        _rmtree_tolerant(Path(tmpdir))
 
 
 @pytest.fixture
 def tight_manager() -> Iterator[MemoryManager]:
     """Manager with a 1-row/min ledger budget (the session_start anti-spam legs)."""
-    with tempfile.TemporaryDirectory() as tmpdir:
+    tmpdir = tempfile.mkdtemp()
+    try:
         settings = _settings(Path(tmpdir))
         settings.session_ledger.writes_per_minute_per_session = 1
         settings.session_ledger.writes_per_minute_per_project = 2
         mgr = MemoryManager(settings)
         yield mgr
         mgr.close()
+    finally:
+        _rmtree_tolerant(Path(tmpdir))
 
 
 def _add_published(mgr: MemoryManager, content: str) -> str:
@@ -422,6 +456,26 @@ class TestPostToolCall:
         assert result["skip_reason"] == "timeout"
         assert result["unscanned"] is True
         assert "compressed_text" not in result
+
+        # ADR-0053 B1.2: the ABANDONED compress MAY still land in the
+        # background (the accepted fail-open window — the hook returns
+        # while the worker thread keeps running). DRAIN it before the
+        # fixture teardown: a background store write racing the tmp-dir
+        # deletion is the Errno-39 teardown flake (CI py3.11 finding
+        # 2026-12-23). The landing is a "may", not a "must" — no assert
+        # on the row; the poll only keeps the worker from being active
+        # during the fixture's rmtree (and terminates on its own once
+        # the row lands or the compress errors out).
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            rows = (
+                manager.sqlite._get_conn()
+                .execute("SELECT COUNT(*) AS n FROM ccr_cache")
+                .fetchone()["n"]
+            )
+            if rows:
+                break
+            time.sleep(0.05)
 
     def test_identity_required(self, manager: MemoryManager) -> None:
         with pytest.raises(ValueError, match="agent is required"):
