@@ -643,8 +643,11 @@ def _check_mcp_server() -> CheckResult:
             f"{_where(s.home)}) — user MCP not written"
         )
         if copilot_cfg.exists() and MCP_SERVER_KEY in (_mcp_keys_seen(copilot_cfg, "agents") or ()):
+            # M-slice E: a cross-home reconciliation line must name WHERE
+            # the carrier lives — an operator on the served home cannot
+            # act on a sighting that silently belongs to another box.
             notes.append(
-                "both plugin carrier and user entry present — consider "
+                f"both plugin carrier{_where(s.home)} and user entry present — consider "
                 "`vesma integration update` reconciliation"
             )
 
@@ -678,8 +681,8 @@ def _check_mcp_server() -> CheckResult:
         )
         if zcode_cfg.exists() and MCP_SERVER_KEY in (_mcp_keys_seen(zcode_cfg, "zcode") or ()):
             notes.append(
-                "both zcode plugin carrier and a harness-config vesma entry "
-                "present — consider `vesma integration update` reconciliation"
+                f"both zcode plugin carrier{_where(s.home)} and a harness-config vesma "
+                "entry present — consider `vesma integration update` reconciliation"
             )
         # Flat-skills reconciliation (carrier-skills wave, 2026-12-14): the
         # carrier carries the SAME skills the CLI once deployed flat — a
@@ -702,11 +705,39 @@ def _check_mcp_server() -> CheckResult:
                 and read_stamp(path.read_text(encoding="utf-8", errors="replace")) is not None
             ]
             if stamped:
-                notes.append(
-                    f"{carrier_target}: {len(stamped)} stamped flat skill(s) in "
-                    f"{skills_dir} beside the plugin carrier — consider "
-                    "`vesma integration update` reconciliation"
-                )
+                # M-slice E.1 conditioned prescription: the bare
+                # ``vesma integration update`` this note used to recommend
+                # is (a) exactly what the §3.C carrier-shadow gate now
+                # refuses on a home whose carrier the detectors miss, and
+                # (b) never reaches an UNDETECTED target's surface — so
+                # cross-home sightings name the carrier's HOME and the
+                # executable command its HOME/TARGET; an undetected
+                # target additionally names the heal alternative (the
+                # healer relocates stamped copies on the bounded
+                # HEALABLE_SURFACES table, mv-only recoverable backups).
+                cross_home = _where(s.home) != ""
+                undetected = tgt is not None and not tgt.is_detected()
+                if cross_home:
+                    notes.append(
+                        f"{carrier_target}: {len(stamped)} stamped flat skill(s) in "
+                        f"{skills_dir} beside the plugin carrier in {s.home} — reconcile "
+                        f"via `vesma integration update --home {Path.home()} "
+                        f"--target {carrier_target}`"
+                    )
+                elif undetected:
+                    notes.append(
+                        f"{carrier_target}: {len(stamped)} stamped flat skill(s) in "
+                        f"{skills_dir} beside the plugin carrier — the target is not "
+                        "detected, `vesma integration update` skips it; relocate the "
+                        "stamped copies via `vesma doctor heal` (dry-run default, "
+                        "mv-only backups)"
+                    )
+                else:
+                    notes.append(
+                        f"{carrier_target}: {len(stamped)} stamped flat skill(s) in "
+                        f"{skills_dir} beside the plugin carrier — consider "
+                        "`vesma integration update` reconciliation"
+                    )
 
     if vesma_seen:
         extra = f" ({absent} registry surface(s) absent)" if absent else ""
@@ -808,6 +839,34 @@ def _check_integration() -> CheckResult:
             total_missing += 1
 
     stale_listings = _cap_listing(inpack_lines) + _cap_listing(orphan_lines)
+
+    # Collision class (owner word 2026-12-23, «частное над общим»): a skill
+    # name living on BOTH the proven private carrier layer and a shared-
+    # generic flat surface is a DEFECT state, visible in every Integration
+    # verdict. The prescription is the PRUNE mover (mv-only, recoverable
+    # backups) — never ``update``: refreshing the generic layer only
+    # deepens the masking of the canonical one. Read-only here; the heal
+    # itself is operator-invoked.
+    from vesma.cli.integration import surface_collisions
+
+    collisions = surface_collisions()
+    collision_note = ""
+    if collisions:
+        listing: list[str] = []
+        for c in collisions[:5]:
+            names = ", ".join(c.names[:5])
+            if len(c.names) > 5:
+                names += f" (+{len(c.names) - 5} more)"
+            listing.append(f"{c.surface} vs {c.face} carrier in {c.carrier_home}: {names}")
+        more = f" (+{len(collisions) - 5} more surface(s))" if len(collisions) > 5 else ""
+        collision_note = (
+            " — COLLISION: private carrier layer canonical, generic flat copies shadow it "
+            f"(owner doctrine «частное над общим», 2026-12-23): {'; '.join(listing)}{more} "
+            "— relocate the generic layer with `vesma integration prune --home <H>` "
+            "(move to backup, stamped-only); `vesma integration update` is NOT the "
+            "prescription for this class"
+        )
+
     if total_missing > 0:
         return CheckResult(
             "Integration",
@@ -815,7 +874,8 @@ def _check_integration() -> CheckResult:
             f"installed v{__version__}, targets: {', '.join(target_notes)}, "
             f"{total_missing} missing file(s) — run `vesma integration setup`"
             + _cap_listing(missing_lines)
-            + stale_listings,
+            + stale_listings
+            + collision_note,
         )
     if total_stale > 0:
         classes: list[str] = []
@@ -834,7 +894,15 @@ def _check_integration() -> CheckResult:
             CheckStatus.WARN,
             f"installed v{__version__}, targets: {', '.join(target_notes)}, "
             + "; ".join(classes)
-            + stale_listings,
+            + stale_listings
+            + collision_note,
+        )
+    if collisions:
+        return CheckResult(
+            "Integration",
+            CheckStatus.WARN,
+            f"installed v{__version__}, targets: {', '.join(target_notes)}, stale: no"
+            + collision_note,
         )
     return CheckResult(
         "Integration",
@@ -941,12 +1009,19 @@ def _check_him_surfaces(
         version = sighting.carrier.version
         command = owning_channel_command(sighting)
         state = freshness_against(version, release)
+        # M-slice E.2: a cross-home redirect row must name its home — the
+        # owning channel runs THERE, not wherever doctor happens to execute;
+        # and the class distinguishes one carrier per N homes (the live
+        # 23.12 machine: zcode-cache in one box, hub faces in another).
+        home_note = "" if str(sighting.home) == str(served_home) else f" in {sighting.home}"
+        carrier_home_count = len({s.home for s in sightings})
+        homes_note = f" (carrier in {carrier_home_count} homes)" if carrier_home_count > 1 else ""
         if state == "fresh":
-            return f"FRESHNESS: fresh (carrier v{version})"
+            return f"FRESHNESS: fresh (carrier v{version}{home_note}{homes_note})"
         if state == "stale":
             return (
-                f"FRESHNESS: stale (carrier v{version} < release v{release}) — "
-                f"refresh via the owning channel ({command}); "
+                f"FRESHNESS: stale (carrier v{version} < release v{release}{home_note}{homes_note})"
+                f" — refresh via the owning channel ({command}); "
                 "`vesma integration update` will NOT refresh carrier-owned surfaces"
             )
         # Unknown freshness: an unreadable manifest, or a CROSS-SCHEME
@@ -959,6 +1034,8 @@ def _check_him_surfaces(
         return (
             f"FRESHNESS: unknown — carrier present ({sighting.face} face"
             + (f", v{version}" if version is not None else "")
+            + home_note
+            + homes_note
             + ", version line not comparable with the release line"
             + f") — refresh via the owning channel ({command}); "
             "`vesma integration update` will NOT refresh carrier-owned surfaces"

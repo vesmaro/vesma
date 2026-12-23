@@ -33,12 +33,20 @@ from vesma.cli.agent_wiring import (
     wire_agent,
 )
 from vesma.cli.integration import (
+    CARRIER_DETECTORS,
     DeployResult,
     DeployStatus,
     IntegrationManager,
     VerifyResult,
+    carrier_report_version,
+    carrier_shadow_signal,
+    discover_carriers,
+    face_shadow_candidates,
     freshness_against,
+    known_homes,
     load_targets,
+    registry_claims,
+    surface_collisions,
 )
 
 console = Console()
@@ -271,34 +279,50 @@ def _resolve_agents_to_wire(
     return []
 
 
-def _run_skill_prune(*, home: Path | None, dry_run: bool) -> None:
-    """Run the duplicate-skills prune and print the move report.
+def _print_prune_report(home: Path, *, dry_run: bool, label: bool = False) -> int:
+    """Run the whole-table duplicate prune for ONE home, print the report.
 
-    Prune-only mode of ``integration setup --prune-duplicates``: no
-    deploy, no MCP registration, no agent wiring — the stamped
-    ``vesma-*`` duplicates of ``~/.agents/skills`` relocate into the
-    timestamped backup dir (or the honest no-op line when the surface is
-    already clean).
+    Move-only, stamped-only, one timestamped backup root per run (the
+    mover contract of :meth:`IntegrationManager
+    .prune_flat_skill_surfaces`); returns the number relocated. Used by
+    both the standalone ``integration prune`` verb and the
+    ``setup --prune-duplicates`` alias.
     """
     mgr = _manager(home=home)
     prefix = "[cyan][dry-run][/cyan] " if dry_run else ""
     try:
-        result = mgr.prune_duplicate_skills(dry_run=dry_run)
+        result = mgr.prune_flat_skill_surfaces(dry_run=dry_run)
     except Exception as exc:
         console.print(f"[red]✗ Prune failed: {exc}[/red]")
         raise typer.Exit(1) from exc
-    if not result.moved:
+    if label:
+        console.print(f"[bold]home {home}[/bold]")
+    if not result.moved_total:
         console.print(
-            f"{prefix}Nothing to prune — no stamped vesma-* duplicates in {result.skills_dir}."
+            f"{prefix}Nothing to prune — no stamped vesma-* duplicates in {home} flat surfaces."
         )
-        return
-    backup = result.backup_dir if result.backup_dir is not None else "<none>"
-    console.print(f"{prefix}Moving duplicates into backup: [bold]{backup}[/bold]")
-    for src, dest in result.moved:
-        console.print(f"  {prefix}{src} [dim]→[/dim] {dest}")
-    untouched = f", {result.kept} non-vesma/unstamped entries untouched" if result.kept else ""
+        return 0
+    assert result.backup_dir is not None  # moved_total > 0 ⇒ planned dir reported
+    console.print(f"{prefix}Moving duplicates into backup: [bold]{result.backup_dir}[/bold]")
+    for surface in result.surfaces:
+        for src, dest in surface.moved:
+            console.print(f"  {prefix}{src} [dim]→[/dim] {dest}")
+    kept = sum(surface.kept for surface in result.surfaces)
+    untouched = f", {kept} non-vesma/unstamped entries untouched" if kept else ""
     verb = "Would prune" if dry_run else "Pruned"
-    console.print(f"[green]✓[/green] {verb} {len(result.moved)} duplicate(s){untouched}.")
+    console.print(f"[green]✓[/green] {verb} {result.moved_total} duplicate(s){untouched}.")
+    return result.moved_total
+
+
+def _run_skill_prune(*, home: Path | None, dry_run: bool) -> None:
+    """Prune-only mode of ``integration setup --prune-duplicates`` (alias of
+    the standalone ``integration prune`` verb): no deploy, no MCP
+    registration, no agent wiring — the stamped ``vesma-*`` duplicates
+    across the whole flat-skills table (registry targets + retired legacy
+    surfaces, M-slice §3.D) relocate into one timestamped backup directory
+    (or the honest no-op line when every surface is already clean).
+    """
+    _print_prune_report(home if home is not None else Path.home(), dry_run=dry_run)
 
 
 def _run_agent_wiring(
@@ -316,6 +340,73 @@ def _run_agent_wiring(
 # ── Commands ──────────────────────────────────────────────────────────────────
 
 
+def _print_carrier_faces(home: Path | None) -> None:
+    """Machine-readable per-face carrier verdict (M-slice §3.C-3).
+
+    What the coordinator used to do with manual ``ls`` sweeps becomes one
+    stable line per face: ``carrier=yes`` names the path, the version and
+    the MANIFEST POSITION (provenance); ``carrier=no`` is a clean miss;
+    ``carrier=shadow`` lists the unrecognised vesma-like store directories
+    that trigger the §3.C-1 bare-run refusal. Registry rows (advisory
+    harness data) report present claims AND the honest
+    «registry says installed, directory gone» stale-carrier line.
+    Collision rows (owner word 2026-12-23, «частное над общим»): a name
+    on BOTH a proven private carrier layer and a shared-generic flat
+    surface is a defect state — the private layer wins, the generic copy
+    is a prune candidate (never an update candidate — updating the generic
+    layer deepens the masking).
+
+    Cross-home visibility rides :func:`known_homes` (primary + container
+    up-search + siblings + extras), so a probe from inside a box reports
+    the whole machine honestly.
+    """
+    served = home if home is not None else Path.home()
+    homes = known_homes(served)
+    console.print("\n[bold]vesma plugin carriers[/bold] (read-only probe, machine-scoped)")
+    console.print(f"  home={served} homes-probed={len(homes)}")
+    sightings = discover_carriers(served)
+    for face, _detector in CARRIER_DETECTORS:
+        face_hits = [s for s in sightings if s.face == face]
+        if face_hits:
+            for s in face_hits:
+                version = carrier_report_version(s) or "?"
+                position = s.carrier.manifest_position or "unreadable"
+                console.print(
+                    f"  face={face} carrier=yes home={s.home} path={s.carrier.root} "
+                    f"version={version} manifest={position}"
+                )
+            continue
+        candidates = face_shadow_candidates(served, face)
+        if candidates:
+            listing = ", ".join(str(candidate) for candidate in candidates)
+            console.print(f"  face={face} carrier=shadow candidates={listing}")
+        else:
+            console.print(f"  face={face} carrier=no")
+    for claim in registry_claims(served):
+        if claim.exists:
+            console.print(
+                f"  registry face={claim.face} version={claim.version or '?'} "
+                f"path={claim.install_path} state=present"
+            )
+        else:
+            console.print(
+                f"  registry face={claim.face} version={claim.version or '?'} "
+                f"path={claim.install_path} state=gone — registry says installed, "
+                "directory gone (stale carrier; the redirect it implies is NOT cancelled)"
+            )
+    for collision in surface_collisions(served):
+        # No brackets around the listing: rich would read ``[name]`` as a
+        # markup tag and silently drop it from the report.
+        names = ", ".join(collision.names[:5])
+        more = f" (+{len(collision.names) - 5} more)" if len(collision.names) > 5 else ""
+        console.print(
+            f"  collision surface={collision.surface} face={collision.face} "
+            f"carrier-home={collision.carrier_home} names={names}{more} — "
+            "private wins; generic copy shadows/masks — prune candidate "
+            f"(`vesma integration prune --home {served}`)"
+        )
+
+
 @integration_app.command(name="detect")
 def detect_cmd(
     home: Annotated[Path | None, HomeOption] = None,
@@ -326,9 +417,18 @@ def detect_cmd(
     shows, per harness, which integration targets exist and where their
     files would deploy. Read-only — the pre-flight before an `install`
     or `update` run, and the way to check what a `--home` override sees.
+
+    Since the M-slice the command also prints the machine carrier probe:
+    per store face a ``carrier=yes(path,version,manifest-position)`` /
+    ``no`` / ``shadow(candidate dirs)`` line, the advisory registry rows
+    (including «registry says installed, directory gone»), and the
+    private-vs-generic collision rows. That is the diagnostics surface
+    the §3.C shadow refusal points at.
     """
     cfg = load_targets(home=home)
     detected = cfg.detected()
+
+    _print_carrier_faces(home)
 
     if not detected:
         console.print("[yellow]No agent harnesses detected.[/yellow]")
@@ -399,6 +499,42 @@ def _report_carrier_redirects(results: list[DeployResult]) -> bool:
         "[dim]  nothing was written beside a carrier; auto-execution is a Phase 2 decision.[/dim]"
     )
     return True
+
+
+def _reject_carrier_shadow(home: Path | None) -> None:
+    """§3.C-1 fail-close gate for BARE deploy verbs (no explicit --target).
+
+    A home that shows carrier-like store evidence the detectors cannot
+    prove, plus stamped flat copies already minted, is the trap that
+    re-deployed the duplicate layer on 2026-12-23: deploying blind would
+    mint it again beside the (undetected) live carrier. The run STOPS
+    before any deploy row — redirect line + exit 3, the same loud-refusal
+    class as A1. The escape is an explicit ``--target <name>`` (ops
+    override); the diagnostics surface is ``vesma integration detect``.
+    A clean CLI-only home (no store evidence, no shadow candidates) never
+    reaches this refusal — :func:`carrier_shadow_signal` requires both
+    conditions at once.
+    """
+    signal = carrier_shadow_signal(home)
+    if signal is None:
+        return
+    console.print(
+        "\n[red]⚠ carrier-shadow: no vesma plugin carrier was detected, but this home "
+        "shows unrecognised carrier-like store layouts — refusing to deploy the flat "
+        "layer blind:[/red]"
+    )
+    for candidate in signal.candidates:
+        console.print(f"  • possible undetected carrier layout in {candidate}")
+    console.print(
+        f"  • {len(signal.stamped_flat)} stamped flat vesma-* copies already present "
+        "(evidence a carrier layer exists that the CLI is not seeing)"
+    )
+    console.print(
+        "[dim]  nothing was deployed. Diagnostics: [bold]vesma integration detect "
+        f"--home {signal.home}[/bold]; ops override: pass an explicit [bold]--target "
+        "<name>[/bold] (per-surface, intentional).[/dim]"
+    )
+    raise typer.Exit(3)
 
 
 @integration_app.command(name="setup")
@@ -544,6 +680,12 @@ def setup_cmd(
         _run_skill_prune(home=home, dry_run=dry_run)
         return
 
+    # §3.C-1 carrier-shadow fail-close (M-slice): a bare setup (no explicit
+    # target — none given or the literal 'all') never deploys the flat
+    # layer beside an undetected carrier layout; --target <name> overrides.
+    if not target or all(t.strip().lower() == "all" for t in target):
+        _reject_carrier_shadow(home)
+
     targets = _resolve_targets(target, home)
     if not targets:
         return
@@ -631,8 +773,15 @@ def update_cmd(
     outdated vesma-integration stamp are touched. Exits ``3`` when a live
     plugin carrier serving a surface is OLDER than this release (the A1
     redirect-refresh gate: the refresh belongs to the owning channel —
-    the report names the exact command; nothing is auto-executed).
+    the report names the exact command; nothing is auto-executed), and
+    exits ``3`` on the M-slice §3.C-1 carrier-shadow refusal: a bare run
+    (no explicit ``--target``, including the literal ``all``) against a
+    home with undetected carrier-like store evidence + stamped flat
+    copies deploys nothing and names the diagnostics/override path.
     """
+    if target.strip().lower() == "all":
+        _reject_carrier_shadow(home)
+
     targets = _resolve_targets(target, home)
     if not targets:
         return
@@ -654,6 +803,87 @@ def update_cmd(
         console.print("\n[cyan]✓[/cyan] Preview complete — nothing written.")
     else:
         console.print("\n[green]✓[/green] Update complete.")
+
+
+@integration_app.command(name="prune")
+def prune_cmd(
+    home: Annotated[
+        Path | None,
+        typer.Option(
+            "--home",
+            help="Prune exactly this home (writes stay inside it — the backup "
+            "root is <home>/.local/share/vesma/backups/skills-prune-<UTC>).",
+        ),
+    ] = None,
+    all_homes: Annotated[
+        bool,
+        typer.Option(
+            "--all-homes",
+            help="Sweep every home known_homes() discovers (primary + container "
+            "up-search + distrobox siblings + configured extras). DRY-RUN BY "
+            "DEFAULT — records nothing; pass --yes to apply across the machine.",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Show what would move without writing"),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            help="With --all-homes: apply the plan (write) across all discovered homes.",
+        ),
+    ] = False,
+) -> None:
+    """Move stamped ``vesma-*`` skill duplicates out of the flat surfaces.
+
+    The standalone repair verb (M-slice §3.D, replacing the string-only
+    agents-scope of ``setup --prune-duplicates`` — which stays a working
+    alias): over the registry-derived flat-skills table (every skills
+    deploy surface in ``targets.yaml`` plus the retired legacy paths),
+    relocating CLI-minted duplicates (name ``vesma-*`` AND a valid
+    ``vesma-integration`` stamp — foreign names, unstamped files and
+    symlinked directories are never ours and never move) into ONE
+    timestamped backup root per home and run. MOVE, never delete:
+    recovery is moving the directory back. Idempotent: a clean sweep
+    creates no backup directory at all.
+
+    Selection is EXPLICIT by contract: ``--home <H>`` prunes exactly H
+    (writing unless ``--dry-run``); ``--all-homes`` plans every known
+    home and only writes with ``--yes``. A bare run with neither is
+    refused — the same trap the 2026-12-23 sweep had to work around:
+    cross-environment repair names its surface first.
+    """
+    if all_homes and home is not None:
+        console.print("[red]--home and --all-homes are mutually exclusive.[/red]")
+        raise typer.Exit(1)
+    if not all_homes and home is None:
+        console.print(
+            "[red]prune requires an explicit surface: --home <H> (exactly that home) "
+            "or --all-homes (plan across the machine; add --yes to apply).[/red]"
+        )
+        raise typer.Exit(1)
+    if all_homes:
+        apply = yes and not dry_run
+        console.print(
+            f"[dim]homes discovered: {len(known_homes(home))}"
+            + ("" if apply else " — dry-run plan, nothing is written (add --yes to apply)")
+            + "[/dim]"
+        )
+        total = 0
+        for candidate in known_homes(home):
+            total += _print_prune_report(candidate, dry_run=not apply, label=True)
+        if apply:
+            console.print(f"[green]✓[/green] Machine sweep done: {total} duplicate(s) moved.")
+        else:
+            console.print(
+                f"[cyan]✓[/cyan] Dry-run plan complete: {total} duplicate(s) would move "
+                "(nothing written — re-run with --yes to apply)."
+            )
+        return
+    assert home is not None
+    _print_prune_report(home, dry_run=dry_run)
 
 
 @integration_app.command(name="verify")
