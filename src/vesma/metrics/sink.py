@@ -132,6 +132,27 @@ _STAGE_STATS_ALLOWLIST = frozenset(
         "recall.lens.name",
         "recall.lens.active",
         "task_scoped",
+        # VESMA-R14.4 — session-lane serving telemetry (counters only):
+        # served / decayed / sticky_skipped / cursor position + budget
+        # bookkeeping. The lane's raw ``query`` is NOT listed (never
+        # reaches the sidecar). Paths present only on the lane-active
+        # path, so the ledger-absent stage_stats shape is unchanged.
+        "session_lane.served",
+        "session_lane.decayed",
+        "session_lane.sticky_skipped",
+        "session_lane.cursor_step",
+        "session_lane.cursor_entries",
+        "session_lane.candidates",
+        "session_lane.floor_filtered",
+        "session_lane.vector_candidates",
+        "session_lane.vector_leg_failed",
+        "session_lane.budget_tokens",
+        "session_lane.max_blocks",
+        "session_lane.included",
+        "session_lane.skipped_budget",
+        "session_lane.skipped_blocks",
+        "session_lane.tokens_used",
+        "session_lane.redactions",
     }
 )
 

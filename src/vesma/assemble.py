@@ -147,6 +147,7 @@ from vesma.models import TASK_SLUG_RE, Memory
 from vesma.session_ledger import (
     SOURCE_SESSION_LEDGER,
     log_lane_serve,
+    record_lane_serves,
     session_lane_recall,
 )
 
@@ -1180,6 +1181,27 @@ def assemble_context(
             if isinstance(b, dict) and b.get("lane") == SESSION_LANE_VALUE
         )
         session_lane_stats["redactions"] = served_redactions
+        if mgr.settings.session_ledger.serving_cursor_enabled:
+            # R14.4 — record the serving event for the blocks the budget
+            # stage ACTUALLY included (the anti-stickiness cursor write
+            # half; the recall stays a pure read). The step also resets
+            # streaks of rows not served in this event, which is what
+            # makes the recall-side consecutive cap break the run.
+            served_ids = [
+                str(b["memory_id"])
+                for b in blocks
+                if isinstance(b, dict) and b.get("lane") == SESSION_LANE_VALUE
+            ]
+            recorded = record_lane_serves(
+                mgr,
+                project=project,
+                session=session,
+                served_ids=served_ids,
+                decayed=int(session_lane_stats.get("decayed", 0)),
+                sticky_skipped=int(session_lane_stats.get("sticky_skipped", 0)),
+            )
+            session_lane_stats["cursor_step"] = recorded["step"]
+            session_lane_stats["cursor_entries"] = recorded["entries"]
         log_lane_serve(
             mgr,
             project=project,

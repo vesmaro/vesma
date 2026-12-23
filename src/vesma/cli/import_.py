@@ -70,11 +70,13 @@ from vesma.danger_detectors import (
 )
 from vesma.models import (
     CHECKPOINT_STAMP_KEYS,
+    LEDGER_META_KEY_PREFIX,
     LEDGER_STAMP_KEYS,
     PIPELINE_RETRY_METADATA_KEYS,
     Memory,
     MemoryStatus,
     PipelineState,
+    strip_ledger_stamps,
 )
 from vesma.storage.sqlite_store import tombstones_visible
 
@@ -451,6 +453,12 @@ def _strip_imported_canon_line_keys(memory: Memory) -> list[str]:
     # the same single chokepoint as the checkpoint/retry stamps, so a
     # trusted self-backup keeps its own envelopes verbatim.
     drop |= LEDGER_STAMP_KEYS & meta.keys()
+    # VESMA-R14.4 (SecE condition 2 continuation): the hygiene meta-plane
+    # namespace (``led:serve:<id>``, ``led:serve_stats``, ``led:ttl:*``)
+    # joins the same strip class on import — a planted ``led:*`` key rides
+    # the row as if a server surface had minted it. The meta TABLE stays
+    # server-owned; this closes the memory-metadata copy channel.
+    drop |= {k for k in meta if isinstance(k, str) and k.startswith(LEDGER_META_KEY_PREFIX)}
     if drop:
         memory.metadata = {k: v for k, v in meta.items() if k not in drop}
     # ADR-0037 Д5: marks never survive an untrusted import inside a kept
@@ -981,6 +989,21 @@ def _import_sqlite(
                             # anti-forgery gate, so merge-imported rows never
                             # mint rewrite quota).
                             memory = mgr.sqlite._row_to_memory(row)
+                            # VESMA-R14.4 / R14.1 mint-strip on the SQLite
+                            # merge surface: a tampered snapshot carries raw
+                            # metadata — a planted ``metadata.ledger`` (or
+                            # a ``led:*`` hygiene key) must not land as if
+                            # the server had minted it (same #432 class as
+                            # the JSON import above; the RESTORE branch is
+                            # the operator's self-restore and is exempt).
+                            cleaned_metadata, forged_stamps = strip_ledger_stamps(memory.metadata)
+                            if forged_stamps:
+                                memory.metadata = cleaned_metadata
+                                result.warnings.append(
+                                    f"memory {mem_id}: stripped server-minted metadata "
+                                    f"from the snapshot row (mint-protection, #432): "
+                                    f"keys={forged_stamps}"
+                                )
                             # #254 review P2 — this MERGE branch is a
                             # federated write path (see the gate comment
                             # above): stamp the row so awareness keeps the

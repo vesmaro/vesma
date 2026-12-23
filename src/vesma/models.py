@@ -286,6 +286,29 @@ def strip_pipeline_retry_keys(
 # drop it).
 LEDGER_STAMP_KEYS: frozenset[str] = frozenset({"ledger"})
 
+# VESMA-R14.4 (hygiene phase, contract §4 row R14.4 + SecE condition 2):
+# the ledger hygiene meta-plane namespace. The R14.4 serving-cursor
+# records (``led:serve:<memory_id>``), the cumulative serving counters
+# (``led:serve_stats``) and the TTL cleanup stamps (``led:ttl:*``) live
+# in the store's meta TABLE — server-owned, no client API writes that
+# table. The namespace is nevertheless bound into the SAME #432
+# mint-protection strip class as the ``ledger`` envelope: no benign
+# client metadata key starts with ``led:``, so client create / update
+# merge-back / import drop any ``led:``-prefixed metadata key
+# unconditionally (a planted copy can never ride a row into a future
+# surface that reads the prefix; the meta table remains the single
+# server writer plane). ``ledger.closed_at`` (the closure stamp) rides
+# INSIDE the ``metadata.ledger`` envelope and is covered by the
+# ``ledger`` key of this class.
+LEDGER_META_KEY_PREFIX: Final[str] = "led:"
+
+
+def _is_ledger_stamp_key(key: Any) -> bool:
+    """True when ``key`` belongs to the server-minted ledger strip class."""
+    if not isinstance(key, str):
+        return False
+    return key in LEDGER_STAMP_KEYS or key.startswith(LEDGER_META_KEY_PREFIX)
+
 
 def strip_ledger_stamps(
     metadata: dict[str, Any],
@@ -296,11 +319,14 @@ def strip_ledger_stamps(
     ``(metadata, [])`` when nothing is to be dropped — the input dict is
     passed through, not copied — else a fresh dict without the keys plus
     their sorted names (call sites log the NAMES only, never the values).
+    The class is the ``ledger`` envelope key PLUS the entire ``led:``
+    prefix (the R14.4 hygiene meta-plane namespace — see
+    ``LEDGER_META_KEY_PREFIX``).
     """
-    forged = sorted(k for k in LEDGER_STAMP_KEYS if k in metadata)
+    forged = sorted(str(k) for k in metadata if _is_ledger_stamp_key(k))
     if not forged:
         return metadata, []
-    clean = {k: v for k, v in metadata.items() if k not in LEDGER_STAMP_KEYS}
+    clean = {k: v for k, v in metadata.items() if not _is_ledger_stamp_key(k)}
     return clean, forged
 
 

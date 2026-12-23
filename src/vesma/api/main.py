@@ -68,6 +68,7 @@ from vesma.models import (
 )
 from vesma.session_ledger import (
     LedgerBackpressureError,
+    LedgerCloseForbiddenError,
     LedgerDisabledError,
     LedgerRateLimitError,
 )
@@ -1700,7 +1701,10 @@ async def ledger_flush(req: LedgerFlushRequest) -> dict[str, Any]:
     two-class rate limiting, global byte backpressure. HTTP 200 for
     both ``stored`` and ``deduplicated`` receipts (idempotent by
     content hash, the rewrite precedent). The kill switch (global knob
-    or per-project opt-out) answers 409 — configuration, not payload.
+    or per-project opt-out) answers 409 — configuration, not payload. A
+    ``close_note`` batch (the R14.4 close plane) is identity-bound: a
+    caller agent that is not the session's bound owner answers 403
+    (SecE P2-1 — close is not "any bearer closes any session").
     """
     _track_http_call()
     mgr = get_manager()
@@ -1718,6 +1722,11 @@ async def ledger_flush(req: LedgerFlushRequest) -> dict[str, Any]:
     except (LedgerRateLimitError, LedgerBackpressureError) as exc:
         # Quota and byte-ceiling are BOTH backpressure: 429, not 500/422.
         raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except LedgerCloseForbiddenError as exc:
+        # SecE R14.4 P2-1: a close by an agent that is not the session's
+        # bound owner — Forbidden. Not retryable (429) and not fixable by
+        # editing the payload (422): only the owning agent may close.
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except LedgerDisabledError as exc:
         # Kill switch is a configuration conflict, not a payload error
         # (422 would tell the harness to fix the payload — it cannot).

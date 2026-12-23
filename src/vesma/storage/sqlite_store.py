@@ -1459,6 +1459,16 @@ class SQLiteStore:
             "CREATE INDEX IF NOT EXISTS idx_memories_rewrite_event_key_created "
             "ON memories(rewrite_event_key, created_at)"
         )
+        # VESMA-R14.4 — TTL cleanup index: the expiry sweep queries
+        # ``rewrite_source = 'session-ledger' AND created_at < cutoff``
+        # across all projects (ORDER BY created_at) — this index keeps
+        # that bounded scan off the whole memories table. IF NOT EXISTS
+        # no-ops after the first connect; same placement reasoning as
+        # the C10 index above.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_rewrite_source_created "
+            "ON memories(rewrite_source, created_at)"
+        )
         ccr_cols = {row[1] for row in conn.execute("PRAGMA table_info(ccr_cache)").fetchall()}
         for col, sql in _CCR_MIGRATIONS:
             if col not in ccr_cols:
@@ -3720,6 +3730,79 @@ class SQLiteStore:
         conn.commit()
         return cur.rowcount > 0
 
+    # ── VESMA-R14.4 — meta helpers for the hygiene plane ──────────────────
+    # Server-owned meta-table surfaces only: the per-row serving-cursor
+    # records (``led:serve:<memory_id>``), the global counters
+    # (``led:serve_stats``) and the TTL cleanup stamps (``led:ttl:*``).
+    # Keys carry counters/ids only — never content. No client surface
+    # writes the meta table (SecE R14.3 review confirmed the writer set).
+
+    #: SQLite variable ceiling for batched IN() helpers (well below the
+    #: modern 32766 limit; old builds cap at 999 — 500 is safe everywhere).
+    _META_BATCH: int = 500
+
+    def get_meta_many(self, keys: list[str]) -> dict[str, str]:
+        """Batch ``get_meta`` — one SELECT per 500-key chunk (R14.4).
+
+        Backs the serving-cursor read (a session's per-row cursor records)
+        without a query per row. Absent keys are simply missing from the
+        returned map.
+        """
+        if not keys:
+            return {}
+        conn = self._get_conn()
+        out: dict[str, str] = {}
+        for i in range(0, len(keys), self._META_BATCH):
+            chunk = keys[i : i + self._META_BATCH]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT key, value FROM meta WHERE key IN ({placeholders})",  # nosec B608
+                chunk,
+            ).fetchall()
+            for row in rows:
+                out[str(row["key"])] = str(row["value"])
+        return out
+
+    def delete_meta_many(self, keys: list[str]) -> int:
+        """Batch-delete meta rows; returns the number of removed rows (R14.4).
+
+        The cursor-cascade leg of purge / TTL cleanup and the closure
+        rotation: a deleted row's cursor record is dead by row-loss and
+        is removed here in the same cascade.
+        """
+        if not keys:
+            return 0
+        conn = self._get_conn()
+        removed = 0
+        for i in range(0, len(keys), self._META_BATCH):
+            chunk = keys[i : i + self._META_BATCH]
+            placeholders = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"DELETE FROM meta WHERE key IN ({placeholders})",  # nosec B608
+                chunk,
+            )
+            removed += int(cur.rowcount or 0)
+        conn.commit()
+        return removed
+
+    def count_meta_prefix(self, prefix: str) -> int:
+        """Count meta rows whose key starts with ``prefix`` (R14.4).
+
+        Range form (``key >= prefix AND key < upper``) walks the PRIMARY
+        KEY index — unlike LIKE it is not case-folded and needs no
+        escaping, so a prefix ending in ASCII punctuation is exact. The
+        serving-cursor health metric uses it for ``cursor_entries``.
+        """
+        if not prefix or ord(prefix[-1]) >= 0x7E:
+            return 0
+        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM meta WHERE key >= ? AND key < ?",
+            (prefix, upper),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
     # ── Checkpoint channel identity (vesma #251 D0) ─────────────────────
 
     def bind_session_agent(self, session_id: str, agent: str) -> str:
@@ -5606,6 +5689,75 @@ class SQLiteStore:
         cur = conn.execute(
             "DELETE FROM memories WHERE project = ? AND rewrite_source = ? AND rewrite_session = ?",
             (project, SOURCE_SESSION_LEDGER, session),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
+
+    def ledger_expired_rows(self, cutoff_iso: str, *, limit: int) -> list[tuple[str, str, str]]:
+        """Oldest-first ``(id, project, session)`` ledger rows past the TTL (R14.4).
+
+        The TTL cleanup's selection leg: index-backed on
+        ``(rewrite_source, created_at)`` (created in ``_run_migrations``),
+        bounded by ``limit`` (the per-run row cap), materializing ONLY
+        identity columns — never content. Strictly older than the cutoff
+        (``created_at < cutoff_iso``).
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT id, project, COALESCE(rewrite_session, '') AS session "
+            "FROM memories WHERE rewrite_source = ? AND created_at < ? "
+            "ORDER BY created_at ASC LIMIT ?",
+            (SOURCE_SESSION_LEDGER, cutoff_iso, int(limit)),
+        ).fetchall()
+        return [(str(r["id"]), str(r["project"] or ""), str(r["session"])) for r in rows]
+
+    def delete_ledger_rows_by_ids(self, ids: list[str]) -> int:
+        """Delete the given ledger rows by id; returns the count (R14.4 TTL).
+
+        The TTL cascade's storage leg. The ``rewrite_source`` guard keeps
+        the statement physically unable to delete a non-ledger row even
+        on a corrupted id list; FTS triggers fire per deleted row
+        (external-content delete + rowid removal) exactly like the
+        full-session purge path.
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        if not ids:
+            return 0
+        conn = self._get_conn()
+        removed = 0
+        for i in range(0, len(ids), self._META_BATCH):
+            chunk = ids[i : i + self._META_BATCH]
+            placeholders = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"DELETE FROM memories WHERE id IN ({placeholders}) AND rewrite_source = ?",  # nosec B608
+                (*chunk, SOURCE_SESSION_LEDGER),
+            )
+            removed += int(cur.rowcount or 0)
+        conn.commit()
+        return removed
+
+    def stamp_ledger_closed_at(self, project: str, session: str, closed_at_iso: str) -> int:
+        """Stamp ``ledger.closed_at`` on every row of the session lacking it (R14.4).
+
+        The closure plane's chain-sealing leg: rows of a closing session
+        are marked closed (the raw content stays UNTOUCHED — metadata
+        only, byte-verify stays valid). Returns the number of rows
+        stamped; idempotent (rows that already carry ``closed_at`` are
+        skipped). The memories_au trigger reindexes the SAME rowid with
+        the SAME content (rowids stay stable, no FTS drift).
+        """
+        from vesma.session_ledger import SOURCE_SESSION_LEDGER
+
+        conn = self._get_conn()
+        cur = conn.execute(
+            "UPDATE memories SET metadata = json_set(metadata, '$.ledger.closed_at', ?) "
+            "WHERE project = ? AND rewrite_source = ? AND rewrite_session = ? "
+            "AND json_valid(metadata) "
+            "AND json_extract(metadata, '$.ledger.closed_at') IS NULL",
+            (closed_at_iso, project, SOURCE_SESSION_LEDGER, session),
         )
         conn.commit()
         return int(cur.rowcount or 0)

@@ -73,24 +73,61 @@ point 2 + §4 hybrid ranking):
   2), ``parent_id``/``chunk_index``/``content_hash``/``model_fingerprint``
   freshness keys. Purge deletes bare + chunk vectors.
 
-Still out of scope: compact-hook bridge (R14.3), TTL cleanup worker
-(R14.4 — only the config plane), peer-lane (R14.6), sector layout
-(R14.7). ``ttl_days`` is config documentation until the R14.4 worker
-lands.
+R14.4 (hygiene phase — archcom contract §4 row R14.4 + ADR-0059 §9):
 
-Audit discipline: flush / serve / purge / verify events are journalled
-(counters only — never content) via :mod:`vesma.audit`; per-session
-scan-hit / redaction counters surface in ``stats()["session_ledger"]``
-health data without content.
+* **Closure rotation** — flushing the ``close`` role runs the closure
+  plane: every row of the session is stamped ``ledger.closed_at`` (the
+  chain is sealed; content untouched, byte-verify stays valid), the
+  session's serving cursor is retired (per-row cursor records removed —
+  data rows and vectors are NEVER deleted here, purge is separate), and
+  the manager's active session pointers are rotated (the in-memory
+  ``retrieval_iso`` stamp and any pending async assemble handles bound
+  to the session are dropped). A closed session is no longer a LIVE
+  serving target: :func:`session_lane_recall` returns zero hits (its
+  meta flags ``closed=True``). Late writes into a closed session are
+  still accepted and carry the session closure stamp (no data loss —
+  the rollout ingester never stalls); the consolidated entity in
+  external memory is the caller's G3 checkpoint, the ledger's raw rows
+  never promote.
+* **TTL cleanup** — :func:`ledger_ttl_cleanup` purges rows older than
+  ``ttl_days`` (default 30, anchored at row creation) through the SAME
+  cascade as purge (memories + FTS triggers + vectors incl. chunks +
+  serving-cursor records + the byte counter), bounded per run by
+  ``ttl_cleanup_max_rows`` and idempotent. The processor loop calls it
+  on the ``ttl_cleanup_interval_sec`` cadence (the ccr-cleanup pattern,
+  never a new worker); the global kill switch or
+  ``ttl_cleanup_enabled=false`` turns it into a no-op.
+* **Serving cursor / decay** — per-row-id state (``led:serve:<id>`` —
+  the cursor lives per-row-id, never separate; a row deletion kills it
+  by row-loss and the cascade removes the keys too) tracks how often a
+  session-lane block was served and its consecutive streak. A repeated
+  block's fused rank is multiplied by ``serving_decay ** served_count``
+  and a block already served ``serving_max_consecutive`` times in a row
+  is SKIPPED (contract gate: sticky chunks are not served a 3rd time in
+  a row; the skip resets the streak). Recording happens on the assemble
+  path only (the blocks the budget stage actually included) —
+  :func:`session_lane_recall` stays a pure read. Knob-off pins the R14.3
+  output byte-for-byte. A process-local chunk-plan LRU cache removes
+  the R14.2 cost of re-tokenizing the session's rows on every assemble
+  (the vector leg only needs the chunk KEYS, not the split texts).
+
+Still out of scope: peer-lane (R14.6), sector layout (R14.7).
+
+Audit discipline: flush / serve / purge / verify / close / ttl events
+are journalled (counters only — never content) via :mod:`vesma.audit`;
+per-session scan-hit / redaction / serving / TTL counters surface in
+``stats()["session_ledger"]`` health data without content.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import re
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
@@ -186,6 +223,108 @@ LANE_RRF_K: Final[int] = 60
 #: Chunk-key separator. Memory ids are UUIDs (no ``#``), so
 #: ``parent_id.rsplit("#", 1)`` is unambiguous.
 CHUNK_KEY_SEP: Final[str] = "#"
+
+# ── R14.4 hygiene-plane constants (contract §4 row R14.4 + ADR-0059 §9) ──────
+
+#: Per-row-id serving-cursor record prefix (meta table; value JSON
+#: ``{"c": served_count, "s": consecutive_streak, "t": last_step}``).
+#: The cursor lives PER ROW ID, never as a separate per-session object:
+#: a purged row kills its record by row-loss (and the cascade removes
+#: the key explicitly). Counters only — never content.
+SERVE_CURSOR_PREFIX: Final[str] = "led:serve:"
+
+#: Global serving-cursor counters (meta table, JSON): ``served_total``,
+#: ``decayed_total``, ``sticky_skipped_total`` — counters only, the
+#: health surface reads them; served_total is decremented when rows
+#: (and their cursor records) are cascaded away.
+SERVE_STATS_META_KEY: Final[str] = "led:serve_stats"
+
+#: Process-local chunk-plan LRU cap (keys only — derived from row ids +
+#: content hashes; no content). The R14.2 vector leg needs the chunk
+#: KEYS per row, and re-tokenizing the session's rows on every assemble
+#: cost tens of milliseconds; the cache removes that after the first
+#: assembly of a row (content_hash-keyed: ledger rows are immutable).
+#: Entry cap 1024 keeps the worst-case key-only footprint modest (a
+#: 1 MiB row's chunk-key tuple is ~tens of KiB; a live session's rows
+#: are far below the cap and cold entries evict LRU).
+CHUNK_PLAN_CACHE_CAP: Final[int] = 1024
+
+#: TTL cleanup persisted counters (meta table; counters only):
+TTL_LAST_RUN_META_KEY: Final[str] = "led:ttl:last_run_at"
+TTL_RUNS_META_KEY: Final[str] = "led:ttl:runs"
+TTL_ROWS_PURGED_META_KEY: Final[str] = "led:ttl:rows_purged_total"
+TTL_VECTORS_PURGED_META_KEY: Final[str] = "led:ttl:vectors_purged_total"
+TTL_SESSIONS_META_KEY: Final[str] = "led:ttl:sessions_total"
+TTL_LAST_ROWS_META_KEY: Final[str] = "led:ttl:last_rows"
+TTL_LAST_VECTORS_META_KEY: Final[str] = "led:ttl:last_vectors"
+
+#: Serialises serving-cursor read-modify-write + cursor cascades
+#: process-wide (MVP single-process, like _FLUSH_LOCK).
+_CURSOR_LOCK = threading.Lock()
+
+#: Process-local chunk-plan cache state (guarded by its own lock; lock
+#: order is always _CURSOR_LOCK → _chunk_plan_lock, never reversed).
+_chunk_plan_cache: OrderedDict[tuple[str, str, int], tuple[str, ...]] = OrderedDict()
+_chunk_plan_lock = threading.Lock()
+_chunk_plan_hits = 0
+_chunk_plan_misses = 0
+
+
+def _row_chunk_keys(row: Memory, max_tokens: int) -> tuple[str, ...]:
+    """Chunk-vector keys of one ledger row — cached by (id, hash, cap).
+
+    The vector-leg scorer only needs the KEYS (not the chunk texts), so
+    the expensive tokenizer pass is paid ONCE per row and reused across
+    assemblies (the R14.2 checkpoint's per-assemble tokenization cost).
+    Ledger rows are content-immutable (hash-pinned), so the envelope's
+    ``content_hash`` is the safe cache-key half; a token-cap change or a
+    hash mismatch misses naturally. Bounded LRU (``CHUNK_PLAN_CACHE_CAP``).
+    """
+    global _chunk_plan_hits, _chunk_plan_misses
+    envelope = row.metadata.get("ledger")
+    row_hash = ""
+    if isinstance(envelope, dict):
+        value = envelope.get("content_hash")
+        if isinstance(value, str):
+            row_hash = value
+    if not row_hash:
+        row_hash = content_hash(row.content)
+    cache_key = (row.id, row_hash, int(max_tokens))
+    with _chunk_plan_lock:
+        hit = _chunk_plan_cache.get(cache_key)
+        if hit is not None:
+            _chunk_plan_cache.move_to_end(cache_key)
+            _chunk_plan_hits += 1
+            return hit
+    chunks = ledger_chunks(row.content, max_tokens=max_tokens)
+    keys = tuple(ledger_chunk_key(row.id, chunk.index) for chunk in chunks)
+    with _chunk_plan_lock:
+        _chunk_plan_cache[cache_key] = keys
+        _chunk_plan_misses += 1
+        while len(_chunk_plan_cache) > CHUNK_PLAN_CACHE_CAP:
+            _chunk_plan_cache.popitem(last=False)
+    return keys
+
+
+def chunk_plan_cache_stats() -> dict[str, int]:
+    """Counters of the process-local chunk-plan cache (health metrics)."""
+    with _chunk_plan_lock:
+        return {
+            "entries": len(_chunk_plan_cache),
+            "hits": _chunk_plan_hits,
+            "misses": _chunk_plan_misses,
+        }
+
+
+def _drop_chunk_plan_entries(memory_ids: list[str]) -> None:
+    """Drop cached chunk plans of the given row ids (purge / TTL / close)."""
+    if not memory_ids:
+        return
+    drop = set(memory_ids)
+    with _chunk_plan_lock:
+        stale = [key for key in _chunk_plan_cache if key[0] in drop]
+        for key in stale:
+            del _chunk_plan_cache[key]
 
 
 def ledger_chunk_key(memory_id: str, index: int) -> str:
@@ -443,6 +582,18 @@ class LedgerDisabledError(RuntimeError):
     """
 
 
+class LedgerCloseForbiddenError(RuntimeError):
+    """Close refused: the caller agent is not the session's bound owner.
+
+    SecE R14.4 P2-1 — the close path is identity-bound on the #251
+    session→agent plane (first-closer binds via ``bind_session_agent``);
+    a foreign agent closing a session already bound to another is
+    refused. NOT a validation error (422) and NOT backpressure (429):
+    REST maps to 403 (Forbidden). The refusal happens BEFORE any ledger
+    write, so the session's rows/cursor/byte-counter are untouched.
+    """
+
+
 # ── Identity of a ledger row ─────────────────────────────────────────────────
 
 
@@ -550,6 +701,294 @@ def _validate_flush_identity(project: str, agent: str, session: str) -> None:
         )
 
 
+# ── R14.4 closure rotation (the contract §4 row: «рокировка при закрытии») ────
+
+
+def _session_closed_at(rows: list[Memory]) -> str | None:
+    """The earliest ``ledger.closed_at`` stamp among the session's rows.
+
+    Closure is derived from the rows themselves (no separate per-session
+    closure key): the closure plane stamps every row, so the presence of
+    a stamp IS the closed state; the earliest stamp is the canonical
+    closure timestamp (a re-close or late write never moves it).
+    """
+    stamps: list[str] = []
+    for row in rows:
+        envelope = row.metadata.get("ledger")
+        if isinstance(envelope, dict):
+            value = envelope.get("closed_at")
+            if isinstance(value, str) and value:
+                stamps.append(value)
+    return min(stamps) if stamps else None
+
+
+def _delete_cursor_records_locked(mgr: MemoryManager, memory_ids: list[str]) -> tuple[int, int]:
+    """Delete the per-row serving-cursor records of ``memory_ids`` (lock held).
+
+    Returns ``(entries_removed, served_removed)``. The global
+    ``served_total`` counter is decremented by the served counts of the
+    removed records (cumulative ``decayed``/``sticky_skipped`` counters
+    stay as lifetime totals). Also drops the process-local chunk plans
+    of the ids. Caller holds :data:`_CURSOR_LOCK`.
+    """
+    if not memory_ids:
+        return 0, 0
+    keys = [f"{SERVE_CURSOR_PREFIX}{memory_id}" for memory_id in memory_ids]
+    existing = mgr.sqlite.get_meta_many(keys)
+    served_removed = 0
+    for raw in existing.values():
+        record = _parse_cursor_record(raw)
+        if record is not None:
+            served_removed += record["c"]
+    removed = mgr.sqlite.delete_meta_many(list(existing.keys())) if existing else 0
+    _drop_chunk_plan_entries(memory_ids)
+    if served_removed:
+        _adjust_serve_stats_locked(mgr, served=-served_removed)
+    return removed, served_removed
+
+
+def _apply_session_closure(
+    mgr: MemoryManager,
+    *,
+    project: str,
+    session: str,
+    closed_at: str,
+) -> dict[str, int]:
+    """Run the closure rotation for one session (R14.4).
+
+    Three rotations, ZERO data loss (rows, content, vectors stay; purge
+    and TTL are separate surfaces):
+
+    1. **Ledger chain sealed** — ``ledger.closed_at`` stamped on every
+       row of the session that lacks it (content untouched; verify
+       stays valid).
+    2. **Serving cursor retired** — the session's per-row cursor records
+       are removed (the closed session's serving state is rotated out);
+       the global served_total folds out their counts.
+    3. **Active pointers rotated** — the manager drops the session's
+       in-memory ``retrieval_iso`` stamp and any pending async assemble
+       handles bound to the session (a closed session must not hand out
+       a redeemable raw context handle).
+    """
+    rows_stamped = mgr.sqlite.stamp_ledger_closed_at(project, session, closed_at)
+    ids = mgr.sqlite.ledger_row_ids(project, session)
+    with _CURSOR_LOCK:
+        cursor_removed, _served_removed = _delete_cursor_records_locked(mgr, ids)
+    pointers = mgr.rotate_session_serving_pointers(session)
+    return {
+        "rows_stamped": rows_stamped,
+        "cursor_entries_removed": cursor_removed,
+        **pointers,
+    }
+
+
+# ── R14.4 serving cursor / decay (the contract §4 «анти-липкость») ───────────
+
+
+def _parse_cursor_record(raw: str | None) -> dict[str, int] | None:
+    """Parse one per-row cursor record ``{"c", "s", "t"}`` — invalid → None.
+
+    Corrupt/foreign meta values are treated as absent (fail-safe: the
+    cursor simply forgets the row; no boost, no skip, no crash).
+    """
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    out: dict[str, int] = {}
+    for key in ("c", "s", "t"):
+        value = data.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return None
+        out[key] = value
+    return out
+
+
+def _read_session_cursors(mgr: MemoryManager, row_ids: list[str]) -> dict[str, dict[str, int]]:
+    """Read the serving-cursor records of the given session rows (one batch)."""
+    if not row_ids:
+        return {}
+    keys = [f"{SERVE_CURSOR_PREFIX}{row_id}" for row_id in row_ids]
+    raws = mgr.sqlite.get_meta_many(keys)
+    out: dict[str, dict[str, int]] = {}
+    for row_id in row_ids:
+        record = _parse_cursor_record(raws.get(f"{SERVE_CURSOR_PREFIX}{row_id}"))
+        if record is not None:
+            out[row_id] = record
+    return out
+
+
+def _read_serve_stats(mgr: MemoryManager) -> dict[str, int]:
+    """Read the global serving counters (meta JSON; counters only)."""
+    stats = {"served_total": 0, "decayed_total": 0, "sticky_skipped_total": 0}
+    raw = mgr.sqlite.get_meta(SERVE_STATS_META_KEY)
+    if not raw:
+        return stats
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return stats
+    if not isinstance(data, dict):
+        return stats
+    for key in stats:
+        value = data.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            stats[key] = value
+    return stats
+
+
+def _adjust_serve_stats_locked(
+    mgr: MemoryManager, *, served: int = 0, decayed: int = 0, sticky_skipped: int = 0
+) -> None:
+    """Adjust the global serving counters (caller holds :data:`_CURSOR_LOCK`)."""
+    stats = _read_serve_stats(mgr)
+    stats["served_total"] = max(0, stats["served_total"] + served)
+    stats["decayed_total"] = max(0, stats["decayed_total"] + decayed)
+    stats["sticky_skipped_total"] = max(0, stats["sticky_skipped_total"] + sticky_skipped)
+    mgr.sqlite.set_meta(SERVE_STATS_META_KEY, json.dumps(stats, separators=(",", ":")))
+
+
+def record_lane_serves(
+    mgr: MemoryManager,
+    *,
+    project: str,
+    session: str,
+    served_ids: list[str],
+    decayed: int = 0,
+    sticky_skipped: int = 0,
+) -> dict[str, int]:
+    """Record one serving event into the R14.4 serving cursor (counters only).
+
+    The WRITE half of the anti-stickiness cursor: called by the assemble
+    session-lane AFTER the budget stage decided which blocks are actually
+    included. Per-row-id state (``led:serve:<memory_id>``, JSON
+    ``{c: served_count, s: consecutive_streak, t: last_step}``):
+
+    * a serving event advances the session's step (max recorded step + 1);
+    * a served row increments ``c`` and extends the streak when its
+      previous step was the immediately preceding one (else resets to 1);
+    * every OTHER previously-served row of the session has its streak
+      reset to 0 — it was NOT served in this event, the streak broke.
+      This is what makes the recall-side hard cap actually break the
+      streak: a sticky-skipped row gets its streak reset here, so it can
+      be served again on a later assembly (serve, serve, skip, serve…).
+
+    Identity gate: only ids present in the session's OWN row set are
+    ever written (a foreign id is ignored, counter ``served`` reflects
+    the admitted set). Knob-off / kill-switch returns zeros and writes
+    NOTHING. Returns counters only (never content): ``step``, ``served``,
+    ``decayed``, ``sticky_skipped``, ``entries``.
+    """
+    cfg = mgr.settings.session_ledger
+    result = {
+        "step": 0,
+        "served": 0,
+        "decayed": int(decayed),
+        "sticky_skipped": int(sticky_skipped),
+        "entries": 0,
+    }
+    if not cfg.enabled or not cfg.serving_cursor_enabled:
+        return result
+    with _CURSOR_LOCK:
+        row_ids = mgr.sqlite.ledger_row_ids(project, session)
+        if not row_ids:
+            return result
+        row_id_set = set(row_ids)
+        records = _read_session_cursors(mgr, row_ids)
+        max_step = max((record["t"] for record in records.values()), default=0)
+        step = max_step + 1
+        served_set = {memory_id for memory_id in served_ids if memory_id in row_id_set}
+        updates: list[tuple[str, dict[str, int]]] = []
+        for row_id in row_ids:
+            record = records.get(row_id)
+            if row_id in served_set:
+                if record is None:
+                    new_record = {"c": 1, "s": 1, "t": step}
+                else:
+                    streak = record["s"] + 1 if record["t"] == step - 1 else 1
+                    new_record = {"c": record["c"] + 1, "s": streak, "t": step}
+                updates.append((row_id, new_record))
+            elif record is not None and record["s"] != 0:
+                updates.append((row_id, {"c": record["c"], "s": 0, "t": record["t"]}))
+        for row_id, new_record in updates:
+            mgr.sqlite.set_meta(
+                f"{SERVE_CURSOR_PREFIX}{row_id}",
+                json.dumps(new_record, separators=(",", ":")),
+            )
+        _adjust_serve_stats_locked(
+            mgr, served=len(served_set), decayed=decayed, sticky_skipped=sticky_skipped
+        )
+        result["step"] = step if served_set else max_step
+        result["served"] = len(served_set)
+        result["entries"] = len(records) + len(served_set - set(records))
+    return result
+
+
+def ledger_serving_stats(mgr: MemoryManager) -> dict[str, Any]:
+    """Health view of the R14.4 serving-cursor plane (counters only).
+
+    ``cursor_entries`` is the live count of per-row cursor records
+    (index-backed meta key range); ``served_total``/``decayed_total``/
+    ``sticky_skipped_total`` are the cumulative counters; the chunk-plan
+    cache stats close the R14.2 tokenization-cost loop.
+    """
+    cfg = mgr.settings.session_ledger
+    stats = _read_serve_stats(mgr)
+    cache = chunk_plan_cache_stats()
+    # Flat scalar keys (no nested dict): the CLI stats renderer flattens one
+    # level only, and a nested dict here would leak a raw Python repr into
+    # the terminal (cli-audit 2026-10-08 P2, pinned by
+    # test_stats_no_raw_dict_reprs).
+    return {
+        # CONSUMERS (vesma ledger status, health dashboards) must read the
+        # FLAT ``vector_plan_cache_*`` keys — there is no nested
+        # ``vector_plan_cache`` dict by design (SecE P1).
+        "enabled": cfg.serving_cursor_enabled,
+        "decay": cfg.serving_decay,
+        "max_consecutive": cfg.serving_max_consecutive,
+        "cursor_entries": mgr.sqlite.count_meta_prefix(SERVE_CURSOR_PREFIX),
+        "served_total": stats["served_total"],
+        "decayed_total": stats["decayed_total"],
+        "sticky_skipped_total": stats["sticky_skipped_total"],
+        "vector_plan_cache_entries": cache["entries"],
+        "vector_plan_cache_hits": cache["hits"],
+        "vector_plan_cache_misses": cache["misses"],
+    }
+
+
+def _meta_int(mgr: MemoryManager, key: str) -> int:
+    """Parse one int-valued meta key (absent/corrupt → 0)."""
+    raw = mgr.sqlite.get_meta(key)
+    if raw is None:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
+def ledger_ttl_stats(mgr: MemoryManager) -> dict[str, Any]:
+    """Health view of the R14.4 TTL cleanup plane (counters only)."""
+    cfg = mgr.settings.session_ledger
+    return {
+        "cleanup_enabled": cfg.ttl_cleanup_enabled,
+        "ttl_days": cfg.ttl_days,
+        "interval_sec": cfg.ttl_cleanup_interval_sec,
+        "max_rows_per_run": cfg.ttl_cleanup_max_rows,
+        "runs": _meta_int(mgr, TTL_RUNS_META_KEY),
+        "last_run_at": mgr.sqlite.get_meta(TTL_LAST_RUN_META_KEY),
+        "rows_purged_total": _meta_int(mgr, TTL_ROWS_PURGED_META_KEY),
+        "vectors_purged_total": _meta_int(mgr, TTL_VECTORS_PURGED_META_KEY),
+        "sessions_total": _meta_int(mgr, TTL_SESSIONS_META_KEY),
+        "last_rows_purged": _meta_int(mgr, TTL_LAST_ROWS_META_KEY),
+        "last_vectors_deleted": _meta_int(mgr, TTL_LAST_VECTORS_META_KEY),
+    }
+
+
 # ── The flush (W4 — the single write surface) ────────────────────────────────
 
 
@@ -580,7 +1019,10 @@ def ledger_flush(
             the R14.3 compact bridge's output form.
         close_note: Optional closing note (role ``close``) — its envelope
             carries ``closed_at`` (the R14.4 closure plane stamps the
-            remaining rows).
+            remaining rows). Supplying it marks this as a CLOSE and runs
+            the identity gate (SecE P2-1): the caller ``agent`` must match
+            the session's #251 binding, and the first closer of an unbound
+            session becomes its binder.
         priority: ``normal`` (default) or ``compact`` — the compact
             class is checked against the SEPARATE priority buckets only
             (never against the normal ones: a compact-boundary flush
@@ -598,6 +1040,9 @@ def ledger_flush(
         ValueError: Boundary validation (identity, size caps, batch cap,
             anchor conflict, scanner-unavailable refusal).
         LedgerDisabledError: Kill switch on (global knob or per-project).
+        LedgerCloseForbiddenError: A ``close_note`` was given by an agent
+            that is not the session's bound owner (first-closer binding,
+            SecE P2-1; REST maps to 403).
         LedgerRateLimitError: The class bucket for this flush is
             exhausted (batch-atomic: a partially-fitting batch is
             refused whole; deduplicated items consume no quota).
@@ -644,6 +1089,33 @@ def ledger_flush(
             f"session ledger is disabled for project {project!r} "
             f"(per-project opt-out; `vesma ledger enable --project {project}` clears it)"
         )
+
+    # ── R14.4 / SecE P2-1: close-path identity binding. A close is NOT ──
+    # ── "any bearer closes any session": the caller agent must match   ──
+    # ── the session's binding on the #251 session→agent plane. The     ──
+    # ── FIRST closer of an unbound session becomes its binder          ──
+    # ── (``bind_session_agent`` is first-writer-wins, atomic); a close  ──
+    # ── by a different agent than the bound owner is refused with      ──
+    # ── ZERO ledger side effects (no write, no cursor/closure change)   ──
+    # ── — checked BEFORE redaction + the flush lock. Covers BOTH the    ──
+    # ── CLI (``ledger close``) and the REST flush path: they share this  ──
+    # ── single write surface. The CLI stays trusted at the OS boundary  ──
+    # ── (its ``--agent`` is taken at face value, same as REST's body).  ──
+    if close_note is not None:
+        bound_agent = mgr.sqlite.bind_session_agent(session, agent)
+        if bound_agent != agent:
+            logger.warning(
+                "session_ledger: close REFUSED project=%s session=%s claimed_agent=%s "
+                "bound_agent=%s — first-closer identity binding mismatch (SecE P2-1)",
+                project,
+                session,
+                agent,
+                bound_agent,
+            )
+            raise LedgerCloseForbiddenError(
+                f"session {session!r} is bound to agent {bound_agent!r}; refusing "
+                f"close by agent {agent!r} (first-closer identity binding, #251 plane)"
+            )
 
     # ── At-rest redaction BEFORE lock/hash/quota: the hash — and every ──
     # ── later byte-verify — is over the bytes that will be at rest.    ──
@@ -751,6 +1223,7 @@ def ledger_flush(
         existing_rows = mgr.sqlite.ledger_rows(project, session)
         existing_seqs: set[int] = set()
         existing_anchors: set[str] = set()
+        existing_closed_at: str | None = None
         for row in existing_rows:
             row_envelope = row.metadata.get("ledger")
             if isinstance(row_envelope, dict):
@@ -761,10 +1234,20 @@ def ledger_flush(
                     row_hash = row_envelope.get("content_hash")
                     if isinstance(row_hash, str):
                         existing_anchors.add(row_hash)
+                # R14.4: a closed session stays closed — late writes are
+                # accepted (no loss) and carry the session closure stamp.
+                closed_val = row_envelope.get("closed_at")
+                if (
+                    isinstance(closed_val, str)
+                    and closed_val
+                    and (existing_closed_at is None or closed_val < existing_closed_at)
+                ):
+                    existing_closed_at = closed_val
         next_seq = (max(existing_seqs) + 1) if existing_seqs else 0
 
         written: list[dict[str, Any]] = []
         envelope: dict[str, Any]
+        close_written_ts: str | None = None
         for role, safe, redactions, patterns, item_hash in pending:
             if role == "anchor":
                 if existing_anchors and item_hash not in existing_anchors:
@@ -803,7 +1286,10 @@ def ledger_flush(
             if priority == PRIORITY_COMPACT:
                 envelope["priority"] = PRIORITY_COMPACT
             if role == "close":
-                envelope["closed_at"] = datetime.now(UTC).isoformat()
+                close_written_ts = datetime.now(UTC).isoformat()
+                envelope["closed_at"] = close_written_ts
+            elif existing_closed_at is not None:
+                envelope["closed_at"] = existing_closed_at
             tags = validate_tag_contract(
                 [f"project:{project}", f"agent:{agent}", LEDGER_TAG, NO_FEDERATE_TAG],
                 strict=mgr.settings.vesma.strict_tag_contract,
@@ -854,6 +1340,18 @@ def ledger_flush(
         if incoming_bytes:
             mgr.sqlite.set_meta(BYTES_TOTAL_META_KEY, str(total_bytes + incoming_bytes))
 
+        # ── R14.4 closure rotation: a close-role item (written or a ──────
+        # ── deduplicated re-delivery, so an upgraded store heals too) ────
+        # ── runs the closure plane under the flush lock: chain sealed, ───
+        # ── serving cursor retired, active pointers rotated. Data is ─────
+        # ── NEVER deleted here (purge/TTL are separate surfaces). ────────
+        closure: dict[str, int] | None = None
+        if any(role == "close" for role, *_ in redacted):
+            closure_ts = close_written_ts or existing_closed_at or datetime.now(UTC).isoformat()
+            closure = _apply_session_closure(
+                mgr, project=project, session=session, closed_at=closure_ts
+            )
+
     stored_items = [*written, *dedup_hits]
     stored_count = len(written)
     dedup_count = len(dedup_hits)
@@ -881,7 +1379,28 @@ def ledger_flush(
         redactions=redactions_total,
         priority=priority,
     )
-    return {
+    if closure is not None:
+        logger.info(
+            "session_ledger: closed project=%s session=%s rows_stamped=%d "
+            "cursor_removed=%d pointers_rotated=%d async_dropped=%d",
+            project,
+            session,
+            closure["rows_stamped"],
+            closure["cursor_entries_removed"],
+            closure["pointers_rotated"],
+            closure["async_handles_dropped"],
+        )
+        _journal(
+            mgr,
+            event="close",
+            project=project,
+            session=session,
+            rows_stamped=closure["rows_stamped"],
+            cursor_entries_removed=closure["cursor_entries_removed"],
+            pointers_rotated=closure["pointers_rotated"],
+            async_handles_dropped=closure["async_handles_dropped"],
+        )
+    receipt: dict[str, Any] = {
         "status": "stored" if stored_count else "deduplicated",
         "project": project,
         "agent": agent,
@@ -893,6 +1412,12 @@ def ledger_flush(
         "redactions": redactions_total,
         "verified": True,
     }
+    if closure is not None:
+        # R14.4 — additive ONLY on the close-role path (the non-close
+        # receipt shape stays byte-identical to R14.1).
+        receipt["closed"] = True
+        receipt["closure"] = closure
+    return receipt
 
 
 # ── Verify (byte-verify over the rows at rest) ───────────────────────────────
@@ -981,7 +1506,35 @@ def ledger_verify(mgr: MemoryManager, *, project: str, session: str) -> dict[str
     return result
 
 
-# ── Purge cascade (SecE P0) ──────────────────────────────────────────────────
+# ── Purge cascade (SecE P0) + R14.4 TTL cleanup ──────────────────────────────
+
+
+def _purge_derivatives(mgr: MemoryManager, ids: list[str]) -> tuple[int, int]:
+    """Delete every derivative behind the given ledger row ids (R14.1/R14.4).
+
+    Shared by the full-session purge and the TTL cleanup cascade:
+
+    * vector rows per id INCLUDING the R14.2 chunk vectors (the
+      ``{id}#{i}`` family — ``delete_with_chunks`` removes the whole
+      family in one statement and never orphans a chunk behind a deleted
+      row); a vector-store failure is a warning (the row delete still
+      runs — idempotent recovery on the next pass);
+    * the per-row serving-cursor records (``led:serve:<id>``) under the
+      cursor lock, folding their served counts out of the global
+      ``served_total`` counter;
+    * the process-local chunk-plan cache entries of the ids.
+    """
+    vectors_deleted = 0
+    for memory_id in ids:
+        try:
+            vectors_deleted += mgr.vectors.delete_with_chunks(memory_id)
+        except Exception as exc:  # pragma: no cover — vector store absence
+            logger.warning(
+                "session_ledger purge: vector delete failed for %s: %s", memory_id[:8], exc
+            )
+    with _CURSOR_LOCK:
+        cursor_removed, _served_removed = _delete_cursor_records_locked(mgr, ids)
+    return vectors_deleted, cursor_removed
 
 
 def ledger_purge(mgr: MemoryManager, *, project: str, session: str) -> dict[str, Any]:
@@ -991,37 +1544,29 @@ def ledger_purge(mgr: MemoryManager, *, project: str, session: str) -> dict[str,
     journal без содержимого): ids pre-flighted (the receipt names them),
     vector rows deleted per id INCLUDING the R14.2 chunk vectors (the
     ``{id}#{i}`` family — the purge cascade must never orphan a vector
-    behind a deleted row), the
-    memory rows deleted (the FTS5 external-content triggers fire per row;
-    ``memory_edges`` rows cascade by FK), then the global byte counter is
-    recomputed EXACTLY and any future serving cursor for the session is
-    dead by row-loss (the R14.4 cursor lives per-row-id, never separate).
+    behind a deleted row), serving-cursor records removed (R14.4: the
+    cursor lives per-row-id — we delete the keys explicitly AND the
+    row-loss would kill them anyway), the memory rows deleted (the FTS5
+    external-content triggers fire per row; ``memory_edges`` rows
+    cascade by FK), then the global byte counter is recomputed EXACTLY.
     Idempotent: purging an absent session is a zero-row success.
     """
     _validate_flush_identity(project, "a", session)
-    ids = mgr.sqlite.ledger_row_ids(project, session)
-    vectors_deleted = 0
-    for memory_id in ids:
-        try:
-            # R14.2: a row can carry a bare vector AND n chunk vectors
-            # (keys ``{id}#{i}``). delete_with_chunks removes the whole
-            # family in one statement and returns the honest derivate
-            # count for the receipt (a purge receipt names what it
-            # removed, never content).
-            vectors_deleted += mgr.vectors.delete_with_chunks(memory_id)
-        except Exception as exc:  # pragma: no cover — vector store absence
-            logger.warning(
-                "session_ledger purge: vector delete failed for %s: %s", memory_id[:8], exc
-            )
-    rows_deleted = mgr.sqlite.delete_ledger_rows(project, session)
-    _, exact_bytes = mgr.sqlite.ledger_totals()
-    mgr.sqlite.set_meta(BYTES_TOTAL_META_KEY, str(exact_bytes))
+    # Serialize with flush / TTL (the _FLUSH_LOCK protocol: the byte
+    # counter and the dedup/quota reads must observe one store state).
+    with _FLUSH_LOCK:
+        ids = mgr.sqlite.ledger_row_ids(project, session)
+        vectors_deleted, cursor_removed = _purge_derivatives(mgr, ids)
+        rows_deleted = mgr.sqlite.delete_ledger_rows(project, session)
+        _, exact_bytes = mgr.sqlite.ledger_totals()
+        mgr.sqlite.set_meta(BYTES_TOTAL_META_KEY, str(exact_bytes))
     logger.info(
-        "session_ledger: purge project=%s session=%s rows=%d vectors=%d bytes_left=%d",
+        "session_ledger: purge project=%s session=%s rows=%d vectors=%d cursor=%d bytes_left=%d",
         project,
         session,
         rows_deleted,
         vectors_deleted,
+        cursor_removed,
         exact_bytes,
     )
     _journal(
@@ -1031,6 +1576,7 @@ def ledger_purge(mgr: MemoryManager, *, project: str, session: str) -> dict[str,
         session=session,
         rows=rows_deleted,
         vectors=vectors_deleted,
+        cursor_entries=cursor_removed,
         bytes_left=exact_bytes,
     )
     return {
@@ -1039,9 +1585,118 @@ def ledger_purge(mgr: MemoryManager, *, project: str, session: str) -> dict[str,
         "session": session,
         "rows_deleted": rows_deleted,
         "vectors_deleted": vectors_deleted,
+        "cursor_entries_removed": cursor_removed,
         "ledger_bytes_total": exact_bytes,
         "purged_ids": ids,
     }
+
+
+def ledger_ttl_cleanup(mgr: MemoryManager, *, now: datetime | None = None) -> dict[str, Any]:
+    """Purge expired ledger rows through the cascade (R14.4; contract §3 TTL).
+
+    Expiry is anchored at row creation: ``created_at < now - ttl_days``
+    (strictly older — a row exactly at the cutoff is retained). The
+    selection materializes identity columns only (id/project/session —
+    never content), bounded by ``ttl_cleanup_max_rows`` per run; the
+    cascade is the SAME one purge uses (vectors incl. chunks + FTS
+    triggers + serving-cursor records + byte-counter recompute), so a
+    run is idempotent and a backlog drains over ticks.
+
+    Gates: the global kill switch (``enabled=false``) and the cleanup
+    knob (``ttl_cleanup_enabled=false``) both make this a NO-OP that
+    writes nothing (byte-identical pin). Per-project opt-out does NOT
+    block TTL cleanup — retention/data-minimization applies uniformly.
+
+    Persists ``led:ttl:*`` counters for the health surface and journals
+    a ``ledger.ttl`` audit line (counters only, never content) when rows
+    were actually purged. Returns counters only.
+    """
+    cfg = mgr.settings.session_ledger
+    counters: dict[str, Any] = {
+        "enabled": bool(cfg.enabled and cfg.ttl_cleanup_enabled),
+        "ttl_days": cfg.ttl_days,
+        "rows_purged": 0,
+        "vectors_deleted": 0,
+        "sessions_touched": 0,
+        "cursor_entries_removed": 0,
+        "bytes_left": 0,
+        "budget_exhausted": False,
+    }
+    if not cfg.enabled or not cfg.ttl_cleanup_enabled:
+        return counters
+    now = now or datetime.now(UTC)
+    cutoff = (now - timedelta(days=cfg.ttl_days)).isoformat()
+    # Serialize the expiry sweep with the flush critical section (the
+    # _FLUSH_LOCK protocol: seq allocation, quota and the byte counter
+    # must observe ONE store state — a flush racing the sweep could read
+    # a stale counter or dedup against a row being deleted). Bounded by
+    # ttl_cleanup_max_rows per run; the vector/cursor side-effects run
+    # under the cursor lock inside _purge_derivatives (lock order
+    # _FLUSH_LOCK -> _CURSOR_LOCK, the same order closure uses).
+    with _FLUSH_LOCK:
+        expired = mgr.sqlite.ledger_expired_rows(cutoff, limit=cfg.ttl_cleanup_max_rows)
+        ids = [row_id for row_id, _project, _session in expired]
+        sessions = {(project, session) for _row_id, project, session in expired}
+        vectors_deleted = 0
+        cursor_removed = 0
+        rows_purged = 0
+        if ids:
+            vectors_deleted, cursor_removed = _purge_derivatives(mgr, ids)
+            rows_purged = mgr.sqlite.delete_ledger_rows_by_ids(ids)
+        _, exact_bytes = mgr.sqlite.ledger_totals()
+        mgr.sqlite.set_meta(BYTES_TOTAL_META_KEY, str(exact_bytes))
+    budget_exhausted = bool(expired) and len(expired) >= cfg.ttl_cleanup_max_rows
+    counters.update(
+        {
+            "rows_purged": rows_purged,
+            "vectors_deleted": vectors_deleted,
+            "sessions_touched": len(sessions),
+            "cursor_entries_removed": cursor_removed,
+            "bytes_left": exact_bytes,
+            "budget_exhausted": budget_exhausted,
+        }
+    )
+    # Persisted health counters (counters only — never content).
+    mgr.sqlite.set_meta(TTL_LAST_RUN_META_KEY, now.isoformat())
+    mgr.sqlite.set_meta(TTL_RUNS_META_KEY, str(_meta_int(mgr, TTL_RUNS_META_KEY) + 1))
+    mgr.sqlite.set_meta(TTL_LAST_ROWS_META_KEY, str(rows_purged))
+    mgr.sqlite.set_meta(TTL_LAST_VECTORS_META_KEY, str(vectors_deleted))
+    if rows_purged:
+        mgr.sqlite.set_meta(
+            TTL_ROWS_PURGED_META_KEY,
+            str(_meta_int(mgr, TTL_ROWS_PURGED_META_KEY) + rows_purged),
+        )
+        mgr.sqlite.set_meta(
+            TTL_VECTORS_PURGED_META_KEY,
+            str(_meta_int(mgr, TTL_VECTORS_PURGED_META_KEY) + vectors_deleted),
+        )
+        mgr.sqlite.set_meta(
+            TTL_SESSIONS_META_KEY,
+            str(_meta_int(mgr, TTL_SESSIONS_META_KEY) + len(sessions)),
+        )
+        logger.info(
+            "session_ledger: ttl cleanup ttl_days=%d rows=%d vectors=%d sessions=%d "
+            "cursor=%d bytes_left=%d exhausted=%s",
+            cfg.ttl_days,
+            rows_purged,
+            vectors_deleted,
+            len(sessions),
+            cursor_removed,
+            exact_bytes,
+            budget_exhausted,
+        )
+        _journal(
+            mgr,
+            event="ttl",
+            ttl_days=cfg.ttl_days,
+            rows=rows_purged,
+            vectors=vectors_deleted,
+            sessions=len(sessions),
+            cursor_entries=cursor_removed,
+            bytes_left=exact_bytes,
+            budget_exhausted=int(budget_exhausted),
+        )
+    return counters
 
 
 # ── R14.2 vectorization (async catch-up + heal backstop + vector leg) ────────
@@ -1221,13 +1876,15 @@ def ledger_vector_scores(
     may not have reached them — the FTS leg still serves them).
     """
     cfg = mgr.settings.session_ledger
-    per_row: dict[str, list[str]] = {}
+    per_row: dict[str, tuple[str, ...]] = {}
     for row in rows:
         envelope = row.metadata.get("ledger")
         if not isinstance(envelope, dict):
             continue
-        chunks = ledger_chunks(row.content, max_tokens=cfg.chunk_max_tokens)
-        per_row[row.id] = [ledger_chunk_key(row.id, chunk.index) for chunk in chunks]
+        # R14.4 — chunk-key plan comes from the process-local LRU cache:
+        # the first assembly of a row tokenizes it once, every later
+        # assembly pays zero tokenizer work (the R14.2 checkpoint cost).
+        per_row[row.id] = _row_chunk_keys(row, cfg.chunk_max_tokens)
     keys = [key for row_keys in per_row.values() for key in row_keys]
     if not keys:
         return {}
@@ -1292,6 +1949,19 @@ def session_lane_recall(
     (vector failure = the ≤120 s FTS-only degradation state, counter in
     ``meta``); the assemble stage-4 scan stays fail-closed regardless.
 
+    R14.4 closure gate: a session whose rows carry ``ledger.closed_at``
+    is CLOSED — it is no longer a live serving target, so recall returns
+    zero hits (``meta["closed"] = True``; the assemble output stays
+    byte-identical to the ledger-absent pipeline) while the data stays
+    on disk for CLI/verify/by-id access and TTL. R14.4 serving cursor:
+    when ``serving_cursor_enabled`` the fused score of a previously
+    served row is multiplied by ``serving_decay ** served_count`` and a
+    row whose consecutive streak reached ``serving_max_consecutive`` is
+    skipped (counted in ``meta["decayed"]`` / ``meta["sticky_skipped"]``).
+    This function stays a PURE READ — the cursor state is written by the
+    assemble path (:func:`record_lane_serves`) for the blocks actually
+    included, so repeated direct recalls remain deterministic.
+
     Returns ``(hits, meta)`` where each hit is ``(memory, fused_score)``
     in serving order; ``meta`` carries the lane counters (no content,
     deterministic across calls). Knob-off / opted-out / query-less /
@@ -1321,6 +1991,20 @@ def session_lane_recall(
     # and the vector scoring are restricted to these ids).
     rows = mgr.sqlite.ledger_rows(project, session)
     row_by_id = {row.id: row for row in rows}
+
+    # ── R14.4 closure gate: a closed session is not a live serving target ─
+    if _session_closed_at(rows) is not None:
+        meta["closed"] = True
+        return [], meta
+
+    # ── R14.4 serving cursor read (pure read; recording is assemble's job) ─
+    cursor_records: dict[str, dict[str, int]] = {}
+    if cfg.serving_cursor_enabled:
+        cursor_records = _read_session_cursors(mgr, list(row_by_id))
+        meta["decayed"] = 0
+        meta["sticky_skipped"] = 0
+        meta["cursor_entries"] = len(cursor_records)
+        meta["cursor_step"] = max((record["t"] for record in cursor_records.values()), default=0)
 
     def _seq_of(row_id: str) -> int:
         envelope = row_by_id[row_id].metadata.get("ledger") if row_id in row_by_id else None
@@ -1384,6 +2068,31 @@ def session_lane_recall(
         fused[row_id] = fused.get(row_id, 0.0) + (1 - alpha) / (LANE_RRF_K + rank)
     for rank, (row_id, _score) in enumerate(vec_leg, start=1):
         fused[row_id] = fused.get(row_id, 0.0) + alpha / (LANE_RRF_K + rank)
+
+    # ── R14.4 serving-cursor decay (anti-stickiness, contract §4) ────────
+    if cfg.serving_cursor_enabled and cursor_records and fused:
+        decayed = 0
+        sticky_skipped = 0
+        adjusted: dict[str, float] = {}
+        for row_id, score in fused.items():
+            record = cursor_records.get(row_id)
+            if record is None:
+                adjusted[row_id] = score
+                continue
+            if record["s"] >= cfg.serving_max_consecutive:
+                # Served this many times IN A ROW already: the third
+                # consecutive assembly skips it. The assemble-path
+                # record resets the streak, so the skip breaks the run.
+                sticky_skipped += 1
+                continue
+            if record["c"] > 0 and cfg.serving_decay < 1.0:
+                adjusted[row_id] = score * (cfg.serving_decay ** record["c"])
+                decayed += 1
+            else:
+                adjusted[row_id] = score
+        fused = adjusted
+        meta["decayed"] = decayed
+        meta["sticky_skipped"] = sticky_skipped
 
     ranked = sorted(fused.items(), key=lambda kv: (-kv[1], -_seq_of(kv[0])))
     served: list[tuple[Memory, float]] = []

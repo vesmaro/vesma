@@ -11,6 +11,11 @@ The operator surface of the session ledger's hygiene plane (archcom
 * ``purge``    — cascade-purge one session (memories + vectors + FTS +
   counters, journal row without content). Destructive by nature: the
   typed confirmation is required unless ``--force``.
+* ``close``    — R14.4 lifecycle closure: flush the ``close`` role and
+  run the closure rotation (chain sealed with ``closed_at``, serving
+  cursor retired, active pointers rotated). The closed session stops
+  being a live serving target; its data is preserved (purge/TTL are
+  separate surfaces).
 * ``disable`` / ``enable`` — the per-project opt-out plane (the kill
   switch's project leg; the global knob is
   ``vesma.session_ledger.enabled``).
@@ -29,7 +34,12 @@ from rich.console import Console
 from rich.table import Table
 
 from vesma.cli._manager import get_manager
-from vesma.session_ledger import is_session_ledger_row
+from vesma.session_ledger import (
+    LedgerCloseForbiddenError,
+    is_session_ledger_row,
+    ledger_serving_stats,
+    ledger_ttl_stats,
+)
 
 console = Console()
 
@@ -70,6 +80,29 @@ def status(
         f"max_total_bytes={mgr.settings.session_ledger.max_total_bytes} "
         f"ttl_days={mgr.settings.session_ledger.ttl_days} "
         f"redactions_total={mgr.sqlite.ledger_redactions_total()}"
+    )
+    serving = ledger_serving_stats(mgr)
+    ttl = ledger_ttl_stats(mgr)
+    console.print(
+        f"[bold]serving[/bold] enabled={serving['enabled']} "
+        f"decay={serving['decay']} max_consecutive={serving['max_consecutive']} "
+        f"served_total={serving['served_total']} "
+        f"decayed_total={serving['decayed_total']} "
+        f"sticky_skipped_total={serving['sticky_skipped_total']} "
+        f"cursor_entries={serving['cursor_entries']} "
+        # Flat scalar keys — ``ledger_serving_stats`` carries NO nested dict
+        # (the CLI stats renderer flattens one level and a nested dict would
+        # leak a raw repr; SecE P1: reading it as ``['vector_plan_cache']
+        # ['hits']`` raised KeyError).
+        f"vector_plan_cache_hits={serving['vector_plan_cache_hits']} "
+        f"vector_plan_cache_misses={serving['vector_plan_cache_misses']}"
+    )
+    console.print(
+        f"[bold]ttl[/bold] cleanup_enabled={ttl['cleanup_enabled']} "
+        f"ttl_days={ttl['ttl_days']} runs={ttl['runs']} "
+        f"last_run_at={ttl['last_run_at']} "
+        f"rows_purged_total={ttl['rows_purged_total']} "
+        f"vectors_purged_total={ttl['vectors_purged_total']}"
     )
     if rows == 0:
         return
@@ -167,7 +200,53 @@ def purge(
     result = mgr.ledger_purge(project=project, session=session)
     console.print(
         f"purged rows={result['rows_deleted']} vectors={result['vectors_deleted']} "
+        f"cursor_entries={result.get('cursor_entries_removed', 0)} "
         f"ledger_bytes_total={result['ledger_bytes_total']}"
+    )
+
+
+@ledger_app.command("close")
+def close(
+    session: Annotated[str, typer.Argument(help="Session id to close")],
+    config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
+    project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
+    agent: Annotated[str, typer.Option("--agent", help="Agent slug (a-z, 0-9, _, -)")] = "",
+    note: Annotated[str, typer.Option("--note", help="Closing note content")] = "Session closed.",
+) -> None:
+    """Close one session: flush the close role and run the closure rotation.
+
+    Seals the ledger chain (``closed_at`` stamped on every session row),
+    retires the session's serving cursor and rotates the active serving
+    pointers. The closed session stops being a live serving target while
+    its data stays intact — purge and TTL cleanup are separate surfaces
+    and no row is deleted by closing.
+
+    The close is identity-bound (SecE P2-1): the ``--agent`` must match
+    the session's binding; the first closer of an unbound session becomes
+    its binder. A foreign agent closing a bound session exits 1 (403
+    class) with the session left untouched. The CLI stays trusted at the
+    OS boundary — it runs as the local user, so ``--agent`` is taken at
+    face value.
+    """
+    mgr = get_manager(config)
+    if not project:
+        console.print("[red]--project is required[/red]")
+        raise typer.Exit(1)
+    if not agent:
+        console.print("[red]--agent is required[/red]")
+        raise typer.Exit(1)
+    try:
+        receipt = mgr.ledger_close(project=project, agent=agent, session=session, close_note=note)
+    except LedgerCloseForbiddenError as exc:
+        console.print(f"[red]close refused[/red] {exc}")
+        raise typer.Exit(1) from exc
+    closure = receipt.get("closure", {})
+    console.print(
+        f"closed session={session} stored={receipt['stored']} "
+        f"deduplicated={receipt['deduplicated']} "
+        f"rows_stamped={closure.get('rows_stamped', 0)} "
+        f"cursor_entries_removed={closure.get('cursor_entries_removed', 0)} "
+        f"pointers_rotated={closure.get('pointers_rotated', 0)}"
     )
 
 
