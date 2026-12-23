@@ -13,9 +13,9 @@ conditional on the §4 phase gates, owner amendments A1–A4 binding.
 Bare `§n` references below point to that contract; `ADR-0003 §n` points to
 the hub decision record named next.
 **Generalization basis:** hub ADR-0003 — `docs/adr/0003-entity-binding-precedence-selfheal.md`
-in the agent-plugins repository (PR #35, open): entity↔plugin binding (R1),
-private-over-shared precedence (R2), audit/heal for any plugin and all kinds
-(R3). Wave A committed; waves B/C in review, **not L1-accepted**.
+in the agent-plugins repository (PR #35, **merged** `19cd2a9`, L1-accepted
+2026-12-23): entity↔plugin binding (R1), private-over-shared precedence (R2),
+audit/heal for any plugin and all kinds (R3). Waves A/B/C landed and accepted.
 **Companion:** hub-side decision record `docs/adr/0002-him-matrix-selfheal.md`
 in the agent-plugins repository; reference implementation `tools/plugin-sync`
 in the same repository (pinned build `0d672aea` at contract time;
@@ -149,11 +149,11 @@ user-over-plugin, so flat `~/.agents/skills` shadow plugin skills (the
 no declarative form yet — a gap, not a healed kind. These are upstream-asks;
 the hub does not work around a vendor resolver by rewriting foreign surfaces.
 
-**Wave status (PR #35, open).** Wave A (ADR-0003 + `validate.py` gate 20) is
-committed. Waves B (audit collision detector) and C (heal all-kinds +
-stamping) are in review — cycle-2 final, **not L1-accepted**. The
-generalization is contracted here but not yet accepted hub-side; this seam
-does not claim it as landed behavior.
+**Wave status (PR #35, merged `19cd2a9`).** Wave A (ADR-0003 + `validate.py`
+gate 20), wave B (audit collision detector) and wave C (heal all-kinds +
+stamping) are landed and **L1-accepted** (2026-12-23; merged-state gates
+re-verified personally: validate rc=0, gate-20 negatives 20/20, selftest
+35/35). The generalization is contracted here and accepted hub-side.
 
 **Live-apply gate.** A live `plugin-sync heal --apply` on a box runs only on
 the owner's explicit word at a rotation boundary (R4 precedent; ADR-0003
