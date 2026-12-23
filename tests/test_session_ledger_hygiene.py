@@ -53,8 +53,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
+from vesma.api import main as api_main
+from vesma.api.main import app as rest_app
+from vesma.api.main import lifespan as rest_lifespan
 from vesma.cli.import_ import ImportMode, _strip_imported_canon_line_keys, run_import
+from vesma.cli.main import app as cli_app
 from vesma.config import Settings
 from vesma.manager import MemoryManager
 from vesma.models import Memory, MemoryCreate, MemoryUpdate
@@ -63,6 +70,7 @@ from vesma.session_ledger import (
     SERVE_CURSOR_PREFIX,
     SOURCE_SESSION_LEDGER,
     TTL_LAST_RUN_META_KEY,
+    LedgerCloseForbiddenError,
     ledger_serving_stats,
     ledger_ttl_cleanup,
     ledger_ttl_stats,
@@ -73,6 +81,7 @@ from vesma.session_ledger import (
 PROJECT = "led-hyg-proj"
 OTHER_PROJECT = "led-hyg-other"
 AGENT = "led-hyg-agent"
+PEER_AGENT = "led-hyg-peer"
 SESSION = "sess-hyg-1"
 OTHER_SESSION = "sess-hyg-2"
 
@@ -1080,3 +1089,160 @@ class TestR144StructuralPins:
             "tokens_used",
             "redactions",
         }
+
+
+# ── Fixtures for the REST + CLI surfaces (SecE P2-1 / P2-2) ──────────────────
+
+
+@pytest.fixture
+def rest_client(manager: MemoryManager) -> Iterator[TestClient]:
+    """TestClient wired to the shared ``manager`` fixture (REST flush path)."""
+    api_main._manager = manager
+    test_app = FastAPI(title="Ledger-Hyg-Test", version="0.1.0", lifespan=rest_lifespan)
+    for route in rest_app.routes:
+        test_app.routes.append(route)
+    with TestClient(test_app) as tc:
+        yield tc
+    api_main._manager = None
+
+
+@pytest.fixture
+def cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Point VESMA_CONFIG at an isolated store and reset the CLI singleton."""
+    from vesma.cli._manager import reset_manager
+
+    reset_manager()
+    cfg = tmp_path / "vesma.yaml"
+    cfg.write_text(
+        f"vesma:\n"
+        f"  vault_path: {tmp_path / 'vault'}\n"
+        f"  data_dir: {tmp_path / 'data'}\n"
+        f"  db_name: led-cli.db\n"
+        f"scanner:\n"
+        f"  enabled: false\n"
+    )
+    monkeypatch.setenv("VESMA_CONFIG", str(cfg))
+    yield cfg
+    reset_manager()
+
+
+# ── R14.4 close-path identity binding (SecE P2-1) ────────────────────────────
+
+
+class TestCloseIdentityBinding:
+    """Close is NOT "any bearer closes any session": the close path is
+    identity-bound on the #251 session→agent plane, first-closer binds."""
+
+    def test_unbound_first_close_binds_owner(self, manager: MemoryManager) -> None:
+        _flush(manager)
+        receipt = manager.ledger_close(
+            project=PROJECT, agent=AGENT, session=SESSION, close_note=CLOSE_NOTE
+        )
+        assert receipt["closed"] is True
+        # The first closer is now the bound owner: a peer close is refused.
+        with pytest.raises(LedgerCloseForbiddenError):
+            manager.ledger_close(
+                project=PROJECT, agent=PEER_AGENT, session=SESSION, close_note=LATE_DIFF
+            )
+
+    def test_bound_owner_reclose_succeeds(self, manager: MemoryManager) -> None:
+        _flush(manager)
+        first = manager.ledger_close(
+            project=PROJECT, agent=AGENT, session=SESSION, close_note=CLOSE_NOTE
+        )
+        assert first["closed"] is True
+        second = manager.ledger_close(
+            project=PROJECT, agent=AGENT, session=SESSION, close_note=CLOSE_NOTE
+        )
+        assert second["closed"] is True  # same agent == bound owner, allowed
+
+    def test_foreign_agent_close_refused_state_untouched(self, manager: MemoryManager) -> None:
+        _flush(manager)
+        manager.ledger_close(project=PROJECT, agent=AGENT, session=SESSION, close_note=CLOSE_NOTE)
+        rows_before = manager.sqlite.ledger_rows(PROJECT, SESSION)
+        row_ids_before = [r.id for r in rows_before]
+        closed_before = rows_before[0].metadata["ledger"]["closed_at"]
+        with pytest.raises(LedgerCloseForbiddenError):
+            manager.ledger_close(
+                project=PROJECT, agent=PEER_AGENT, session=SESSION, close_note=LATE_DIFF
+            )
+        rows_after = manager.sqlite.ledger_rows(PROJECT, SESSION)
+        # No new row, no re-stamp, no cursor/pointer side effects.
+        assert [r.id for r in rows_after] == row_ids_before
+        assert rows_after[0].metadata["ledger"]["closed_at"] == closed_before
+
+    def test_api_close_note_non_owner_403(
+        self, manager: MemoryManager, rest_client: TestClient
+    ) -> None:
+        owner = rest_client.post(
+            "/context/ledger/flush",
+            json={
+                "project": PROJECT,
+                "agent": AGENT,
+                "session": SESSION,
+                "anchor": ANCHOR,
+                "close_note": CLOSE_NOTE,
+            },
+        )
+        assert owner.status_code == 200
+        before = [r.id for r in manager.sqlite.ledger_rows(PROJECT, SESSION)]
+        peer = rest_client.post(
+            "/context/ledger/flush",
+            json={
+                "project": PROJECT,
+                "agent": PEER_AGENT,
+                "session": SESSION,
+                "close_note": "peer close attempt",
+            },
+        )
+        assert peer.status_code == 403
+        assert "bound to agent" in peer.json()["detail"]
+        # The refused close left the session untouched (gate runs pre-write).
+        assert [r.id for r in manager.sqlite.ledger_rows(PROJECT, SESSION)] == before
+
+
+# ── R14.4 CLI status renders the flat serving counters (SecE P1 + P2-2) ──────
+
+
+class TestCliStatusRendersServing:
+    """`vesma ledger status` must render vector_plan_cache_hits as a FLAT
+    scalar — the P1 bug (reading a nested ``vector_plan_cache`` dict) raised
+    KeyError and crashed the command; this render pin catches that class of
+    producer/consumer drift."""
+
+    def test_ledger_status_cli_renders_flat_cache_counters(self, cli_env: Path) -> None:
+        from vesma.cli._manager import get_manager
+
+        runner = CliRunner()
+        mgr = get_manager()
+        mgr._embedder = _ConstantEmbedder()
+        _flush(mgr)
+        mgr.drain_ledger_vector_queue()
+        # Active serving cursor (so cursor_entries > 0 as well).
+        out = mgr.assemble_context(session=SESSION, project=PROJECT, query=QUERY, budget=2048)
+        assert any(b.get("lane") == "session" for b in out["blocks"])
+        result = runner.invoke(cli_app, ["ledger", "status", "--project", PROJECT])
+        assert result.exit_code == 0, result.output + repr(result.exception)
+        assert "vector_plan_cache_hits=" in result.output
+        assert "vector_plan_cache_misses=" in result.output
+        # No raw Python dict repr leaked into the terminal (cli-audit P2).
+        assert "{'" not in result.output
+        hits = result.output.split("vector_plan_cache_hits=")[1].split()[0]
+        assert hits.isdigit()
+
+    def test_ledger_status_cli_renders_on_closed_session(self, cli_env: Path) -> None:
+        from vesma.cli._manager import get_manager
+
+        runner = CliRunner()
+        mgr = get_manager()
+        mgr._embedder = _ConstantEmbedder()
+        _flush(mgr)
+        mgr.drain_ledger_vector_queue()
+        mgr.assemble_context(session=SESSION, project=PROJECT, query=QUERY, budget=2048)
+        mgr.ledger_close(project=PROJECT, agent=AGENT, session=SESSION, close_note=CLOSE_NOTE)
+        result = runner.invoke(
+            cli_app, ["ledger", "status", "--project", PROJECT, "--session", SESSION]
+        )
+        assert result.exit_code == 0, result.output + repr(result.exception)
+        assert "vector_plan_cache_hits=" in result.output
+        assert "{'" not in result.output

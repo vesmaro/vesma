@@ -8318,6 +8318,12 @@ class MemoryManager:
         rotated; the closed session stops being a live serving target
         while its data stays intact (purge/TTL are separate). The
         receipt carries ``closed=True`` and the ``closure`` counters.
+
+        SecE P2-1: the close is identity-bound on the #251 plane — the
+        caller ``agent`` must match the session's binding, and the first
+        closer of an unbound session becomes its binder; a foreign agent
+        closing a bound session raises
+        :class:`vesma.session_ledger.LedgerCloseForbiddenError` (REST 403).
         """
         return self.ledger_flush(
             project=project,

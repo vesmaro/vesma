@@ -582,6 +582,18 @@ class LedgerDisabledError(RuntimeError):
     """
 
 
+class LedgerCloseForbiddenError(RuntimeError):
+    """Close refused: the caller agent is not the session's bound owner.
+
+    SecE R14.4 P2-1 — the close path is identity-bound on the #251
+    session→agent plane (first-closer binds via ``bind_session_agent``);
+    a foreign agent closing a session already bound to another is
+    refused. NOT a validation error (422) and NOT backpressure (429):
+    REST maps to 403 (Forbidden). The refusal happens BEFORE any ledger
+    write, so the session's rows/cursor/byte-counter are untouched.
+    """
+
+
 # ── Identity of a ledger row ─────────────────────────────────────────────────
 
 
@@ -932,6 +944,9 @@ def ledger_serving_stats(mgr: MemoryManager) -> dict[str, Any]:
     # the terminal (cli-audit 2026-10-08 P2, pinned by
     # test_stats_no_raw_dict_reprs).
     return {
+        # CONSUMERS (vesma ledger status, health dashboards) must read the
+        # FLAT ``vector_plan_cache_*`` keys — there is no nested
+        # ``vector_plan_cache`` dict by design (SecE P1).
         "enabled": cfg.serving_cursor_enabled,
         "decay": cfg.serving_decay,
         "max_consecutive": cfg.serving_max_consecutive,
@@ -1004,7 +1019,10 @@ def ledger_flush(
             the R14.3 compact bridge's output form.
         close_note: Optional closing note (role ``close``) — its envelope
             carries ``closed_at`` (the R14.4 closure plane stamps the
-            remaining rows).
+            remaining rows). Supplying it marks this as a CLOSE and runs
+            the identity gate (SecE P2-1): the caller ``agent`` must match
+            the session's #251 binding, and the first closer of an unbound
+            session becomes its binder.
         priority: ``normal`` (default) or ``compact`` — the compact
             class is checked against the SEPARATE priority buckets only
             (never against the normal ones: a compact-boundary flush
@@ -1022,6 +1040,9 @@ def ledger_flush(
         ValueError: Boundary validation (identity, size caps, batch cap,
             anchor conflict, scanner-unavailable refusal).
         LedgerDisabledError: Kill switch on (global knob or per-project).
+        LedgerCloseForbiddenError: A ``close_note`` was given by an agent
+            that is not the session's bound owner (first-closer binding,
+            SecE P2-1; REST maps to 403).
         LedgerRateLimitError: The class bucket for this flush is
             exhausted (batch-atomic: a partially-fitting batch is
             refused whole; deduplicated items consume no quota).
@@ -1068,6 +1089,33 @@ def ledger_flush(
             f"session ledger is disabled for project {project!r} "
             f"(per-project opt-out; `vesma ledger enable --project {project}` clears it)"
         )
+
+    # ── R14.4 / SecE P2-1: close-path identity binding. A close is NOT ──
+    # ── "any bearer closes any session": the caller agent must match   ──
+    # ── the session's binding on the #251 session→agent plane. The     ──
+    # ── FIRST closer of an unbound session becomes its binder          ──
+    # ── (``bind_session_agent`` is first-writer-wins, atomic); a close  ──
+    # ── by a different agent than the bound owner is refused with      ──
+    # ── ZERO ledger side effects (no write, no cursor/closure change)   ──
+    # ── — checked BEFORE redaction + the flush lock. Covers BOTH the    ──
+    # ── CLI (``ledger close``) and the REST flush path: they share this  ──
+    # ── single write surface. The CLI stays trusted at the OS boundary  ──
+    # ── (its ``--agent`` is taken at face value, same as REST's body).  ──
+    if close_note is not None:
+        bound_agent = mgr.sqlite.bind_session_agent(session, agent)
+        if bound_agent != agent:
+            logger.warning(
+                "session_ledger: close REFUSED project=%s session=%s claimed_agent=%s "
+                "bound_agent=%s — first-closer identity binding mismatch (SecE P2-1)",
+                project,
+                session,
+                agent,
+                bound_agent,
+            )
+            raise LedgerCloseForbiddenError(
+                f"session {session!r} is bound to agent {bound_agent!r}; refusing "
+                f"close by agent {agent!r} (first-closer identity binding, #251 plane)"
+            )
 
     # ── At-rest redaction BEFORE lock/hash/quota: the hash — and every ──
     # ── later byte-verify — is over the bytes that will be at rest.    ──

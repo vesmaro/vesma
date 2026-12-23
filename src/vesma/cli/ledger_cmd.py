@@ -35,6 +35,7 @@ from rich.table import Table
 
 from vesma.cli._manager import get_manager
 from vesma.session_ledger import (
+    LedgerCloseForbiddenError,
     is_session_ledger_row,
     ledger_serving_stats,
     ledger_ttl_stats,
@@ -89,8 +90,12 @@ def status(
         f"decayed_total={serving['decayed_total']} "
         f"sticky_skipped_total={serving['sticky_skipped_total']} "
         f"cursor_entries={serving['cursor_entries']} "
-        f"vector_plan_cache_hits={serving['vector_plan_cache']['hits']} "
-        f"vector_plan_cache_misses={serving['vector_plan_cache']['misses']}"
+        # Flat scalar keys — ``ledger_serving_stats`` carries NO nested dict
+        # (the CLI stats renderer flattens one level and a nested dict would
+        # leak a raw repr; SecE P1: reading it as ``['vector_plan_cache']
+        # ['hits']`` raised KeyError).
+        f"vector_plan_cache_hits={serving['vector_plan_cache_hits']} "
+        f"vector_plan_cache_misses={serving['vector_plan_cache_misses']}"
     )
     console.print(
         f"[bold]ttl[/bold] cleanup_enabled={ttl['cleanup_enabled']} "
@@ -215,6 +220,13 @@ def close(
     pointers. The closed session stops being a live serving target while
     its data stays intact — purge and TTL cleanup are separate surfaces
     and no row is deleted by closing.
+
+    The close is identity-bound (SecE P2-1): the ``--agent`` must match
+    the session's binding; the first closer of an unbound session becomes
+    its binder. A foreign agent closing a bound session exits 1 (403
+    class) with the session left untouched. The CLI stays trusted at the
+    OS boundary — it runs as the local user, so ``--agent`` is taken at
+    face value.
     """
     mgr = get_manager(config)
     if not project:
@@ -223,7 +235,11 @@ def close(
     if not agent:
         console.print("[red]--agent is required[/red]")
         raise typer.Exit(1)
-    receipt = mgr.ledger_close(project=project, agent=agent, session=session, close_note=note)
+    try:
+        receipt = mgr.ledger_close(project=project, agent=agent, session=session, close_note=note)
+    except LedgerCloseForbiddenError as exc:
+        console.print(f"[red]close refused[/red] {exc}")
+        raise typer.Exit(1) from exc
     closure = receipt.get("closure", {})
     console.print(
         f"closed session={session} stored={receipt['stored']} "
