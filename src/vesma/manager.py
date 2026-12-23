@@ -127,6 +127,9 @@ from vesma.session_ledger import (
     is_session_ledger_row,
     ledger_flush,
     ledger_purge,
+    ledger_serving_stats,
+    ledger_ttl_cleanup,
+    ledger_ttl_stats,
     ledger_verify,
     vectorize_ledger_rows,
 )
@@ -757,6 +760,10 @@ class MemoryManager:
         # every processor cycle, to avoid scanning the cache table
         # every `interval_sec` (default 120s).
         self._ccr_cleanup_last_ts: float = 0.0
+        # VESMA-R14.4 — ledger TTL cleanup tick stamp (same own-interval
+        # cadence as the CCR cleanup: the processor loop runs every 120s,
+        # the expiry sweep on `ttl_cleanup_interval_sec`, default 20 min).
+        self._ledger_ttl_last_ts: float = 0.0
         # ADR-0026 phase A — vitals sidecar (passive assemble metrics).
         # Guest contract: the plane NEVER blocks the server — runtime
         # failures degrade to no-ops, and even a broken deployment
@@ -5885,6 +5892,12 @@ class MemoryManager:
                         else {}
                     ),
                 },
+                # VESMA-R14.4 — hygiene plane health (counters only, no
+                # content): serving cursor / decay / cache (served,
+                # decayed, cursor entries + positions) and the TTL
+                # cleanup plane (runs, last run, purged totals).
+                "serving": ledger_serving_stats(self),
+                "ttl": ledger_ttl_stats(self),
             },
             # ADR-0027 F3 (epic #308, review round P2-2): the doc-chunk
             # ccr_cache invalidation counter — the graph_epoch posture:
@@ -7264,6 +7277,10 @@ class MemoryManager:
                     status="ok",
                     latency_ms=(time.monotonic() - _rollout_t0) * 1000,
                 )
+                # VESMA-R14.4 — the ledger TTL cleanup tick (own interval,
+                # bounded per run; a no-op when disabled). Runs in the
+                # existing processor loop — never a separate worker.
+                self._maybe_run_ledger_ttl()
                 # CCR cleanup tick — runs on its own interval, not every cycle.
                 self._maybe_run_ccr_cleanup()
                 # Vitals rollup tick (A2) — hourly, BEFORE retention.
@@ -7323,6 +7340,57 @@ class MemoryManager:
                 meta={"error_type": "CCRCleanupError"},
             )
             logger.exception("CCR cleanup failed (non-fatal)")
+
+    def _maybe_run_ledger_ttl(self) -> None:
+        """Run the ledger TTL cleanup on its own interval (VESMA-R14.4).
+
+        The ccr-cleanup cadence pattern: the processor loop runs every
+        ``interval_sec`` (120 s), the expiry sweep on
+        ``session_ledger.ttl_cleanup_interval_sec`` (default 1200 s). A
+        no-op when the global kill switch or the cleanup knob is OFF.
+        Each run is bounded (``ttl_cleanup_max_rows``) and idempotent;
+        the sweep is recorded as the ``ledger.ttl`` background verb
+        (counters only, never content) and a failure never crashes the
+        processor loop.
+        """
+        cfg = self.settings.session_ledger
+        if not cfg.enabled or not cfg.ttl_cleanup_enabled:
+            return
+        now = time.monotonic()
+        if self._ledger_ttl_last_ts and (now - self._ledger_ttl_last_ts) < (
+            cfg.ttl_cleanup_interval_sec
+        ):
+            return
+        self._ledger_ttl_last_ts = now
+        _ttl_t0 = time.monotonic()
+        try:
+            result = self.ledger_ttl_cleanup()
+            # Vitals boundary #8 (R14.4) — counters only, no content.
+            self.record_verb_vitals(
+                surface="background",
+                verb="ledger.ttl",
+                status="ok",
+                latency_ms=(time.monotonic() - _ttl_t0) * 1000,
+                meta={
+                    "counters": {
+                        "rows_purged": int(result.get("rows_purged", 0)),
+                        "vectors_deleted": int(result.get("vectors_deleted", 0)),
+                        "sessions_touched": int(result.get("sessions_touched", 0)),
+                        "cursor_removed": int(result.get("cursor_entries_removed", 0)),
+                        "budget_exhausted": int(bool(result.get("budget_exhausted", False))),
+                    }
+                },
+            )
+        except Exception:
+            # Vitals boundary #8 — the failure IS the telemetry.
+            self.record_verb_vitals(
+                surface="background",
+                verb="ledger.ttl",
+                status="error",
+                latency_ms=(time.monotonic() - _ttl_t0) * 1000,
+                meta={"error_type": "LedgerTtlCleanupError"},
+            )
+            logger.exception("ledger TTL cleanup failed (non-fatal)")
 
     # ── Vitals (ADR-0026 phase A) ─────────────────────────────────────────
 
@@ -8227,8 +8295,76 @@ class MemoryManager:
         return ledger_verify(self, project=project, session=session)
 
     def ledger_purge(self, *, project: str, session: str) -> dict[str, Any]:
-        """Cascade-purge one session's ledger (rows + vectors + FTS + counters)."""
+        """Cascade-purge one session's ledger (rows + vectors + FTS + counters).
+
+        R14.4: the cascade also removes the session's serving-cursor
+        records and folds their counts out of the global counters.
+        """
         return ledger_purge(self, project=project, session=session)
+
+    def ledger_close(
+        self,
+        *,
+        project: str,
+        agent: str,
+        session: str,
+        close_note: str = "Session closed.",
+    ) -> dict[str, Any]:
+        """Close a session: flush the ``close`` role and run the closure plane.
+
+        The R14.4 lifecycle facade (``vesma ledger close``): the close
+        row seals the chain (``closed_at`` stamped on every row), the
+        serving cursor is retired and the active serving pointers are
+        rotated; the closed session stops being a live serving target
+        while its data stays intact (purge/TTL are separate). The
+        receipt carries ``closed=True`` and the ``closure`` counters.
+        """
+        return self.ledger_flush(
+            project=project,
+            agent=agent,
+            session=session,
+            close_note=close_note,
+        )
+
+    def ledger_ttl_cleanup(self) -> dict[str, Any]:
+        """Run one bounded TTL-cleanup pass over expired ledger rows (R14.4).
+
+        The manager facade over :func:`vesma.session_ledger.ledger_ttl_cleanup`
+        (the processor loop's ``_maybe_run_ledger_ttl`` tick calls this;
+        CLI/operator and tests use the same surface). Idempotent, bounded
+        by ``session_ledger.ttl_cleanup_max_rows``; a no-op when the
+        kill switch or ``ttl_cleanup_enabled`` is OFF.
+        """
+        return ledger_ttl_cleanup(self)
+
+    def rotate_session_serving_pointers(self, session: str) -> dict[str, int]:
+        """Drop a closed session's in-memory serving pointers (R14.4).
+
+        The closure plane's pointer-rotation leg: removes the session's
+        session-scoped ``retrieved=<iso>`` stamp (so no stale first-
+        assembly stamp survives the closure) and any PENDING async
+        assemble handles bound to the session (a closed session must not
+        hand out a redeemable raw context handle). Counters only; never
+        raises; the identity is the session string only (no content).
+        """
+        pointers_rotated = 0
+        with self._retrieval_iso_lock:
+            if self._retrieval_iso.pop(session, None) is not None:
+                pointers_rotated += 1
+        async_handles_dropped = 0
+        with self._assemble_async_lock:
+            stale = [
+                handle
+                for handle, (_result, bound_session) in self._assemble_async.items()
+                if bound_session == session
+            ]
+            for handle in stale:
+                del self._assemble_async[handle]
+            async_handles_dropped = len(stale)
+        return {
+            "pointers_rotated": pointers_rotated,
+            "async_handles_dropped": async_handles_dropped,
+        }
 
     def ledger_session_rows(self, *, project: str, session: str) -> list[Memory]:
         """CLI/status read of one session's ledger rows (seq order, no gating).

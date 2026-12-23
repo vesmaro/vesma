@@ -757,9 +757,17 @@ class SessionLedgerConfig(BaseModel):
       rows (SecE P0, 429-class ``LedgerBackpressureError``, loud). 0
       disables the ceiling. Recomputed exactly on purge; advisory counter
       between flushes (meta key, flush-lock serialized).
-    * ``ttl_days`` — CONFIG PLANE ONLY in R14.1 (the cleanup worker is
-      R14.4): the documented retention of raw session chronology, default
-      30 days (aligned with ``CCRConfig.ttl_days``). No job reads it yet.
+    * ``ttl_days`` — retention of raw session chronology, default 30 days
+      (aligned with ``CCRConfig.ttl_days``; contract §3). R14.4 wires the
+      cleanup: the background processor loop (not a new worker) purges
+      expired ledger rows on the ``ttl_cleanup_interval_sec`` cadence,
+      bounded by ``ttl_cleanup_max_rows`` per run and reusing the purge
+      cascade (rows + FTS + vectors + cursors + byte counter). Expiry is
+      anchored at row creation (``created_at < now - ttl_days``); a
+      closed session's closure stamp is the serving-rotation plane, NOT
+      a second timer. ``ttl_cleanup_enabled=false`` is the knob-off
+      (byte-identical no-op; pinned); the global ``enabled=false`` kill
+      switch also stops cleanup (never delete behind a kill switch).
     * lane budget — the session-lane takes at most ``lane_budget_share``
       of the caller's assemble budget (whole blocks, never mid-block) and
       at most ``lane_max_blocks``; below ``lane_min_score`` the lane is
@@ -827,6 +835,35 @@ class SessionLedgerConfig(BaseModel):
     rollout_agent: str = ""
     rollout_max_bytes_per_cycle: int = Field(default=65_536, ge=1024, le=10_000_000)
     rollout_max_files: int = Field(default=8, ge=1, le=64)
+    # R14.4 — hygiene plane (archcom contract §4 row R14.4 + ADR-0059
+    # §9: closure rotation, TTL cleanup, serving-cursor/decay).
+    #
+    # * ``ttl_cleanup_enabled`` / ``ttl_cleanup_interval_sec`` /
+    #   ``ttl_cleanup_max_rows`` — the TTL cleanup tick's own cadence
+    #   (the ``ccr_cleanup_interval_sec`` pattern: the processor loop runs
+    #   every 120 s, cleanup scans on its own interval) and its per-run
+    #   bound. Idempotent; a big backlog drains over several ticks.
+    # * ``serving_cursor_enabled`` — the anti-stickiness serving cursor
+    #   (contract §4 §Reading: "anti-stickiness §4.3 + serving-cursor
+    #   (R14.4)"). Per-row-id state tracks how many times a block was
+    #   served in THIS session and the consecutive serve streak; a
+    #   repeated block's fused rank is multiplied by
+    #   ``serving_decay ** served_count`` and a block already served
+    #   ``serving_max_consecutive`` times in a row is SKIPPED on the next
+    #   assembly (the contract gate: sticky chunks are not served a 3rd
+    #   time in a row; the skip resets the streak). OFF pins the R14.3
+    #   behaviour byte-for-byte (no cursor state, no new stats keys).
+    # * ``serving_decay`` — multiplicative rank decay per prior serve
+    #   (0.5 default: served once → half score, twice → quarter). 1.0
+    #   disables the rank effect while the consecutive cap still bites.
+    # * ``serving_max_consecutive`` — consecutive-serve streak cap
+    #   (default 2: the third consecutive assembly skips the block).
+    ttl_cleanup_enabled: bool = True
+    ttl_cleanup_interval_sec: int = Field(default=1200, ge=60, le=86_400)
+    ttl_cleanup_max_rows: int = Field(default=500, ge=1, le=100_000)
+    serving_cursor_enabled: bool = True
+    serving_decay: float = Field(default=0.5, gt=0.0, le=1.0)
+    serving_max_consecutive: int = Field(default=2, ge=1, le=100)
 
 
 class CacheAlignerConfig(BaseModel):
