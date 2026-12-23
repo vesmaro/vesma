@@ -303,7 +303,9 @@ def _print_prune_report(home: Path, *, dry_run: bool, label: bool = False) -> in
             f"{prefix}Nothing to prune — no stamped vesma-* duplicates in {home} flat surfaces."
         )
         return 0
-    assert result.backup_dir is not None  # moved_total > 0 ⇒ planned dir reported
+    if result.backup_dir is None:  # moved_total > 0 ⇒ planned dir reported
+        console.print(f"{prefix}[red]✗ Prune reported moves without a backup dir[/red]")
+        raise typer.Exit(1)
     console.print(f"{prefix}Moving duplicates into backup: [bold]{result.backup_dir}[/bold]")
     for surface in result.surfaces:
         for src, dest in surface.moved:
@@ -890,7 +892,9 @@ def prune_cmd(
                 "(nothing written — re-run with --yes to apply)."
             )
         return
-    assert home is not None
+    if home is None:
+        console.print("[red]✗ prune requires --home or --all-homes[/red]")
+        raise typer.Exit(2)
     _print_prune_report(home, dry_run=dry_run)
 
 
