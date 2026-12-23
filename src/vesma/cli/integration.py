@@ -239,6 +239,23 @@ PLUGIN_CARRIER_ROOT = ".vscode/agent-plugins"
 PLUGIN_CARRIER_DIR_NAME = "vesma"
 PLUGIN_CARRIER_MANIFEST = "plugin.json"
 
+#: Harness-nested manifest directory of the published plugin form (M-slice
+#: §3.B): the zcode cache and the hub stores keep the manifest at
+#: ``.zcode-plugin/plugin.json`` — the LIVE L2/L3 layouts carry it ONLY
+#: there (probed 2026-12-23), so every carrier probe walks the same
+#: candidate list. Other positions (``.plugin/plugin.json`` — the VS Code
+#: synced-customizations form, L5) are deliberately NOT carrier evidence.
+ZCODE_MANIFEST_DIR = ".zcode-plugin"
+
+#: Recognised manifest positions, PROBE ORDER FIRST: the flat
+#: ``plugin.json`` is checked before the harness-nested form (a directory
+#: carrying both reads as the flat layout). Each entry is
+#: ``(relative manifest path, position label)``.
+MANIFEST_CANDIDATES: tuple[tuple[str, str], ...] = (
+    (PLUGIN_CARRIER_MANIFEST, PLUGIN_CARRIER_MANIFEST),
+    (f"{ZCODE_MANIFEST_DIR}/{PLUGIN_CARRIER_MANIFEST}", ZCODE_MANIFEST_DIR),
+)
+
 #: Maximum recursion depth (directories below the agent-plugins root) the
 #: carrier scan descends to. The known layout
 #: ``github.com/Korrnals/vscode-plugins/plugins/vesma`` sits exactly at
@@ -401,6 +418,12 @@ class PluginCarrier:
     root: Path
     version: str | None
     payload: Path | None = None
+    #: Where the manifest was proven when the carrier was detected
+    #: (M-slice §3.B honesty): ``"plugin.json"`` (top position),
+    #: ``".zcode-plugin"`` (harness-nested), ``"registry"`` (the harness
+    #: registry claimed it, no manifest the probes recognise) — ``None``
+    #: for hollow-presence carriers and pre-provenance construction sites.
+    manifest_position: str | None = None
 
 
 def carrier_skills_payload_dir(carrier: PluginCarrier) -> Path:
@@ -420,10 +443,57 @@ def _is_carrier_dir_name(name: str) -> bool:
     The exact carrier name covers the flat layouts (``agent-plugins/vesma``,
     the zcode cache); the ``-vesma`` tail covers store layouts that
     namespace the plugin into a longer directory name
-    (``vscode-synced-customization-agent-host-copilotcli-vesma``). A
-    directory whose name merely CONTAINS ``vesma`` is not a carrier.
+    (``vscode-synced-customization-agent-host-copilotcli-vesma``); the
+    ``-zcode`` suffix class (M-slice §3.B) covers the hub-slug forms this
+    machine actually produces — ``vesma-zcode`` exact and
+    ``file-…-plugins-vesma-zcode`` tailed (live L2 probe, 2026-12-23). A
+    directory whose name merely CONTAINS ``vesma`` is not a carrier; the
+    tail alone is not sufficient either — tail-matched directories must
+    also pass the manifest product-name check
+    (:func:`_manifest_declares_vesma`).
     """
-    return name == PLUGIN_CARRIER_DIR_NAME or name.endswith(f"-{PLUGIN_CARRIER_DIR_NAME}")
+    for base in (PLUGIN_CARRIER_DIR_NAME, f"{PLUGIN_CARRIER_DIR_NAME}-zcode"):
+        if name == base or name.endswith(f"-{base}"):
+            return True
+    return False
+
+
+def _manifest_in_dir(directory: Path) -> tuple[Path, str] | None:
+    """Locate a RECOGNISED carrier manifest inside one directory (§3.B).
+
+    Returns ``(manifest path, position label)``; probe order:
+    top-level ``plugin.json`` first, then ``.zcode-plugin/plugin.json``.
+    Any other nesting (``.plugin/``, ``.weird/``) is NOT evidence — L5
+    (VS Code synced customizations) lives there and is never a vesma
+    carrier. Pure existence checks: an unreadable tree is a miss, never
+    an error.
+    """
+    for rel, position in MANIFEST_CANDIDATES:
+        candidate = directory / rel
+        try:
+            if candidate.is_file():
+                return candidate, position
+        except OSError:
+            continue
+    return None
+
+
+def _manifest_declares_vesma(manifest: Path) -> bool:
+    """Whether ``plugin.json`` names the PRODUCT as ``vesma`` (§3.B).
+
+    The tail-name class is shared infrastructure (hub slugs namespace
+    every hub plugin the same way); the manifest name is the payload
+    sign that separates OUR plugin from a foreign one whose slug merely
+    ends in the tail (the gcw-vesma class, design risk 2). Unreadable
+    or malformed manifests cannot PROVE the name — they fail the check.
+    Exact-name carriers keep the bare presence contract at the call
+    sites (this function is applied to TAIL matches only).
+    """
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and data.get("name") == PLUGIN_CARRIER_DIR_NAME
 
 
 def _manifest_declares_skills_payload(manifest: Path, carrier_dir: Path) -> bool:
@@ -452,27 +522,107 @@ def _manifest_declares_skills_payload(manifest: Path, carrier_dir: Path) -> bool
     return (carrier_dir / "skills").is_dir()
 
 
+def _select_version_child_carrier(
+    parent: Path, *, tail_requires_payload: bool, exact: bool
+) -> PluginCarrier | None:
+    """Pick the carrier among a parent directory's INSTALL children (§3.B).
+
+    The hub stores namespace one plugin into a parent directory whose
+    payload lives in per-install CHILDREN — version names in the zcode
+    cache (``vesma/6.23.6/.zcode-plugin/plugin.json``), opaque hashes in
+    the VS Code hub slug (L2, ``…-vesma-zcode/1a27f600307/.zcode-plugin/
+    plugin.json``). Winner selection mirrors :func:`find_zcode_plugin_carrier`
+    exactly: children with a RECOGNISED manifest position, dotted-numeric
+    max-version wins (the manifest's version, falling back to the child
+    directory name), ties broken deterministically by the child name. The
+    returned carrier keeps ``root=parent`` for display and pins
+    ``payload`` to the winning child (the skills live beside the winner's
+    manifest, not in the parent).
+
+    ``exact`` marks an exact-name parent (``vesma``): the bare presence
+    contract skips the product-name re-check (the DIRECTORY is the
+    claim). Tailed parents must prove ``name=="vesma"`` in every
+    candidate manifest, and under ``tail_requires_payload`` additionally
+    the R13 payload sign.
+    """
+    try:
+        children = sorted(parent.iterdir())
+    except OSError:
+        return None
+    winners: list[tuple[tuple[int, ...], str, Path, str]] = []
+    for child in children:
+        if not child.is_dir():
+            continue
+        located = _manifest_in_dir(child)
+        if located is None:
+            continue
+        manifest, position = located
+        if not exact:
+            if not _manifest_declares_vesma(manifest):
+                continue
+            if tail_requires_payload and not _manifest_declares_skills_payload(manifest, child):
+                continue
+        version = _read_plugin_version(manifest) or child.name
+        winners.append((_version_sort_key(version), version, child, position))
+    if not winners:
+        return None
+    winners.sort(key=lambda item: (item[0], item[1], str(item[2])))
+    _key, version, winner, position = winners[-1]
+    return PluginCarrier(root=parent, version=version, payload=winner, manifest_position=position)
+
+
+def _carrier_in_directory(
+    directory: Path, *, tail_requires_payload: bool = False
+) -> PluginCarrier | None:
+    """One candidate directory's carrier verdict: direct manifest first,
+    then the install children (:func:`_select_version_child_carrier`).
+
+    Presence contracts unchanged: the exact name keeps the bare signal
+    (an unreadable manifest still counts, ``version=None``); a tail match
+    must additionally prove the product name in the manifest, and under
+    ``tail_requires_payload`` the R13 skills-payload sign.
+    """
+    exact = directory.name == PLUGIN_CARRIER_DIR_NAME
+    if not (exact or _is_carrier_dir_name(directory.name)):
+        return None
+    located = _manifest_in_dir(directory)
+    if located is not None:
+        manifest, position = located
+        if not exact:
+            if not _manifest_declares_vesma(manifest):
+                return None
+            if tail_requires_payload and not _manifest_declares_skills_payload(manifest, directory):
+                return None
+        return PluginCarrier(
+            root=directory, version=_read_plugin_version(manifest), manifest_position=position
+        )
+    return _select_version_child_carrier(
+        directory, tail_requires_payload=tail_requires_payload, exact=exact
+    )
+
+
 def _scan_store_for_carrier(
     root: Path, *, tail_requires_payload: bool = False
 ) -> PluginCarrier | None:
     """Bounded depth-first scan of one store root for a carrier directory.
 
-    A carrier directory tail-matches the carrier name
-    (:func:`_is_carrier_dir_name`) AND carries a
-    :data:`PLUGIN_CARRIER_MANIFEST` manifest. Cheap by contract: pure
+    A carrier directory tail-matches the carrier name classes
+    (:func:`_is_carrier_dir_name`) and carries a RECOGNISED manifest —
+    top-level ``plugin.json`` or the harness-nested
+    ``.zcode-plugin/plugin.json``, directly in it or in one of its
+    install children (L2, M-slice §3.B). Cheap by contract: pure
     filesystem, no network, early-exit on the first hit (deterministic
     order); an unreadable subtree is skipped, never fatal for a presence
     scan.
 
     ``tail_requires_payload`` narrows the match for the Copilot harness
-    store: there the ``-vesma`` tail alone is not enough — a tail-matched
-    directory ALSO needs the manifest payload sign
-    (:func:`_manifest_declares_skills_payload`), because that store
-    hosts third-party plugins whose names legitimately end in
-    ``-vesma`` (``gcw-vesma``). The exact name keeps the bare presence
-    contract. The vscode face leaves the flag off: its synced
-    customizations store namespaces OUR plugin into a long tail-matched
-    name, so the tail-match is load-bearing there.
+    store: there the tail alone is not enough — the directory ALSO needs
+    the manifest payload sign (:func:`_manifest_declares_skills_payload`),
+    because that store hosts third-party plugins whose names legitimately
+    end in a vesma tail (``gcw-vesma``). The exact name keeps the bare
+    presence contract. The vscode face leaves the flag off: its stores
+    namespace OUR plugin into long tail-matched names, so the tail-match
+    is load-bearing there.
     """
     if not root.is_dir():
         return None
@@ -486,15 +636,9 @@ def _scan_store_for_carrier(
         for child in children:
             if not child.is_dir():
                 continue
-            manifest = child / PLUGIN_CARRIER_MANIFEST
-            name_hit = child.name == PLUGIN_CARRIER_DIR_NAME or (
-                _is_carrier_dir_name(child.name)
-                and (
-                    not tail_requires_payload or _manifest_declares_skills_payload(manifest, child)
-                )
-            )
-            if manifest.is_file() and name_hit:
-                return PluginCarrier(root=child, version=_read_plugin_version(manifest))
+            carrier = _carrier_in_directory(child, tail_requires_payload=tail_requires_payload)
+            if carrier is not None:
+                return carrier
             if depth + 1 < PLUGIN_CARRIER_MAX_DEPTH:
                 stack.append((child, depth + 1))
     return None
@@ -559,28 +703,16 @@ def find_zcode_plugin_carrier(home: Path) -> PluginCarrier | None:
     vesma = home / ZCODE_CARRIER_ROOT / PLUGIN_CARRIER_DIR_NAME
     if not vesma.is_dir():
         return None
-    for flat in (
-        vesma / ".zcode-plugin" / PLUGIN_CARRIER_MANIFEST,
-        vesma / PLUGIN_CARRIER_MANIFEST,
-    ):
-        if flat.is_file():
-            return PluginCarrier(root=vesma, version=_read_plugin_version(flat))
-    try:
-        children = sorted(vesma.iterdir())
-    except OSError:
-        return PluginCarrier(root=vesma, version=None)
-    versions: list[tuple[tuple[int, ...], str, Path]] = []
-    for child in children:
-        manifest = child / ".zcode-plugin" / PLUGIN_CARRIER_MANIFEST
-        if not (child.is_dir() and manifest.is_file()):
-            continue
-        version = _read_plugin_version(manifest) or child.name
-        versions.append((_version_sort_key(version), version, child))
-    if not versions:
-        return PluginCarrier(root=vesma, version=None)
-    versions.sort(key=lambda item: (item[0], item[1]))
-    _key, version, winner = versions[-1]
-    return PluginCarrier(root=vesma, version=version, payload=winner)
+    located = _manifest_in_dir(vesma)
+    if located is not None:
+        manifest, position = located
+        return PluginCarrier(
+            root=vesma, version=_read_plugin_version(manifest), manifest_position=position
+        )
+    carrier = _select_version_child_carrier(vesma, tail_requires_payload=False, exact=True)
+    if carrier is not None:
+        return carrier
+    return PluginCarrier(root=vesma, version=None)
 
 
 def _read_plugin_version(manifest: Path) -> str | None:
@@ -612,37 +744,165 @@ def find_copilot_store_carrier(home: Path) -> PluginCarrier | None:
     return _scan_store_for_carrier(home / COPILOT_STORE_ROOT, tail_requires_payload=True)
 
 
-# ── Cross-home carrier probe (Phase 1, 6.23.4) ───────────────────────────────
+# ── Cross-home carrier probe (Phase 1, 6.23.4; M-slice §3.A up-search) ───────
+
+#: Hard cap of the discovered-home list (M-slice §3.A safety invariant 3):
+#: the machine probe is bounded by contract; an exotic topology globbing
+#: into hundreds of boxes never turns the carrier probe into a walk.
+CROSS_HOME_CAP = 16
+
+#: Container-mount prefix under which the machine host tree is readable
+#: from a distrobox runtime when the direct path is not (M-slice §3.A):
+#: ``/run/host/<absolute host path>``. Read-only probe surface, same
+#: guards as the direct form; monkeypatchable because it is a module
+#: constant resolved at call time.
+RUN_HOST_PREFIX = "/run/host"
+
+#: Name of the distrobox marker directory inside the machine host home —
+#: the anchor the container up-search (:func:`_distrobox_machine_root`)
+#: climbs through, never beyond (invariant 4: the search stops at the
+#: FIRST ``.distrobox`` component).
+_DISTROBOX_MARKER = ".distrobox"
+
+
+def _stat_uid(path: Path) -> int | None:
+    """Owning uid of ``path`` (stat follows symlinks), None on any error.
+
+    Seam for the probe's uid guard AND its pin tests — a probe must
+    never TRUST a discovered home it cannot attribute to this user (or
+    root, the container-mount owner class).
+    """
+    try:
+        return os.stat(path).st_uid
+    except OSError:
+        return None
+
+
+def _probe_home_ok(path: Path) -> bool:
+    """Whether an AUTO-DISCOVERED home may join the read-only probe list.
+
+    §3.A invariant 2, applied UNIFORMLY (spot-check S-P2): a real
+    directory whose owner (after following symlinks) is this user or
+    root — every auto-discovered candidate (the A-2 host anchor and both
+    distrobox sibling globs) passes through here. A symlink into a
+    foreign-uid tree fails the uid check and is skipped — the probe
+    never pokes at homes the operator does not own. The operator channel
+    (``--home`` and :data:`CARRIER_EXTRA_HOMES_ENV`) is NOT gated here by
+    design: explicit configuration is trusted input (documented in
+    :func:`known_homes`).
+    """
+    uid = _stat_uid(path)
+    return uid is not None and uid in (os.getuid(), 0)
+
+
+def _distrobox_machine_root(home: Path) -> Path | None:
+    """Pure path computation: ``<root>/.distrobox/<box>/home`` → ``<root>``.
+
+    The container anchor (M-slice §3.A A-2): agent shell sessions run
+    INSIDE a distrobox, ``$HOME=<root>/.distrobox/<box>/home`` — the
+    host home and its sibling boxes are invisible to a glob anchored at
+    the container home. Computed from path components only (existence
+    of the anchor is proven by the caller through the guards); never
+    climbs past the first ``.distrobox`` component (invariant 4).
+    """
+    if home.name != "home":
+        return None
+    parents = list(home.parents)
+    if len(parents) < 3:
+        return None
+    if parents[1].name != _DISTROBOX_MARKER:
+        return None
+    return parents[2]
+
+
+def _resolved_key(path: Path) -> str:
+    """Dedup key of a home candidate (resolve follows symlinks; a path
+    that cannot resolve is keyed by itself)."""
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return str(path)
 
 
 def known_homes(primary: Path | None = None) -> list[Path]:
     """Homes of this machine the carrier probe covers (bounded, read-only).
 
-    Order: the primary (served) home first, then its distrobox-convention
-    siblings (:data:`DISTROBOX_HOMES_GLOB`), then the
-    :data:`CARRIER_EXTRA_HOMES_ENV` configured extras (colon-separated).
-    Duplicates and non-existent paths are dropped — the probe is a set of
-    cheap read-only existence checks, never a write surface. The ops rule
-    «run update only from the carrier home» stays the documented fallback
-    for a carrier living outside every probed home (probe-uncovered
-    machine topology).
+    Order (deterministic, keeps the :func:`freshest_sighting` primary-
+    first tie-break): the primary (served) home first; from a CONTAINER
+    home, the machine host home next — found by the §3.A A-2 up-search
+    (direct path, else the :data:`RUN_HOST_PREFIX` mount form), uid-
+    guarded — with the host root's distrobox siblings behind it; then the
+    primary's own distrobox-convention siblings
+    (:data:`DISTROBOX_HOMES_GLOB`); then the :data:`CARRIER_EXTRA_HOMES_ENV`
+    configured extras (colon-separated). Duplicates (per
+    ``Path.resolve()``) and non-existent paths are dropped; the list is
+    capped at :data:`CROSS_HOME_CAP`. GUARD DISCIPLINE (security spot-check,
+    card c5754131): EVERY auto-discovered home — the A-2 host anchor and
+    BOTH distrobox sibling globs — passes the uid guard
+    (:func:`_probe_home_ok`); the :data:`CARRIER_EXTRA_HOMES_ENV` extras
+    are deliberately NOT gated: explicit operator configuration is the
+    documented trust channel (same posture as ``--home``). The probe is a
+    set of cheap READ-ONLY existence checks, never a write surface —
+    writes stay scoped to the explicitly served home by the CLI contract.
+    The ops rule «run update only from the carrier home» stays the
+    documented fallback for a carrier living outside every probed home
+    (probe-uncovered machine topology).
     """
     home = primary if primary is not None else Path.home()
     homes: list[Path] = [home]
+    seen: set[str] = {_resolved_key(home)}
+
+    def _add(candidate: Path, *, guarded: bool) -> bool:
+        if len(homes) >= CROSS_HOME_CAP:
+            logger.debug("known_homes: cap %d reached, dropping %s", CROSS_HOME_CAP, candidate)
+            return False
+        key = _resolved_key(candidate)
+        if key in seen:
+            return False
+        if not candidate.is_dir():
+            return False
+        if guarded and not _probe_home_ok(candidate):
+            logger.debug("known_homes: uid/visibility guard rejected %s", candidate)
+            return False
+        seen.add(key)
+        homes.append(candidate)
+        return True
+
+    # A-2 container up-search: host home, then the host's own siblings —
+    # every AUTO-DISCOVERED candidate is uid-guarded (uniform, spot-check
+    # S-P2); only the env-extras below are the trusted operator channel.
+    # A rejected host root means its whole subtree is not globbed either
+    # (invariant 2).
+    machine = _distrobox_machine_root(home)
+    host: Path | None = None
+    if machine is not None:
+        if _add(machine, guarded=True):
+            host = machine
+        else:
+            alternate = Path(f"{RUN_HOST_PREFIX}{machine}")
+            if _add(alternate, guarded=True):
+                host = alternate
+    glob_anchor = host if host is not None else home
     try:
-        siblings = sorted(home.glob(DISTROBOX_HOMES_GLOB))
+        siblings = sorted(glob_anchor.glob(DISTROBOX_HOMES_GLOB))
     except OSError:
         siblings = []
     for candidate in siblings:
-        if candidate.is_dir() and candidate not in homes:
-            homes.append(candidate)
+        _add(candidate, guarded=True)
+    if host is not None and glob_anchor is not home:  # keep the primary's own glob too
+        try:
+            own = sorted(home.glob(DISTROBOX_HOMES_GLOB))
+        except OSError:
+            own = []
+        for candidate in own:
+            _add(candidate, guarded=True)
     for chunk in os.environ.get(CARRIER_EXTRA_HOMES_ENV, "").split(os.pathsep):
         chunk = chunk.strip()
         if not chunk:
             continue
-        candidate = Path(chunk).expanduser()
-        if candidate.is_dir() and candidate not in homes:
-            homes.append(candidate)
+        # NOT guarded by design: CARRIER_EXTRA_HOMES_ENV is explicit
+        # operator input (the documented trust channel, like --home).
+        _add(Path(chunk).expanduser(), guarded=False)
     return homes
 
 
@@ -677,14 +937,157 @@ CARRIER_DETECTORS: tuple[tuple[str, Callable[[Path], PluginCarrier | None]], ...
 ALL_CARRIER_FACES: frozenset[str] = frozenset(face for face, _ in CARRIER_DETECTORS)
 
 
+# ── Hybrid registry probe (M-slice §3.B, advisory + fail-soft) ────────────────
+
+#: Harness installation registries consulted BEFORE the file scan. They are
+#: third-party formats (VS Code / zcode own data — design risk 1), parsed
+#: shape-tolerantly; a registry NEVER becomes a write surface and NEVER
+#: outranks a file-proven carrier. ``zcode-cache`` face: the harness's
+#: installed-plugin registry; ``vscode`` face: the agent-plugins cache
+#: (live-probed 2026-12-23: currently a ``[{uri, nonce}]`` marketplace list
+#: with no plugin rows — parses to zero claims, which is the honest
+#: outcome, not a failure).
+_REGISTRY_SOURCES: tuple[tuple[str, str, str], ...] = (
+    (".zcode/cli/plugins/installed_plugins.json", "zcode-cache", ZCODE_CARRIER_ROOT),
+    (".vscode/agent-plugins/cache.json", "vscode", ".vscode/agent-plugins"),
+)
+
+
+@dataclass(frozen=True)
+class RegistryClaim:
+    """One ``name == "vesma"`` row of a harness installation registry.
+
+    ``exists`` is the honest disk truth: the registry claims an install,
+    the probe checked whether the directory is still there. A ``gone``
+    claim is a STALE carrier — reported, never hidden (design §3.B:
+    «registry says installed, directory gone» — the redirect it implies
+    stays in force).
+    """
+
+    face: str
+    home: Path
+    version: str | None
+    install_path: Path
+    exists: bool
+    source: Path
+
+
+def _registry_rows(payload: object) -> list[dict[str, Any]]:
+    """Shape-tolerant row extraction: a list, or ``{"plugins": list|map}``."""
+    rows = payload.get("plugins", []) if isinstance(payload, dict) else payload
+    if isinstance(rows, dict):
+        rows = list(rows.values())
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+#: Size cap for reading an advisory registry file before parsing (spot-
+#: check S-P3a): a third-party JSON that grew past this is corrupt or not
+#: what we think it is — reading it into memory would turn a cheap probe
+#: into an unbounded one. Skipping is silent-but-logged, never fatal.
+REGISTRY_MAX_BYTES = 4 * 1024 * 1024
+
+
+def registry_claims(home: Path) -> list[RegistryClaim]:
+    """Read the harness registries under one home for vesma install rows.
+
+    Advisory by contract: any unreadable/unparsable file, any file beyond
+    :data:`REGISTRY_MAX_BYTES` (S-P3a), any row without a usable
+    ``installPath`` (or its ``path`` alias) outside the face's store root
+    (containment — the claim must name a path in the home tree the probe
+    is allowed to look at), or a row whose product name is not ``vesma``
+    yields silence, never an exception and never a claim. At most ONE
+    claim per face is returned: when a registry carries several vesma
+    rows (re-install history drift) the MAX dotted-numeric version wins
+    (untangleable versions sort low, ties keep the first row —
+    deterministic; review P3-5 — never last-wins).
+    """
+    best: dict[str, RegistryClaim] = {}
+    for rel, face, root_rel in _REGISTRY_SOURCES:
+        source = home / rel
+        if not source.is_file():
+            continue
+        try:
+            size = source.stat().st_size
+        except OSError:
+            continue
+        if size > REGISTRY_MAX_BYTES:
+            logger.debug(
+                "carrier registry %s exceeds the %d-byte advisory cap (skipped)",
+                source,
+                REGISTRY_MAX_BYTES,
+            )
+            continue
+        try:
+            payload = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            logger.debug("carrier registry %s unreadable (advisory, skipped)", source)
+            continue
+        store_root = (home / root_rel).resolve()
+        for row in _registry_rows(payload):
+            if row.get("name") != PLUGIN_CARRIER_DIR_NAME:
+                continue
+            raw = row.get("installPath") or row.get("path")
+            if not isinstance(raw, str) or not raw:
+                continue
+            try:
+                install = Path(raw)
+                if not install.is_relative_to(store_root):
+                    continue
+            except (OSError, ValueError):
+                continue
+            version = row.get("version")
+            claim = RegistryClaim(
+                face=face,
+                home=home,
+                version=version if isinstance(version, str) and version else None,
+                install_path=install,
+                exists=install.is_dir(),
+                source=source,
+            )
+            current = best.get(face)
+            if current is None or _version_sort_key(claim.version or "") > _version_sort_key(
+                current.version or ""
+            ):
+                best[face] = claim
+    return list(best.values())
+
+
+def carrier_report_version(sighting: CarrierSighting, home: Path | None = None) -> str | None:
+    """The version a REPORT should show for a sighting (M-slice §3.B).
+
+    The file-proven manifest version wins; a hollow-presence sighting
+    (directory there, manifests unreadable) is honestly supplemented by
+    the registry's row for the same face/home — the version then comes
+    from advisory data and the report says so via the position tag. The
+    ``home`` parameter is accepted for call-site clarity (claims are read
+    from the SIGHTING's home; probes are per-home).
+    """
+    del home  # the sighting already names its home
+    if sighting.carrier.version:
+        return sighting.carrier.version
+    for claim in registry_claims(sighting.home):
+        if claim.face == sighting.face and claim.exists:
+            return claim.version
+    return None
+
+
 def discover_carriers(primary: Path | None = None) -> list[CarrierSighting]:
     """Run every carrier detector across every known home (read-only).
 
     Phase 1 cross-home probe (6.23.4): a carrier installed in ANY home of
-    this machine (primary + distrobox siblings + configured extras)
-    counts — the validator's freshness verdict and doctor's carrier-owned
-    class are machine-level, matching the ratified machine-level carrier
-    gates (dual-surface retire, 6.23.3). Deterministic order: homes in
+    this machine (primary + distrobox siblings + configured extras, plus
+    the §3.A container up-search) counts — the validator's freshness
+    verdict and doctor's carrier-owned class are machine-level, matching
+    the ratified machine-level carrier gates (dual-surface retire,
+    6.23.3). M-slice hybrid (§3.B): a face the file scan cannot prove is
+    synthesised from a registry claim whose install directory is PRESENT
+    (tagged ``manifest_position="registry"``) — the registry is advisory
+    but where it names the exact install path, that is stronger evidence
+    than an unproven glob; a file sighting is never replaced, and a
+    ``gone`` claim is never a sighting (the honest line belongs to
+    ``integration detect``). Deterministic order: homes in
     :func:`known_homes` order, detectors in :data:`CARRIER_DETECTORS`
     order. TOCTOU (accepted residual, review 2026-12-18): the sighting
     is a point-in-time probe — a carrier installed between the probe and
@@ -692,8 +1095,16 @@ def discover_carriers(primary: Path | None = None) -> list[CarrierSighting]:
     """
     sightings: list[CarrierSighting] = []
     for home in known_homes(primary):
+        present_claims = {claim.face: claim for claim in registry_claims(home) if claim.exists}
         for face, detector in CARRIER_DETECTORS:
             carrier = detector(home)
+            if carrier is None and face in present_claims:
+                claim = present_claims.pop(face)
+                carrier = PluginCarrier(
+                    root=claim.install_path,
+                    version=claim.version,
+                    manifest_position="registry",
+                )
             if carrier is not None:
                 sightings.append(CarrierSighting(face=face, home=home, carrier=carrier))
     return sightings
@@ -821,6 +1232,214 @@ class CarrierRedirect:
     command: str
 
 
+# ── Carrier-shadow fail-close (M-slice §3.C) ──────────────────────────────────
+
+#: Store roots scanned per face for SHADOW candidates — the same roots the
+#: detectors own, keyed by face (the ``detect`` surface names them per
+#: face, design §3.C-3).
+FACE_STORE_ROOTS: dict[str, tuple[str, ...]] = {
+    "vscode": PLUGIN_CARRIER_STORE_ROOTS,
+    "copilot-store": (COPILOT_STORE_ROOT,),
+    "zcode-cache": (ZCODE_CARRIER_ROOT,),
+}
+
+
+@dataclass(frozen=True)
+class CarrierShadow:
+    """A home where carrier-like layout evidence exists but NO detector hit.
+
+    The trap of the 2026-12-23 container-box incident class, generalised: the
+    NEXT unknown hub layout the detectors cannot prove. The CLI refuses to
+    deploy the flat layer blind beside it — the shadow signal carries the
+    unrecognised store directories (``candidates``) and the stamped flat
+    ``vesma-*`` copies already present (``stamped_flat``) so the report
+    can name WHY the run stopped.
+    """
+
+    home: Path
+    candidates: tuple[Path, ...]
+    stamped_flat: tuple[Path, ...]
+
+
+def face_shadow_candidates(home: Path, face: str) -> list[Path]:
+    """Vesma-like directories under one face's roots with NO recognised manifest.
+
+    Same bounded scan discipline as the detectors (:data:`PLUGIN_CARRIER_MAX
+    _DEPTH`, early-skip on unreadable subtrees, pure filesystem). A
+    directory whose carrier verdict the detectors CAN prove is not a
+    shadow; an empty store root has no candidates — the predicate needs
+    vesma-like directories, never a bare existing root (§3.C-2, so a
+    clean CLI-only machine with an empty leftover dir keeps the old
+    deploy_self behavior).
+    """
+    found: list[Path] = []
+    for rel in FACE_STORE_ROOTS.get(face, ()):
+        root = home / rel
+        if not root.is_dir():
+            continue
+        stack: list[tuple[Path, int]] = [(root, 0)]
+        while stack:
+            directory, depth = stack.pop()
+            try:
+                children = sorted(directory.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                if not child.is_dir():
+                    continue
+                if _is_carrier_dir_name(child.name) and (
+                    _carrier_in_directory(child, tail_requires_payload=(face == "copilot-store"))
+                    is None
+                ):
+                    found.append(child)
+                    continue
+                if depth + 1 < PLUGIN_CARRIER_MAX_DEPTH:
+                    stack.append((child, depth + 1))
+    return found
+
+
+def carrier_shadow_signal(primary: Path | None = None) -> CarrierShadow | None:
+    """The §3.C-1 fail-close predicate (read-only, machine-scoped).
+
+    Fires only when ALL hold: no detector and no present registry claim
+    proved a carrier anywhere on the probe (otherwise the normal
+    three-valued verdict path owns the surface), at least one store root
+    hosts a vesma-like directory WITHOUT a recognised manifest, and the
+    home's flat skills surfaces carry stamped ``vesma-*`` copies. The
+    conjunction is the §3.C-2 false-positive defence: an empty or absent
+    store root, or a machine without stamped leftovers, is not a shadow.
+    """
+    home = primary if primary is not None else Path.home()
+    if discover_carriers(home):
+        return None
+    candidates = [c for face in FACE_STORE_ROOTS for c in face_shadow_candidates(home, face)]
+    if not candidates:
+        return None
+    stamped: list[Path] = []
+    for _label, surface in flat_skill_surfaces(home):
+        if not surface.is_dir():
+            continue
+        try:
+            entries = sorted(surface.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(VESMA_SKILL_PREFIX) and (
+                IntegrationManager._entry_is_stamped_vesma(entry)
+            ):
+                stamped.append(entry)
+    if not stamped:
+        return None
+    return CarrierShadow(home=home, candidates=tuple(candidates), stamped_flat=tuple(stamped))
+
+
+# ── Surface collisions: private canonical over shared-generic (§owner 23.12) ──
+
+#: Flat surfaces whose CANONICAL owner is a plugin carrier, keyed by the
+#: ``~``-relative surface with the faces owning it. Mirrors
+#: ``vesma.cli.healer.HEALABLE_SURFACES`` (the Phase 2 ownership table) —
+#: pinned equal by the M-slice tests; the healer module cannot be imported
+#: here (it imports this one).
+#:
+#: The owner word of 2026-12-23 («частное над общим»): a harness-private
+#: surface (the plugin carrier stores, the pi skills dir, the zcode cache)
+#: is canonical; the shared-generic layer (``~/.agents/skills`` et al.) is
+#: a fallback for harnesses WITHOUT a carrier. One name living on both —
+#: a defect state: the private layer wins and the generic copy shadows it.
+#: The heal class is prune-with-backup (MOVE, recoverable); the detector
+#: must SEE and SAY the collision, and no prescription may route it
+#: through ``update`` on the generic layer (that worsens the masking).
+COLLISION_SURFACES: dict[str, frozenset[str]] = {
+    "~/.agents/skills": ALL_CARRIER_FACES,
+    "~/.copilot/skills": frozenset({"vscode", "copilot-store"}),
+    "~/.zcode/skills": frozenset({"zcode-cache"}),
+}
+
+
+@dataclass(frozen=True)
+class SurfaceCollision:
+    """One generic surface shadowing (or masked by) a private carrier layer."""
+
+    #: The generic surface directory (under the probed home).
+    surface: Path
+    #: Registry label of the surface's owning target (``agents``, ``copilot`` …).
+    label: str
+    #: The carrier face that canonically owns the surface.
+    face: str
+    #: Home the owning carrier sighting lives in.
+    carrier_home: Path
+    #: Skill names present on BOTH layers (sorted, capped by the report).
+    names: tuple[str, ...]
+
+
+def _payload_skill_names(sighting: CarrierSighting) -> set[str]:
+    """Entry names of the carrier's own skills payload directory.
+
+    Empty for a hollow-presence carrier whose payload dir is absent — no
+    provable private layer, so no collision may be claimed. A
+    registry-synthesised sighting keeps its root on the claimed install
+    path, so its payload (when the hub really laid it out) counts.
+    """
+    skills = carrier_skills_payload_dir(sighting.carrier) / "skills"
+    try:
+        return {child.name for child in skills.iterdir() if child.is_dir() or child.is_file()}
+    except OSError:
+        return set()
+
+
+def surface_collisions(primary: Path | None = None) -> list[SurfaceCollision]:
+    """The §owner collision verdicts for one home (read-only).
+
+    A collision is reported only when a carrier IS proven (private layer
+    canonical and present) AND the generic surface holds a STAMPED
+    ``vesma-*`` entry whose name the carrier payload also carries — an
+    unstamped generic-only skill is user property, and with NO carrier
+    the generic layer is the legitimate owning surface (no collision,
+    design pin (b)). One row per (surface, owning face) pair; deterministic
+    order (COLLISION_SURFACES order, then CARRIER_DETECTORS face order).
+    """
+    home = primary if primary is not None else Path.home()
+    sightings = discover_carriers(home)
+    if not sightings:
+        return []
+    detector_faces = [face for face, _ in CARRIER_DETECTORS]
+    collisions: list[SurfaceCollision] = []
+    for rel, owners in COLLISION_SURFACES.items():
+        surface = _expand(rel, home)
+        if not surface.is_dir():
+            continue
+        try:
+            entries = sorted(surface.iterdir())
+        except OSError:
+            continue
+        generic: dict[str, Path] = {}
+        for entry in entries:
+            if not entry.name.startswith(VESMA_SKILL_PREFIX):
+                continue
+            if IntegrationManager._entry_is_stamped_vesma(entry):
+                generic[entry.name] = entry
+        if not generic:
+            continue
+        for face in detector_faces:
+            if face not in owners:
+                continue
+            for sighting in sightings:
+                if sighting.face != face:
+                    continue
+                shared = sorted(set(generic) & _payload_skill_names(sighting))
+                if shared:
+                    collisions.append(
+                        SurfaceCollision(
+                            surface=surface,
+                            label=rel,
+                            face=face,
+                            carrier_home=sighting.home,
+                            names=tuple(shared),
+                        )
+                    )
+    return collisions
+
+
 class ArtefactKind(StrEnum):
     """Logical kind of an integration artefact — maps to a deploy key."""
 
@@ -869,6 +1488,45 @@ class DeployStatus(StrEnum):
 #: targets stay unreachable by update until the Phase 2 heal
 #: (archcom 2026-12-18, HIM Phase 0).
 NOT_IN_PACK_SOURCE = Path("<not-in-pack>")
+
+
+# ── Flat skills surfaces (M-slice §3.D table) ────────────────────────────────
+
+#: ``~``-relative surfaces whose skills deployment the CLI RETIRED but
+#: whose stamped leftovers still live on this machine — the amendment-A2
+#: copilot case. The prune table = every ``deploy_map[kind=skills]``
+#: surface of the shipped registry PLUS these (design §3.D: table-driven,
+#: no hardcoded strings at the call sites).
+LEGACY_FLAT_SKILL_SURFACES: tuple[str, ...] = ("~/.copilot/skills",)
+
+
+def flat_skill_surfaces(home: Path, cfg: TargetsConfig | None = None) -> list[tuple[str, Path]]:
+    """The flat-skills prune/heal table for one home (registry-derived).
+
+    Every target the shipped ``targets.yaml`` deploys SKILLS to, in
+    registry order, then the retired-but-still-populated legacy surfaces
+    (:data:`LEGACY_FLAT_SKILL_SURFACES`) that no deploy map names any
+    more. Paths expand against the GIVEN home (``--home`` discipline):
+    the table says WHAT surfaces exist on the machine, never where the
+    process ``$HOME`` points. Duplicate destinations collapse (one row
+    per distinct path).
+    """
+    cfg = cfg if cfg is not None else load_targets(home=home)
+    surfaces: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for target in cfg.targets:
+        dest = target.deploy_map.get(ArtefactKind.SKILLS.value)
+        if dest is None or dest in seen:
+            continue
+        seen.add(dest)
+        surfaces.append((target.name, dest))
+    for rel in LEGACY_FLAT_SKILL_SURFACES:
+        dest = _expand(rel, home)
+        if dest in seen:
+            continue
+        seen.add(dest)
+        surfaces.append((f"{dest.parent.name}-legacy", dest))
+    return surfaces
 
 
 # ── Pack-root resolution ─────────────────────────────────────────────────────
@@ -1478,6 +2136,26 @@ class SkillPruneResult:
     kept: int = 0
 
 
+@dataclass(frozen=True)
+class HomePruneResult:
+    """Aggregate of one prune run over the flat-skills table of one home.
+
+    All surfaces of a run share ONE timestamped backup root (recover
+    the whole batch by moving it back); ``backup_dir`` is ``None`` when
+    the run moved nothing — idempotency contract: a clean machine never
+    leaves fresh empty backup shells behind.
+    """
+
+    home: Path
+    #: Per-surface results, in table order (only surfaces that exist).
+    surfaces: tuple[SkillPruneResult, ...] = ()
+    backup_dir: Path | None = None
+
+    @property
+    def moved_total(self) -> int:
+        return sum(len(item.moved) for item in self.surfaces)
+
+
 # ── Manager ───────────────────────────────────────────────────────────────────
 
 
@@ -2019,35 +2697,28 @@ class IntegrationManager:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         return self.home / ".local" / "share" / "vesma" / "backups" / f"skills-prune-{stamp}"
 
-    def prune_duplicate_skills(self, *, dry_run: bool = False) -> SkillPruneResult:
-        """Move stamped ``vesma-*`` duplicates out of ``~/.agents/skills/``.
+    def _prune_surface(
+        self,
+        dest_dir: Path,
+        *,
+        dry_run: bool,
+        backup_dir: Path,
+        planned: set[Path],
+    ) -> SkillPruneResult:
+        """Move stamped ``vesma-*`` duplicates out of ONE flat surface.
 
-        The repair surface for the dual-surface bug (6.23.3 train): a
-        machine where the flat CLI copies were minted beside a live plugin
-        carrier shows duplicate skills in every harness that reads both
-        sources. This is the owner-controlled alternative to the carrier
-        sweep — the sweep (delete, stamped-only) runs inside
-        ``deploy``/``setup``, while THIS mover relocates each duplicate
-        into a timestamped backup directory so the removal is recoverable.
-
-        Selection discipline: only entries named ``vesma-*``
+        Selection discipline (unchanged from the 6.23.3 mover — security-
+        class, pinned): only entries named ``vesma-*``
         (:data:`VESMA_SKILL_PREFIX`) carrying a valid ``vesma-integration``
-        stamp (:meth:`_entry_is_stamped_vesma`) move; foreign names and
-        unstamped ``vesma-*`` directories are user property and stay
-        untouched. Idempotent: a second run finds nothing stamped and is a
-        safe no-op that does not even create a backup directory.
-
-        Raises:
-            ValueError: if the shipped registry has no ``agents`` skills
-                surface (never expected — pinned by the registry tests).
+        stamp (:meth:`_entry_is_stamped_vesma`, symlink-guard intact) move;
+        foreign names and unstamped ``vesma-*`` directories are user
+        property and stay untouched. The backup directory is created only
+        when a real move happens (idempotency: a clean surface never
+        leaves an empty shell). ``planned`` names already claimed in this
+        run — surfaces collide on identical entry names, and within ONE
+        run every source must land on a distinct destination (suffix
+        counter, deterministic across dry-run and apply).
         """
-        target = self.targets.get("agents")
-        if target is None:
-            raise ValueError("Unknown target: 'agents'")
-        dest_dir = target.deploy_map.get(ArtefactKind.SKILLS.value)
-        if dest_dir is None:
-            raise ValueError("Target 'agents' has no skills deploy surface")
-
         kept = 0
         candidates: list[Path] = []
         if dest_dir.is_dir():
@@ -2062,21 +2733,72 @@ class IntegrationManager:
         if not candidates:
             return SkillPruneResult(skills_dir=dest_dir, backup_dir=None, kept=kept)
 
-        backup_dir = self._prune_backup_dir()
         if not dry_run:
             backup_dir.mkdir(parents=True, exist_ok=True)
         moved: list[tuple[Path, Path]] = []
         for entry in candidates:
             dest = backup_dir / entry.name
             suffix = 2
-            while dest.exists():
+            while dest in planned or dest.exists():
                 dest = backup_dir / f"{entry.name}-{suffix}"
                 suffix += 1
+            planned.add(dest)
             if not dry_run:
                 shutil.move(str(entry), str(dest))
             moved.append((entry, dest))
         return SkillPruneResult(
             skills_dir=dest_dir, backup_dir=backup_dir, moved=tuple(moved), kept=kept
+        )
+
+    def prune_duplicate_skills(self, *, dry_run: bool = False) -> SkillPruneResult:
+        """Move stamped ``vesma-*`` duplicates out of ``~/.agents/skills/``.
+
+        The single-surface entry point of the dual-surface repair (6.23.3
+        train), preserved verbatim for ``setup --prune-duplicates`` and
+        its pins; the whole-table mover is :meth:`prune_flat_skill_surfaces`.
+
+        Raises:
+            ValueError: if the shipped registry has no ``agents`` skills
+                surface (never expected — pinned by the registry tests).
+        """
+        target = self.targets.get("agents")
+        if target is None:
+            raise ValueError("Unknown target: 'agents'")
+        dest_dir = target.deploy_map.get(ArtefactKind.SKILLS.value)
+        if dest_dir is None:
+            raise ValueError("Target 'agents' has no skills deploy surface")
+        return self._prune_surface(
+            dest_dir, dry_run=dry_run, backup_dir=self._prune_backup_dir(), planned=set()
+        )
+
+    def prune_flat_skill_surfaces(self, *, dry_run: bool = False) -> HomePruneResult:
+        """Whole-table prune of one home: the §3.D mover over the flat table.
+
+        Surfaces come from :func:`flat_skill_surfaces` (registry-derived,
+        never hardcoded strings): every deployed skills surface plus the
+        retired legacy paths. One timestamped backup root per run, move
+        only (never delete), stamped-only selection, idempotent — the
+        invariants of :meth:`prune_duplicate_skills` applied across the
+        table. Surfaces that do not exist on this home are silently out
+        of scope (nothing to move, no rows).
+        """
+        backup_dir = self._prune_backup_dir()
+        planned: set[Path] = set()
+        results: list[SkillPruneResult] = []
+        for _label, surface in flat_skill_surfaces(self.home, self.targets):
+            if not surface.is_dir():
+                continue
+            results.append(
+                self._prune_surface(
+                    surface, dry_run=dry_run, backup_dir=backup_dir, planned=planned
+                )
+            )
+        moved = sum(len(item.moved) for item in results)
+        # the path is REPORTED for a planned move (dry-run shows where the
+        # batch would land) but the directory itself is only ever created
+        # by a real mover pass — a run that moved nothing keeps None.
+        return HomePruneResult(
+            home=self.home, surfaces=tuple(results), backup_dir=backup_dir if moved else None
         )
 
     def _assemble_agents_md_file(self, existing: str, block_body: str) -> tuple[str, str | None]:
