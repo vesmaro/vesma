@@ -781,12 +781,15 @@ def _stat_uid(path: Path) -> int | None:
 def _probe_home_ok(path: Path) -> bool:
     """Whether an AUTO-DISCOVERED home may join the read-only probe list.
 
-    §3.A invariant 2: a real directory whose owner (after following
-    symlinks) is this user or root. A symlink into a foreign-uid tree
-    fails the uid check and is skipped — the probe never pokes at homes
-    the operator does not own. Explicitly configured homes (``--home``,
-    :data:`CARRIER_EXTRA_HOMES_ENV`) are operator input and NOT gated
-    here; only the auto-discovery up-search is.
+    §3.A invariant 2, applied UNIFORMLY (spot-check S-P2): a real
+    directory whose owner (after following symlinks) is this user or
+    root — every auto-discovered candidate (the A-2 host anchor and both
+    distrobox sibling globs) passes through here. A symlink into a
+    foreign-uid tree fails the uid check and is skipped — the probe
+    never pokes at homes the operator does not own. The operator channel
+    (``--home`` and :data:`CARRIER_EXTRA_HOMES_ENV`) is NOT gated here by
+    design: explicit configuration is trusted input (documented in
+    :func:`known_homes`).
     """
     uid = _stat_uid(path)
     return uid is not None and uid in (os.getuid(), 0)
@@ -833,11 +836,16 @@ def known_homes(primary: Path | None = None) -> list[Path]:
     (:data:`DISTROBOX_HOMES_GLOB`); then the :data:`CARRIER_EXTRA_HOMES_ENV`
     configured extras (colon-separated). Duplicates (per
     ``Path.resolve()``) and non-existent paths are dropped; the list is
-    capped at :data:`CROSS_HOME_CAP`. The probe is a set of cheap
-    READ-ONLY existence checks, never a write surface — writes stay
-    scoped to the explicitly served home by the CLI contract. The ops
-    rule «run update only from the carrier home» stays the documented
-    fallback for a carrier living outside every probed home
+    capped at :data:`CROSS_HOME_CAP`. GUARD DISCIPLINE (security spot-check,
+    card c5754131): EVERY auto-discovered home — the A-2 host anchor and
+    BOTH distrobox sibling globs — passes the uid guard
+    (:func:`_probe_home_ok`); the :data:`CARRIER_EXTRA_HOMES_ENV` extras
+    are deliberately NOT gated: explicit operator configuration is the
+    documented trust channel (same posture as ``--home``). The probe is a
+    set of cheap READ-ONLY existence checks, never a write surface —
+    writes stay scoped to the explicitly served home by the CLI contract.
+    The ops rule «run update only from the carrier home» stays the
+    documented fallback for a carrier living outside every probed home
     (probe-uncovered machine topology).
     """
     home = primary if primary is not None else Path.home()
@@ -861,9 +869,10 @@ def known_homes(primary: Path | None = None) -> list[Path]:
         return True
 
     # A-2 container up-search: host home, then the host's own siblings —
-    # only auto-discovered homes are uid-guarded (operator-provided paths
-    # stay trusted). A rejected host root means its whole subtree is not
-    # globbed either (invariant 2).
+    # every AUTO-DISCOVERED candidate is uid-guarded (uniform, spot-check
+    # S-P2); only the env-extras below are the trusted operator channel.
+    # A rejected host root means its whole subtree is not globbed either
+    # (invariant 2).
     machine = _distrobox_machine_root(home)
     host: Path | None = None
     if machine is not None:
@@ -879,18 +888,20 @@ def known_homes(primary: Path | None = None) -> list[Path]:
     except OSError:
         siblings = []
     for candidate in siblings:
-        _add(candidate, guarded=host is not None)
+        _add(candidate, guarded=True)
     if host is not None and glob_anchor is not home:  # keep the primary's own glob too
         try:
             own = sorted(home.glob(DISTROBOX_HOMES_GLOB))
         except OSError:
             own = []
         for candidate in own:
-            _add(candidate, guarded=False)
+            _add(candidate, guarded=True)
     for chunk in os.environ.get(CARRIER_EXTRA_HOMES_ENV, "").split(os.pathsep):
         chunk = chunk.strip()
         if not chunk:
             continue
+        # NOT guarded by design: CARRIER_EXTRA_HOMES_ENV is explicit
+        # operator input (the documented trust channel, like --home).
         _add(Path(chunk).expanduser(), guarded=False)
     return homes
 
@@ -971,19 +982,42 @@ def _registry_rows(payload: object) -> list[dict[str, Any]]:
     return [row for row in rows if isinstance(row, dict)]
 
 
+#: Size cap for reading an advisory registry file before parsing (spot-
+#: check S-P3a): a third-party JSON that grew past this is corrupt or not
+#: what we think it is — reading it into memory would turn a cheap probe
+#: into an unbounded one. Skipping is silent-but-logged, never fatal.
+REGISTRY_MAX_BYTES = 4 * 1024 * 1024
+
+
 def registry_claims(home: Path) -> list[RegistryClaim]:
     """Read the harness registries under one home for vesma install rows.
 
-    Advisory by contract: any unreadable/unparsable file, any row without
-    a usable ``installPath`` (or its ``path`` alias) outside the face's
-    store root (containment — the claim must name a path in the home tree
-    the probe is allowed to look at), or a row whose product name is not
-    ``vesma`` yields silence, never an exception and never a claim.
+    Advisory by contract: any unreadable/unparsable file, any file beyond
+    :data:`REGISTRY_MAX_BYTES` (S-P3a), any row without a usable
+    ``installPath`` (or its ``path`` alias) outside the face's store root
+    (containment — the claim must name a path in the home tree the probe
+    is allowed to look at), or a row whose product name is not ``vesma``
+    yields silence, never an exception and never a claim. At most ONE
+    claim per face is returned: when a registry carries several vesma
+    rows (re-install history drift) the MAX dotted-numeric version wins
+    (untangleable versions sort low, ties keep the first row —
+    deterministic; review P3-5 — never last-wins).
     """
-    claims: list[RegistryClaim] = []
+    best: dict[str, RegistryClaim] = {}
     for rel, face, root_rel in _REGISTRY_SOURCES:
         source = home / rel
         if not source.is_file():
+            continue
+        try:
+            size = source.stat().st_size
+        except OSError:
+            continue
+        if size > REGISTRY_MAX_BYTES:
+            logger.debug(
+                "carrier registry %s exceeds the %d-byte advisory cap (skipped)",
+                source,
+                REGISTRY_MAX_BYTES,
+            )
             continue
         try:
             payload = json.loads(source.read_text(encoding="utf-8"))
@@ -1004,17 +1038,20 @@ def registry_claims(home: Path) -> list[RegistryClaim]:
             except (OSError, ValueError):
                 continue
             version = row.get("version")
-            claims.append(
-                RegistryClaim(
-                    face=face,
-                    home=home,
-                    version=version if isinstance(version, str) and version else None,
-                    install_path=install,
-                    exists=install.is_dir(),
-                    source=source,
-                )
+            claim = RegistryClaim(
+                face=face,
+                home=home,
+                version=version if isinstance(version, str) and version else None,
+                install_path=install,
+                exists=install.is_dir(),
+                source=source,
             )
-    return claims
+            current = best.get(face)
+            if current is None or _version_sort_key(claim.version or "") > _version_sort_key(
+                current.version or ""
+            ):
+                best[face] = claim
+    return list(best.values())
 
 
 def carrier_report_version(sighting: CarrierSighting, home: Path | None = None) -> str | None:
@@ -1211,7 +1248,7 @@ FACE_STORE_ROOTS: dict[str, tuple[str, ...]] = {
 class CarrierShadow:
     """A home where carrier-like layout evidence exists but NO detector hit.
 
-    The trap of the 2026-12-23 vscode-box incident class, generalised: the
+    The trap of the 2026-12-23 container-box incident class, generalised: the
     NEXT unknown hub layout the detectors cannot prove. The CLI refuses to
     deploy the flat layer blind beside it — the shadow signal carries the
     unrecognised store directories (``candidates``) and the stamped flat

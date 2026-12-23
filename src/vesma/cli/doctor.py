@@ -24,6 +24,7 @@ from typing import Annotated, Any
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from vesma import __version__
 from vesma.config import load_settings
@@ -718,12 +719,22 @@ def _check_mcp_server() -> CheckResult:
                 cross_home = _where(s.home) != ""
                 undetected = tgt is not None and not tgt.is_detected()
                 if cross_home:
-                    notes.append(
+                    note = (
                         f"{carrier_target}: {len(stamped)} stamped flat skill(s) in "
                         f"{skills_dir} beside the plugin carrier in {s.home} — reconcile "
                         f"via `vesma integration update --home {Path.home()} "
                         f"--target {carrier_target}`"
                     )
+                    if undetected:
+                        # Review P3-1: the executable-looking command still
+                        # SKIPS an undetected target — the honest note must
+                        # say so and route that case to the healer.
+                        note += (
+                            "; NOTE the target is not detected on this home — that update "
+                            "skips it, relocate the stamped copies via `vesma doctor heal` "
+                            "(dry-run default, mv-only backups) instead"
+                        )
+                    notes.append(note)
                 elif undetected:
                     notes.append(
                         f"{carrier_target}: {len(stamped)} stamped flat skill(s) in "
@@ -1915,7 +1926,12 @@ def _render(results: list[CheckResult]) -> None:
             icon = "[dim]○[/dim]"
         else:
             icon = "[red]✗[/red]"
-        table.add_row(icon, r.name, r.detail)
+        # S-P3b (security spot-check): the detail is DATA — FS names, paths
+        # and report tokens (``[dual-face]``) arrive verbatim, never through
+        # the markup parser, which silently DROPS bracketed tokens. The
+        # string detail stays canonical for --json consumers (escape lives
+        # at the RENDER boundary, not in the strings).
+        table.add_row(icon, r.name, Text(r.detail))
 
     console.print(table)
 
@@ -2496,7 +2512,11 @@ def _render_service_findings(results: list[Any]) -> None:
             icon = "[yellow]⚠[/yellow]"
         else:
             icon = "[red]✗[/red]"
-        detail = f.detail if not f.fix_command else f"{f.detail}\n[bold]fix:[/bold] {f.fix_command}"
+        # Same render-boundary discipline as the checks table (S-P3b):
+        # detail/fix are literal data; only the ``fix:`` label is styling.
+        detail = Text(f.detail)
+        if f.fix_command:
+            detail.append("\n").append("fix: ", style="bold").append(f.fix_command)
         table.add_row(icon, f.check_id, f.title, detail)
     console.print(table)
 

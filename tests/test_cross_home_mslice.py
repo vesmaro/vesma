@@ -53,10 +53,23 @@ runner = CliRunner()
 
 STALE = "5.9.9"  # a same-line (CLI 6.x-era) stale version
 
-# byte-shape precedent: the real VS Code hub slug on the live machine
-# (design §2 L2), flattened file-marketplace form + hash install dir.
+
+@pytest.fixture(autouse=True)
+def _no_operator_env_homes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review P2-1: the probes and the prune sweep must NEVER inherit the
+    machine's real :data:`CARRIER_EXTRA_HOMES_ENV` in tests — otherwise,
+    e.g., ``prune --all-homes --yes`` would WRITE into live homes the
+    operator configured outside the fake tree."""
+    monkeypatch.delenv(CARRIER_EXTRA_HOMES_ENV, raising=False)
+
+
+# byte-shape precedent: the VS Code hub slug FORM the live machine
+# produces (design §2 L2) — flattened file-marketplace prefix + hash
+# install dir. The user/box components are SANITIZED placeholders (review
+# S-P3c, CR-032/CR-035: no machine identity in the repo); the load-bearing
+# shape is the ``-vesma-zcode`` tail class and the hash child.
 L2_SLUG = (
-    "file-var-home-abyss-distrobox-vscode-box-home-vscode-agent-plugins-"
+    "file-var-home-USER-distrobox-BOX-home-vscode-agent-plugins-"
     "github-com-Korrnals-agent-plugins-plugins-vesma-zcode"
 )
 L2_HASH = "1a27f600307"
@@ -367,10 +380,10 @@ class TestRegistryHybrid:
 class TestKnownHomesUpsearch:
     def _container_tree(self, tmp_path: Path) -> tuple[Path, Path, Path]:
         """Machine host root + two distrobox homes; the primary IS a
-        container home (the live ubuntu-box case)."""
-        host = tmp_path / "var-home-abyss"
-        container = host / ".distrobox" / "ubuntu" / "home"
-        sibling = host / ".distrobox" / "vscode-box" / "home"
+        container home (the live container-box case, sanitized names)."""
+        host = tmp_path / "var-home-USER"
+        container = host / ".distrobox" / "alpha" / "home"
+        sibling = host / ".distrobox" / "beta" / "home"
         container.mkdir(parents=True)
         sibling.mkdir(parents=True)
         return host, container, sibling
@@ -452,9 +465,9 @@ class TestKnownHomesUpsearch:
         assert {p for p in tmp_path.rglob("*")} == {
             host,
             host / ".distrobox",
-            host / ".distrobox" / "ubuntu",
+            host / ".distrobox" / "alpha",
             container,
-            host / ".distrobox" / "vscode-box",
+            host / ".distrobox" / "beta",
             sibling,
             marker,
         }, "the up-search must not create anything"
@@ -956,7 +969,11 @@ class TestSurfaceCollisions:
         _seed_stamped_skill(home, ".agents/skills/vesma-recall/SKILL.md")
         assert surface_collisions(home) == []
         result = runner.invoke(app, ["integration", "detect", "--home", str(home)])
-        assert "collision" not in _flat(result).lower()
+        # no collision ROW may appear (the header's scope note names the
+        # class, so the discriminant is the row wording, not the keyword)
+        rendered = "".join(result.output.split())
+        assert "collisionsurface=" not in rendered
+        assert "private wins; generic copy" not in _flat(result)
 
     def test_unstamped_generic_name_overlap_is_not_a_collision(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1010,3 +1027,112 @@ class TestCarrierProvenance:
         _manifest(vesma, "6.23.6", position=".zcode-plugin")
         found = find_zcode_plugin_carrier(tmp_path)
         assert found is not None and found.manifest_position == ".zcode-plugin"
+
+
+# ── Review stack: uniform uid-guard, registry hardening, markup-safe rows ─────
+
+
+class TestReviewFollowups:
+    def test_primary_glob_siblings_are_uid_guarded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """S-P2 (card c5754131): the guard is UNIFORM — a sibling found via
+        the primary home's own distrobox glob is auto-discovered too, so a
+        foreign-uid directory never joins the probe list."""
+        import vesma.cli.integration as integ
+
+        primary = tmp_path / "host-home"
+        ok = primary / ".distrobox" / "good" / "home"
+        foreign = primary / ".distrobox" / "bad" / "home"
+        ok.mkdir(parents=True)
+        foreign.mkdir(parents=True)
+        real = os.getuid()
+
+        def fake_stat_uid(path: Path) -> int | None:
+            p = Path(path)
+            if p == foreign:
+                return real + 999
+            return real if p.exists() else None
+
+        monkeypatch.setattr(integ, "_stat_uid", fake_stat_uid)
+        homes = known_homes(primary)
+        assert ok in homes
+        assert foreign not in homes, "unguarded primary-glob siblings were the spot-check finding"
+
+    def test_home_level_symlink_to_foreign_uid_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """S-P2 symlink pin: the home entry of a sibling is a SYMLINK whose
+        target (after following) belongs to another uid → the candidate is
+        skipped by the probe guard. (The prune mover keeps its own separate
+        entry-level symlink discipline — untouched here.)"""
+        import vesma.cli.integration as integ
+
+        primary = tmp_path / "host-home"
+        target = tmp_path / "foreign-home"
+        target.mkdir()
+        box = primary / ".distrobox" / "box"
+        box.mkdir(parents=True)
+        (box / "home").symlink_to(target)
+        real = os.getuid()
+
+        def fake_stat_uid(path: Path) -> int | None:
+            p = Path(path)
+            # stat follows symlinks: querying the linked home answers with
+            # the TARGET's foreign ownership (real-uid would be real+4242)
+            if p == target or p == box / "home":
+                return real + 4242
+            return real if p.exists() else None
+
+        monkeypatch.setattr(integ, "_stat_uid", fake_stat_uid)
+        assert known_homes(primary) == [primary]
+
+    def test_registry_same_face_max_version_wins(self, tmp_path: Path) -> None:
+        """P3-5: several vesma rows for ONE face (re-install history) must
+        collapse to the MAX dotted-numeric version — never last-wins. The
+        rows are ordered high-then-low so last-wins would pick the LOW one."""
+        root = tmp_path / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+        high = root / "6.2.0"
+        low = root / "6.1.0"
+        high.mkdir(parents=True)
+        low.mkdir(parents=True)
+        _installed_plugins(
+            tmp_path, [_vesma_registry_row(high, "6.2.0"), _vesma_registry_row(low, "6.1.0")]
+        )
+        claims = registry_claims(tmp_path)
+        assert [c.face for c in claims] == ["zcode-cache"], "one claim per face"
+        assert claims[0].version == "6.2.0"
+        assert claims[0].install_path == high
+
+    def test_registry_size_cap_skips_oversize(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """S-P3a: an oversized registry file is skipped BEFORE parsing
+        (advisory data must not turn the probe into an unbounded read).
+        The cap is shrunk via the module constant — the behavior pinned is
+        the size gate itself."""
+        import vesma.cli.integration as integ
+
+        monkeypatch.setattr(integ, "REGISTRY_MAX_BYTES", 64)
+        install = tmp_path / ".zcode" / "cli" / "plugins" / "cache" / "agent-plugins" / "vesma"
+        install.mkdir(parents=True)
+        f = _installed_plugins(tmp_path, [_vesma_registry_row(install)])
+        assert f.stat().st_size > 64
+        assert registry_claims(tmp_path) == []
+        # and the same file parses once it fits the cap
+        monkeypatch.setattr(integ, "REGISTRY_MAX_BYTES", 1 << 20)
+        assert [c.face for c in registry_claims(tmp_path)] == ["zcode-cache"]
+
+    def test_detect_prints_bracketed_fs_names_intact(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """S-P3b: an FS name containing rich-markup shapes (``[next]``) must
+        survive the detect rows verbatim — before the fix the markup parser
+        SILENTLY DROPPED the bracketed segment."""
+        home = _fake_home(tmp_path, monkeypatch)
+        unknown = home / ".vscode" / "agent-plugins" / "hub-[next]-vesma"
+        _manifest(unknown / "zz", "7.0.0", position=".plugin")
+        result = runner.invoke(app, ["integration", "detect", "--home", str(home)])
+        assert result.exit_code == 0, result.output
+        rendered = _nows(result).replace("\\", "")  # escape backslashes, keep the name
+        assert "hub-[next]-vesma" in rendered

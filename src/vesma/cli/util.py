@@ -20,6 +20,7 @@ from typing import Annotated, Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 
 from vesma import __version__
@@ -363,7 +364,14 @@ def _print_carrier_faces(home: Path | None) -> None:
     served = home if home is not None else Path.home()
     homes = known_homes(served)
     console.print("\n[bold]vesma plugin carriers[/bold] (read-only probe, machine-scoped)")
-    console.print(f"  home={served} homes-probed={len(homes)}")
+    # Review S-P3b: FS names/paths are DATA — the markup escape keeps them
+    # intact no matter what bracket shapes an install directory carries;
+    # the machine-readable key=value tokenization never depends on that.
+    esc = markup_escape
+    console.print(
+        f"  home={esc(str(served))} homes-probed={len(homes)} — carrier rows cover every "
+        "probed home; shadow/registry/collision rows: served home only"
+    )
     sightings = discover_carriers(served)
     for face, _detector in CARRIER_DETECTORS:
         face_hits = [s for s in sightings if s.face == face]
@@ -372,13 +380,13 @@ def _print_carrier_faces(home: Path | None) -> None:
                 version = carrier_report_version(s) or "?"
                 position = s.carrier.manifest_position or "unreadable"
                 console.print(
-                    f"  face={face} carrier=yes home={s.home} path={s.carrier.root} "
-                    f"version={version} manifest={position}"
+                    f"  face={face} carrier=yes home={esc(str(s.home))} "
+                    f"path={esc(str(s.carrier.root))} version={version} manifest={position}"
                 )
             continue
         candidates = face_shadow_candidates(served, face)
         if candidates:
-            listing = ", ".join(str(candidate) for candidate in candidates)
+            listing = ", ".join(esc(str(candidate)) for candidate in candidates)
             console.print(f"  face={face} carrier=shadow candidates={listing}")
         else:
             console.print(f"  face={face} carrier=no")
@@ -386,24 +394,24 @@ def _print_carrier_faces(home: Path | None) -> None:
         if claim.exists:
             console.print(
                 f"  registry face={claim.face} version={claim.version or '?'} "
-                f"path={claim.install_path} state=present"
+                f"path={esc(str(claim.install_path))} state=present"
             )
         else:
             console.print(
                 f"  registry face={claim.face} version={claim.version or '?'} "
-                f"path={claim.install_path} state=gone — registry says installed, "
+                f"path={esc(str(claim.install_path))} state=gone — registry says installed, "
                 "directory gone (stale carrier; the redirect it implies is NOT cancelled)"
             )
     for collision in surface_collisions(served):
         # No brackets around the listing: rich would read ``[name]`` as a
         # markup tag and silently drop it from the report.
-        names = ", ".join(collision.names[:5])
+        names = ", ".join(esc(name) for name in collision.names[:5])
         more = f" (+{len(collision.names) - 5} more)" if len(collision.names) > 5 else ""
         console.print(
-            f"  collision surface={collision.surface} face={collision.face} "
-            f"carrier-home={collision.carrier_home} names={names}{more} — "
+            f"  collision surface={esc(str(collision.surface))} face={collision.face} "
+            f"carrier-home={esc(str(collision.carrier_home))} names={names}{more} — "
             "private wins; generic copy shadows/masks — prune candidate "
-            f"(`vesma integration prune --home {served}`)"
+            f"(`vesma integration prune --home {esc(str(served))}`)"
         )
 
 
@@ -524,7 +532,7 @@ def _reject_carrier_shadow(home: Path | None) -> None:
         "layer blind:[/red]"
     )
     for candidate in signal.candidates:
-        console.print(f"  • possible undetected carrier layout in {candidate}")
+        console.print(f"  • possible undetected carrier layout in {markup_escape(str(candidate))}")
     console.print(
         f"  • {len(signal.stamped_flat)} stamped flat vesma-* copies already present "
         "(evidence a carrier layer exists that the CLI is not seeing)"
