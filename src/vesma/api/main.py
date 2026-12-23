@@ -22,7 +22,7 @@ from typing import Any, Final, Literal
 
 from fastapi import FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AliasChoices, BaseModel, Field, ValidationError
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from starlette.middleware.cors import CORSMiddleware
@@ -1734,11 +1734,13 @@ async def ledger_flush(req: LedgerFlushRequest) -> dict[str, Any]:
 class HooksRequest(BaseModel):
     """Request body for POST /hooks/{action} — mirrors ``vesma_hooks``.
 
-    One shared body for the three actions (they share the mandatory
+    One shared body for the four actions (they share the mandatory
     session/project/agent identity spine); per-action fields are
     validated by the hooks module, so an irrelevant field for the
     requested action is simply ignored. ``ValueError`` from the hooks
-    boundary maps to HTTP 422.
+    boundary maps to HTTP 422; the ``session_start`` ledger refusals
+    map to 429 (quota) / 409 (kill switch) — the flush route's
+    contract.
     """
 
     session: str
@@ -1768,6 +1770,22 @@ class HooksRequest(BaseModel):
     # default inside the awareness-capable hooks — canary/on compose by
     # default; an explicit boolean always wins.
     include_awareness: bool | None = None
+    # session_start (R14.3 compact bridge): the harness SessionStart
+    # envelope. Snake and camel spellings are BOTH accepted (the
+    # harness emits camelCase probe fields; the probe verdict
+    # 854cb469 names session_id/sessionId duplicates). The hook
+    # function is the single validation authority — these fields only
+    # carry the payload over the wire.
+    source: str | None = None
+    session_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("session_id", "sessionId")
+    )
+    cwd: str | None = None
+    model: str | None = None
+    timestamp: str | None = None
+    hook_event_name: str | None = Field(
+        default=None, validation_alias=AliasChoices("hook_event_name", "hookEventName")
+    )
 
 
 @app.post("/hooks/{action}")
@@ -1778,16 +1796,36 @@ async def run_hook(action: str, req: HooksRequest) -> dict[str, Any]:
     the shared ``dispatch_hook`` router: ``pre_llm_call`` (assemble the
     pre-model-call injection block, sync), ``on_session_start`` (recall
     recent checkpoints, scanned at issuance on this channel),
-    ``post_tool_call`` (autocompression entry point — identity mandate
-    A2 N2: the compress call always threads the caller's agent+session
-    onto the cache row). Unknown action → 404 (resource-shaped path
-    segment); hook boundary violations → 422.
+    ``session_start`` (R14.3 compact bridge — INGEST the harness
+    SessionStart event into the ledger; ledger quota refusals map to
+    429 and the kill switch to 409, the same contract as the flush
+    route), ``post_tool_call`` (autocompression entry point — identity
+    mandate A2 N2: the compress call always threads the caller's
+    agent+session onto the cache row). Unknown action → 404
+    (resource-shaped path segment); hook boundary violations → 422.
     """
     _track_http_call()
     mgr = get_manager()
     if action not in HOOK_ACTIONS:
         valid = ", ".join(HOOK_ACTIONS)
         raise HTTPException(status_code=404, detail=f"unknown hook action; valid: {valid}")
+    event: dict[str, Any] | None = None
+    if action == "session_start":
+        # The normalized SessionStart envelope (snake/camel aliases
+        # already applied by the body model); None-valued fields stay
+        # out — the hook validates what arrives.
+        event = {
+            key: value
+            for key, value in (
+                ("hook_event_name", req.hook_event_name),
+                ("source", req.source),
+                ("session_id", req.session_id),
+                ("cwd", req.cwd),
+                ("model", req.model),
+                ("timestamp", req.timestamp),
+            )
+            if value is not None
+        }
     try:
         return dispatch_hook(
             mgr,
@@ -1806,7 +1844,16 @@ async def run_hook(action: str, req: HooksRequest) -> dict[str, Any]:
             profile=req.profile,
             include_awareness=req.include_awareness,
             deadline_ms=req.deadline_ms,
+            event=event,
         )
+    except (LedgerRateLimitError, LedgerBackpressureError) as exc:
+        # session_start flushes through the ledger: quota and byte
+        # ceiling are backpressure — 429 (retry later), never 500.
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except LedgerDisabledError as exc:
+        # Kill switch: a configuration conflict (the harness cannot fix
+        # the payload) — 409, the flush route's contract.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         # Per-hook boundary validation (identity, per-action args).
         raise HTTPException(status_code=422, detail=str(exc)) from exc

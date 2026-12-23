@@ -795,6 +795,38 @@ class SessionLedgerConfig(BaseModel):
     vectors_enabled: bool = True
     chunk_max_tokens: int = Field(default=256, ge=16, le=256)
     vector_chunk_budget_per_cycle: int = Field(default=100, ge=1, le=10_000)
+    # R14.3 — compact bridge, rollout watch-and-copy ingester (archcom
+    # contract phases table row R14.3). The ingester tails the harness's
+    # model-io rollout files and flushes their deltas into the ledger as
+    # ``diff`` rows through the ONE flush surface (rate limits, at-rest
+    # redaction, content-hash dedup all reused — no second write path).
+    #
+    # FAIL-CLOSED posture (the whole plane is OFF by default, every
+    # enabling input must be present):
+    # * ``rollout_watch_enabled`` — the component master switch, default
+    #   False (the contract is silent on a default-on; fail-safe wins).
+    # * ``rollout_watch_path`` — the harness rollout DIRECTORY to watch
+    #   (files ``model-io-sess_*.jsonl`` are tracked). Empty string = the
+    #   component stays OFF even when enabled. Set it explicitly to the
+    #   zcode home's ``cli/rollout`` directory — mind the distrobox/host
+    #   HOME duality (``~/.zcode/cli/rollout`` resolves against the
+    #   SERVICE's HOME, which under distrobox is NOT the host user's
+    #   home; an absolute path is the only safe spelling).
+    # * ``rollout_project`` / ``rollout_agent`` — the ledger identity the
+    #   ingested rows carry (the rollout filename supplies only the
+    #   session half). Both REQUIRED for the component to run.
+    # * ``rollout_max_bytes_per_cycle`` — the delta-byte budget per
+    #   processor cycle (the R14.2 ``vector_chunk_budget_per_cycle``
+    #   pattern): a bounded drain, a big backlog catches up over cycles.
+    # * ``rollout_max_files`` — the tracked-file cap (the harness's LRU
+    #   rotation keeps ~3 live files; the cap picks the most recently
+    #   modified matches, so cold files never occupy slots).
+    rollout_watch_enabled: bool = False
+    rollout_watch_path: str = ""
+    rollout_project: str = ""
+    rollout_agent: str = ""
+    rollout_max_bytes_per_cycle: int = Field(default=65_536, ge=1024, le=10_000_000)
+    rollout_max_files: int = Field(default=8, ge=1, le=64)
 
 
 class CacheAlignerConfig(BaseModel):

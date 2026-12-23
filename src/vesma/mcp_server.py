@@ -1468,29 +1468,37 @@ async def _canonical_tools() -> list[Tool]:
                 "provenance, status gate — runs inside the assemble "
                 "pipeline). action='on_session_start': recall recent "
                 "checkpoints for session bootstrap (content scanned at "
-                "issuance on this channel). action='post_tool_call': the "
-                "autocompression entry point — when auto_compress resolves "
-                "true (per-call argument, else the hooks.auto_compress "
-                "config knob, default false), the tool output is compressed "
-                "via CCR and the marker-headed compressed_text is returned "
-                "for the caller to SUBSTITUTE in its window. IDENTITY "
-                "MANDATE (A2 register N2): session+project+agent are "
-                "required on every call — post_tool_call compression always "
-                "threads (agent, session) onto the cache row so strict "
-                "marker validation can later prove provenance; "
-                "identity-less compression would mint unverifiable rows."
+                "issuance on this channel). action='session_start' "
+                "(R14.3 compact bridge): INGEST the harness SessionStart "
+                "event into the Session Context Ledger as the session's "
+                "identity event — source (startup|compact|resume), "
+                "session_id, cwd, model, timestamp; fail-closed "
+                "validation, transcript_path never persisted. "
+                "action='post_tool_call': the autocompression entry point "
+                "— when auto_compress resolves true (per-call argument, "
+                "else the hooks.auto_compress config knob, default "
+                "false), the tool output is compressed via CCR and the "
+                "marker-headed compressed_text is returned for the "
+                "caller to SUBSTITUTE in its window. IDENTITY MANDATE "
+                "(A2 register N2): session+project+agent are required on "
+                "every call — post_tool_call compression always threads "
+                "(agent, session) onto the cache row so strict marker "
+                "validation can later prove provenance; identity-less "
+                "compression would mint unverifiable rows."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["pre_llm_call", "on_session_start", "post_tool_call"],
+                        "enum": list(HOOK_ACTIONS),
                         "description": (
                             "pre_llm_call: assemble the pre-model-call "
                             "injection block. on_session_start: recall "
-                            "recent checkpoints. post_tool_call: compress "
-                            "tool output (autocompression, opt-in)."
+                            "recent checkpoints. session_start: ingest "
+                            "the SessionStart event into the ledger "
+                            "(R14.3). post_tool_call: compress tool "
+                            "output (autocompression, opt-in)."
                         ),
                     },
                     "session": {"type": "string", "description": "Caller session id."},
@@ -1498,6 +1506,40 @@ async def _canonical_tools() -> list[Tool]:
                     "agent": {
                         "type": "string",
                         "description": "Caller agent slug (issuer identity).",
+                    },
+                    "hook_event_name": {
+                        "type": "string",
+                        "description": (
+                            "session_start only: the harness event name (expected 'SessionStart')."
+                        ),
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": (
+                            "session_start only: the harness source (startup | compact | resume)."
+                        ),
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": (
+                            "session_start only: the payload session id "
+                            "— must equal the route session when "
+                            "provided (fail-closed)."
+                        ),
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "session_start only: the working directory.",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "session_start only: the model id.",
+                    },
+                    "timestamp": {
+                        "type": "string",
+                        "description": (
+                            "session_start only: the event timestamp (ISO-8601, fail-closed)."
+                        ),
                     },
                     "context_hint": {
                         "type": "string",
@@ -4467,6 +4509,24 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
         hk_awareness = args.get("include_awareness")
         if hk_awareness is not None and not isinstance(hk_awareness, bool):
             return {"error": "include_awareness must be a boolean when provided"}
+        # session_start (R14.3 compact bridge): the harness SessionStart
+        # envelope — optional strings, the hook is the validation
+        # authority. Built into the event dict only when the action
+        # targets session_start.
+        hk_event_fields = (
+            ("hook_event_name", args.get("hook_event_name")),
+            ("source", args.get("source")),
+            ("session_id", args.get("session_id")),
+            ("cwd", args.get("cwd")),
+            ("model", args.get("model")),
+            ("timestamp", args.get("timestamp")),
+        )
+        hk_event: dict[str, Any] | None = None
+        if hk_action == "session_start":
+            for label, value in hk_event_fields:
+                if value is not None and not isinstance(value, str):
+                    return {"error": f"{label} must be a string when provided"}
+            hk_event = {label: value for label, value in hk_event_fields if value is not None}
         # F-3 (cascade review, wave W3): the hooks agent argument is an
         # identity mint — under identity a foreign claim is refused loudly
         # (the guard above already guarantees a string, so the enforcement
@@ -4493,6 +4553,7 @@ async def _dispatch(name: str, args: dict[str, Any]) -> Any:
                 profile=args.get("profile"),
                 include_awareness=hk_awareness,
                 deadline_ms=hk_deadline,
+                event=hk_event,
             )
         except ValueError as exc:
             # Boundary + per-hook validation — clean error dict.
