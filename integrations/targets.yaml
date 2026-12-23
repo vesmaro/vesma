@@ -100,7 +100,13 @@ targets:
   # deploys as a stamped block inside it (kind: agents_md). The pack's own
   # memory-curation agents (vesma-curator, vesma-processor) deploy FLAT as
   # <agents-dir>/<name>.md — the native user-level agent surface zcode reads
-  # at ~/.zcode/agents/ (card 4681565d, pack independence).
+  # at ~/.zcode/agents/ (card 4681565d, pack independence). CARRIER-FIRST
+  # (HIM wave 2026-12-24, doctrine «частное над общим», card b192f6c9):
+  # this flat surface is the FALLBACK channel — while a live zcode plugin
+  # carrier BUNDLES the agents payload (<payload>/agents/*.md), setup and
+  # update skip the flat leg, sweep stamped flat copies (stamped-only),
+  # and `integration prune` clears leftovers; no carrier or no bundle proof
+  # keeps the flat deploy bit-for-bit unchanged.
   zcode:
     detect:
       - path: "~/.zcode/cli/config.json"
