@@ -197,9 +197,12 @@ worktree; ревендор gcw-vesma в хабе (полый плагин лом
   — вопрос владельцу, борд 68839e20, не спешим.
 
 ## Backlog (кандидаты след. волн)
-- ⚠️ **Re-vendor пина plugin-sync** (0d672aea→edd11ff) — ОБЯЗАТЕЛЬНО в ближайший поезд,
-  иначе plugin-sync-нога поезда не стартует (1728215c: argparse SUPPRESS на py3.14.4;
-  борд dce8b3af). В связке: pypi per-file retry (cc8174fa, P3), npm-нога в пайплайн
+- ✅ **Re-vendor пина plugin-sync**: 0d672aea→edd11ff вошёл в 6.23.6;
+  edd11ff→19cd2a9 (hub `v0.1.0`-state, sha256 `4d1c0aa5…b3c`) едет в этом
+  поезде 6.24.0 (1728215c: argparse SUPPRESS на py3.14.4 закрыт;
+  борд dce8b3af; hub ADR-0001 §2 Ф0-пин 443434e4 устарел — амменд на
+  хаб-ноге, live install+audit — пост-канал акт по прецеденту 6.23.6).
+  В связке: pypi per-file retry (cc8174fa, P3), npm-нога в пайплайн
   (604c438f, P2), **фикс inputSchema vesma_code** (76ec02b3, P2 — operations-режим
   мёртв на клиентской валидации, корень mcp_server.py:2344), P2-1 (72d774ba),
   archcom-вопрос state_class strict (dce8b3af).
