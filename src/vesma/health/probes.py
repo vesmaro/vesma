@@ -198,7 +198,13 @@ def _synthetic_ccr_text(nonce: str, deep: bool) -> str:
 def run_compress_retrieve(
     mgr: MemoryManager, *, timeout_s: float, project_tag: str, deep: bool = False
 ) -> ProbeResult:
-    """CCR roundtrip + the strict negatives (bogus hash, wrong issuer).
+    """CCR roundtrip + the strict negatives (bogus hash, wrong issuer,
+    hash-only refusal).
+
+    The roundtrip leg is MARKER-SHAPED — it redeems the stamped row with
+    its own ``(agent, session, original_chars)`` metadata, which is the
+    A2 review F2 contract for strict deployments; the probe stays green
+    at both values of ``ccr.validate_markers``.
 
     SKIP when ``ccr.enabled`` is false (the surface is not configured in
     this installation).
@@ -229,8 +235,23 @@ def run_compress_retrieve(
             "or profile disabled) — nothing to verify",
         )
 
+    strict = bool(mgr.settings.ccr.validate_markers)
+    original_chars = int(compressed.get("original_size", len(text)))
+
     # Roundtrip: full-original retrieve must give the original back.
-    retrieved = mgr.retrieve_content(marker_hash, project=project_tag)
+    # Marker-shaped on purpose (A2 review F2): strict deployments REFUSE
+    # a hash-only retrieve of an issuer-stamped row — the gate is the
+    # product, the probe used to be wrong. Redeeming with the metadata
+    # the probe's own marker carries (PROBE_AGENT, health-<nonce>,
+    # original size) makes the validation run on the probe's own issuer
+    # context and pass; under lax mode the extra args are inert.
+    retrieved = mgr.retrieve_content(
+        marker_hash,
+        project=project_tag,
+        original_chars=original_chars,
+        agent=PROBE_AGENT,
+        session=f"health-{nonce}",
+    )
     roundtrip_ok = bool(retrieved.get("found")) and retrieved.get("original") == text
 
     # Strict negative 1: a bogus hash must answer not-found.
@@ -243,37 +264,55 @@ def run_compress_retrieve(
     validation = mgr.validate_marker(
         marker_hash,
         project=project_tag,
-        original_chars=int(compressed.get("original_size", len(text))),
+        original_chars=original_chars,
         trusted_issuers={("not-the-probe-agent", None)},
     )
     refusal_ok = not validation.get("valid", True)
 
+    # Strict negative 3 (A2 review F2 closure): under strict mode a
+    # HASH-ONLY retrieve of the issuer-stamped row must come back
+    # refused, with no content. With validate_markers=false the closure
+    # is off by definition (hash-only redemption IS the configured
+    # behavior), so the leg is skipped rather than asserted.
+    if strict:
+        hash_only = mgr.retrieve_content(marker_hash, project=project_tag)
+        closure_ok = bool(hash_only.get("refused")) and not hash_only.get("original")
+    else:
+        closure_ok = True
+
     metrics: dict[str, int | float | str] = {
-        "original_chars": int(compressed.get("original_size", len(text))),
+        "original_chars": original_chars,
         "compressed_chars": int(compressed.get("compressed_size", 0)),
         "reduction_pct": float(compressed.get("reduction_pct", 0.0)),
         "roundtrip_ok": int(roundtrip_ok),
-        "negatives_ok": int(bogus_ok and refusal_ok),
+        "negatives_ok": int(bogus_ok and refusal_ok and closure_ok),
+        "hash_only_closure": (
+            ("refused-ok" if strict else "skipped-lax") if closure_ok else "NOT-refused"
+        ),
         "redactions": int(retrieved.get("redactions", 0)),
     }
-    if not (roundtrip_ok and bogus_ok and refusal_ok):
+    if not (roundtrip_ok and bogus_ok and refusal_ok and closure_ok):
         legs = [
             name
             for name, ok in (
                 ("roundtrip", roundtrip_ok),
                 ("bogus-hash", bogus_ok),
                 ("wrong-issuer", refusal_ok),
+                ("hash-only-closure", closure_ok),
             )
             if not ok
         ]
         return _result(spec, ProbeStatus.FAIL, t0, metrics, f"failed legs: {', '.join(legs)}")
+    closure_note = (
+        "hash-only closure refused" if strict else "hash-only leg n/a (validate_markers=false)"
+    )
     return _result(
         spec,
         ProbeStatus.OK,
         t0,
         metrics,
         f"roundtrip ok, reduction {float(compressed.get('reduction_pct', 0.0)):.0f}%, "
-        "strict negatives hold (bogus hash, wrong-issuer)",
+        f"strict negatives hold (bogus hash, wrong-issuer); {closure_note}",
     )
 
 

@@ -99,8 +99,9 @@ PROBES: list[ProbeSpec] = [
         id="compress_retrieve",
         surface="ccr",
         description=(
-            "Compress synthetic text, retrieve the original back, verify "
-            "the strict negatives (bogus hash, wrong-issuer validation)"
+            "Compress synthetic text, retrieve the original back with its "
+            "marker metadata, verify the strict negatives (bogus hash, "
+            "wrong-issuer validation, hash-only refusal under strict)"
         ),
         toggle=True,
         key_metrics=("reduction_pct",),
