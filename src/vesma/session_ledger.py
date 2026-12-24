@@ -1420,6 +1420,53 @@ def ledger_flush(
     return receipt
 
 
+def ledger_flush_headroom(
+    mgr: MemoryManager,
+    project: str,
+    session: str,
+    *,
+    priority: str = PRIORITY_NORMAL,
+) -> int:
+    """How many NEW rows the flush quota can still accept right now.
+
+    Advisory snapshot of the same class-split buckets
+    :func:`ledger_flush` enforces (contract §2.2): the smaller of the
+    per-session and the per-project room in the current minute window
+    for ``priority``. ``-1`` = unbounded (both knobs of the class are 0
+    — the limit is OFF, mirroring the flush's ``limit > 0`` gate).
+
+    This is a READ, not a reservation: a racing writer can still make
+    the next flush refuse — the enforcement stays batch-atomic inside
+    :func:`ledger_flush` (the flush surface's contract is untouched).
+    Backs the R14.3 rollout ingester's partial-safe grouping (default
+    deadlock map ae7564d5: a group built to ``max_items_per_flush``
+    ABOVE the limiter refused WHOLE forever — ``recent + incoming >
+    limit`` holds at ``recent=0`` — so the offset could never move).
+    """
+    cfg = mgr.settings.session_ledger
+    minute_ago = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    compact = priority == PRIORITY_COMPACT
+    room: int | None = None
+    per_session_limit = (
+        cfg.priority_writes_per_minute_per_session if compact else cfg.writes_per_minute_per_session
+    )
+    if per_session_limit > 0:
+        recent = mgr.sqlite.count_recent_ledger_rows(
+            project, session, minute_ago, priority=priority
+        )
+        room = max(0, per_session_limit - recent)
+    per_project_limit = (
+        cfg.priority_writes_per_minute_per_project if compact else cfg.writes_per_minute_per_project
+    )
+    if per_project_limit > 0:
+        proj_rows, _ = mgr.sqlite.count_recent_ledger_rows_by_project(
+            project, minute_ago, priority=priority
+        )
+        proj_room = max(0, per_project_limit - proj_rows)
+        room = proj_room if room is None else min(room, proj_room)
+    return -1 if room is None else room
+
+
 # ── Verify (byte-verify over the rows at rest) ───────────────────────────────
 
 

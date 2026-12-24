@@ -59,17 +59,33 @@ the component OFF; an undecodable filename is skipped with a counter.
 
 Budget: ``rollout_max_bytes_per_cycle`` bounds the delta bytes read per
 drain (the R14.2 ``vector_chunk_budget_per_cycle`` pattern); the flush
-batches are bounded by the ledger's own ``max_items_per_flush``; the
-tracked-file count is bounded by ``rollout_max_files`` (most recently
-modified wins, name tie-break — deterministic).
+batches are bounded by the ledger's own ``max_items_per_flush`` AND by
+the write limiter's CURRENT headroom (``ledger_flush_headroom``,
+PARTIAL-SAFE — the default-deadlock fix, map
+ae7564d5: a full group built at a cap ABOVE the limiter refused WHOLE
+forever because ``recent + incoming > limit`` already holds at
+``recent=0``, stalling the offset in an unrecoverable RATE LIMITED
+loop). A cycle therefore accepts what fits and leaves the remainder in
+the file for the next cycle — a full group can never deadlock the
+drain regardless of the numeric defaults; the tracked-file count is
+bounded by ``rollout_max_files`` (most recently modified wins, name
+tie-break — deterministic).
 
 Observability: the drain returns COUNTERS ONLY (no content — the same
 audit discipline as the flush); the processor loop records the drain
 under the ``ingest.rollout`` verb vitals and
-``stats()["session_ledger"]["rollout"]`` carries the counters. A
-rate-limited or backpressured flush STOPS the drain for the cycle with
-the offset left at the last successful group boundary — the unconsumed
-bytes are re-read next cycle (pull-based, nothing is lost, only late).
+``stats()["session_ledger"]["rollout"]`` carries the counters.
+Honesty of the counters: they are PROCESS-LOCAL (a restart zeroes
+them — durability lives in the persisted offsets, not here), and the
+stall accounting splits in two classes: a cycle that stops because the
+quota snapshot predicted no room increments ``stalls_total`` WITHOUT
+``flush_failures_total`` (no flush was attempted — the refusal was
+foreseen, not observed), while a refusal actually raised by the flush
+(a racing writer consumed the window: REST flushes share the bucket)
+increments BOTH. A rate-limited or backpressured flush STOPS the drain
+for the cycle with the offset left at the last successful group
+boundary — the unconsumed bytes are re-read next cycle (pull-based,
+nothing is lost, only late).
 
 Still out of scope: the upstream PreCompact wiring (track 2b — waits
 for the vendor channel, owner's word), compact-summary production (the
@@ -88,7 +104,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
-from vesma.session_ledger import ledger_chunks
+from vesma.session_ledger import ledger_chunks, ledger_flush_headroom
 
 if TYPE_CHECKING:
     from vesma.manager import MemoryManager
@@ -306,9 +322,11 @@ class RolloutWatchIngester:
         Reads at most ``max_bytes_per_cycle`` delta bytes TOTAL across
         all files this cycle, flushes complete-line content as ``diff``
         batches through ``mgr.ledger_flush`` and persists the per-file
-        offsets. A ledger quota/ceiling refusal (or any flush failure)
-        ends the cycle with the offsets at the last successful group —
-        the unconsumed bytes are re-read next cycle.
+        offsets. Groups are capped to the limiter's current headroom
+        (partial-safe — a full group never deadlocks the drain, map
+        ae7564d5). A ledger quota/ceiling refusal (or any flush
+        failure) ends the cycle with the offsets at the last successful
+        group — the unconsumed bytes are re-read next cycle.
         """
         result: dict[str, int] = {
             "scanned_files": 0,
@@ -339,17 +357,23 @@ class RolloutWatchIngester:
             consumed = self._drain_file(mgr, path, budget_left)
             if consumed is None:
                 continue  # dropped/reset/skip — nothing ingested this cycle
-            if consumed["stalled"]:
-                result["stalled"] += 1
-                self.counters["stalls_total"] += 1
-                break  # quota/ceiling/error: end the cycle, retry next cycle
-            budget_left -= consumed["bytes_ingested"]
+            # Accumulate FIRST, stall after: a partial-safe cycle can
+            # accept whole groups before the stop (the default-deadlock
+            # fix shape) — dropping the already-done work from the
+            # result on the stall exit would be a counter lie (the
+            # offset moved, the rows are in the ledger; pre-fix a
+            # stalled cycle always consumed zero, so none was lost).
             result["bytes_ingested"] += consumed["bytes_ingested"]
             self.counters["bytes_ingested_total"] += consumed["bytes_ingested"]
             result["items_flushed"] += consumed["items_flushed"]
             result["flushes"] += consumed["flushes"]
             if consumed["flushes"]:
                 result["files_ingested"] += 1
+            if consumed["stalled"]:
+                result["stalled"] += 1
+                self.counters["stalls_total"] += 1
+                break  # quota/ceiling/error: end the cycle, retry next cycle
+            budget_left -= consumed["bytes_ingested"]
         # Reconcile: a state-tracked file that vanished BETWEEN cycles
         # (LRU rotation / rm -rf) is not in this scan — drop its state
         # quietly. A file merely beyond the cap still stats fine and
@@ -447,10 +471,26 @@ class RolloutWatchIngester:
                 lines_raw = [raw_window[:consumed_bytes]]
 
         flush_cap = mgr.settings.session_ledger.max_items_per_flush
+        # ── PARTIAL-SAFE grouping (the default-deadlock fix, map ──────
+        # ── ae7564d5): the flush surface refuses an over-quota batch  ──
+        # ── WHOLE (batch-atomic by contract §2.2), so a group built   ──
+        # ── at ``max_items_per_flush`` ABOVE the per-session limiter  ──
+        # ── could never pass even with ``recent=0`` (64 > 60 at the   ──
+        # ── shipped defaults): every cycle RATE LIMITED, offset frozen. ──
+        # Snapshot the class headroom and cap the groups to it: each   ──
+        # cycle accepts what fits, the remainder stays in the file for ──
+        # the next cycle (pull-based re-read — nothing is lost). The   ──
+        # local ``quota_left`` model tracks this cycle's own accepted  ──
+        # rows (dedup'd re-deliveries consume nothing); a racing       ──
+        # writer can still make a flush refuse — the existing stall    ──
+        # path below covers that case.                                  ──
+        headroom = ledger_flush_headroom(mgr, self._project, session)
+        build_cap = flush_cap if headroom < 0 else max(1, min(flush_cap, headroom))
+        quota_left = -1 if headroom < 0 else headroom
         # Blank-line-only content arrives as an items-less group — the
         # loop below consumes its bytes without flushing (a blank-line
         # tail must never wedge the offset).
-        groups = self._build_groups(lines_raw, flush_cap)
+        groups = self._build_groups(lines_raw, build_cap)
         for group in groups:
             if not group.items:
                 # A trailing items-less group (only blank-line bytes):
@@ -459,6 +499,24 @@ class RolloutWatchIngester:
                 self._save_state(mgr, path, state)
                 counters["bytes_ingested"] += group.src_bytes
                 continue
+            if 0 <= quota_left < len(group.items):
+                # The window's room is spent (this cycle's own flushes
+                # took it; a racing REST writer can take it too). Stop
+                # cleanly BEFORE a doomed flush attempt: the offset sits
+                # at the last accepted group, the remaining bytes are
+                # re-read next cycle. Counters honesty: this is a
+                # STALL, not a flush FAILURE — nothing was attempted.
+                counters["stalled"] = 1
+                logger.warning(
+                    "rollout_ingest: quota headroom exhausted (%d left < %d items) "
+                    "— drain stalls for this cycle; offset kept at %d: %s session=%s",
+                    quota_left,
+                    len(group.items),
+                    state.offset,
+                    path.name,
+                    session,
+                )
+                return counters
             try:
                 receipt = mgr.ledger_flush(
                     project=self._project,
@@ -511,6 +569,11 @@ class RolloutWatchIngester:
             self.counters["items_flushed_total"] += int(receipt.get("stored", 0)) + int(
                 receipt.get("deduplicated", 0)
             )
+            # Quota model: only NEW rows consume the bucket (dedup'd
+            # re-deliveries write nothing and cost nothing — the same
+            # accounting the flush's own check makes).
+            if quota_left >= 0:
+                quota_left -= int(receipt.get("stored", 0))
         return counters
 
     def _resolve_state(
