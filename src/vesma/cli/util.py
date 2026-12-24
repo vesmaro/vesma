@@ -357,7 +357,10 @@ def _print_carrier_faces(home: Path | None) -> None:
     on BOTH a proven private carrier layer and a shared-generic flat
     surface is a defect state — the private layer wins, the generic copy
     is a prune candidate (never an update candidate — updating the generic
-    layer deepens the masking).
+    layer deepens the masking). Rows carry ``kind=skills`` (the M-slice
+    class) or ``kind=agents`` (the carrier-first agents class, HIM wave
+    2026-12-24: stamped flat agent files beside a live carrier that
+    bundles the agents payload).
 
     Cross-home visibility rides :func:`known_homes` (primary + container
     up-search + siblings + extras), so a probe from inside a box reports
@@ -410,7 +413,8 @@ def _print_carrier_faces(home: Path | None) -> None:
         names = ", ".join(esc(name) for name in collision.names[:5])
         more = f" (+{len(collision.names) - 5} more)" if len(collision.names) > 5 else ""
         console.print(
-            f"  collision surface={esc(str(collision.surface))} face={collision.face} "
+            f"  collision surface={esc(str(collision.surface))} kind={collision.kind} "
+            f"face={collision.face} "
             f"carrier-home={esc(str(collision.carrier_home))} names={names}{more} — "
             "private wins; generic copy shadows/masks — prune candidate "
             f"(`vesma integration prune --home {esc(str(served))}`)"
@@ -858,6 +862,12 @@ def prune_cmd(
     timestamped backup root per home and run. MOVE, never delete:
     recovery is moving the directory back. Idempotent: a clean sweep
     creates no backup directory at all.
+
+    Agents-class extension (HIM wave 2026-12-24): the registry-derived
+    flat-AGENTS table (every ``agents`` deploy surface in
+    ``targets.yaml``) rides the same mover, but ONLY while a live plugin
+    carrier bundles the agents payload — without that private layer the
+    flat agent files are the legitimate fallback surface, never victims.
 
     Selection is EXPLICIT by contract: ``--home <H>`` prunes exactly H
     (writing unless ``--dry-run``); ``--all-homes`` plans every known

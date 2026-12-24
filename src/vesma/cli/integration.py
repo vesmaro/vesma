@@ -367,6 +367,30 @@ AGENTS_COMPAT_SKILLS_TARGETS = frozenset({"agents"})
 #: as the carrier sweep and :meth:`_remove_orphans`).
 VESMA_SKILL_PREFIX = "vesma-"
 
+#: Target names whose FLAT agents deploy (:data:`ArtefactKind.AGENTS`) is
+#: owned by a live vesma plugin carrier THAT BUNDLES the agents payload
+#: (HIM wave 2026-12-24, doctrine «частное над общим», card b192f6c9 —
+#: the agents twin of the carrier-skills skip). Only ``zcode`` declares
+#: an ``agents`` deploy surface in the shipped registry; a future target
+#: joins this table by NAME, the same registry-keyed discipline as
+#: :data:`ZCODE_CARRIER_TARGETS` — never by hardcoded paths.
+AGENTS_CARRIER_TARGETS = frozenset({"zcode"})
+
+#: Carrier faces whose plugin payload is read as the agents surface of
+#: those targets. Only the zcode harness cache proves a private agents
+#: layer (the hub-store faces have no harness here that consumes a flat
+#: agents directory beside them).
+AGENTS_CARRIER_FACES = frozenset({"zcode-cache"})
+
+#: ``deploy`` note for the agents artefact kind under an agents-bundling
+#: carrier (the agents twin of :data:`ZCODE_CARRIER_SKILLS_NOTE`): the
+#: plugin payload IS the agent surface, the CLI writes no flat copies and
+#: sweeps the stamped ones the previous release minted.
+ZCODE_CARRIER_AGENTS_NOTE = (
+    "flat agents handled by the vesma plugin carrier (agent-plugins/vesma) "
+    "— flat copies removed (stamped-only)"
+)
+
 #: Per-channel MCP tool naming for the pack agents (2026-12-15): an MCP
 #: server raised by a harness PLUGIN is session-visible under the
 #: ``mcp__plugin_<plugin>_<server>__<tool>`` namespace (verified against
@@ -435,6 +459,36 @@ def carrier_skills_payload_dir(carrier: PluginCarrier) -> Path:
     ``carrier.root`` (flat layouts, store faces).
     """
     return carrier.payload if carrier.payload is not None else carrier.root
+
+
+def carrier_agents_payload_dir(carrier: PluginCarrier) -> Path:
+    """The ``agents/`` payload directory of a carrier.
+
+    The same payload root the skills probe uses (:func:`
+    carrier_skills_payload_dir` — the winning version dir for the
+    versioned zcode-cache layout, the carrier dir for flat layouts): the
+    hub payload fix (card b192f6c9 front 1) ships ``agents/`` beside
+    ``skills/`` inside the plugin bundle.
+    """
+    return carrier_skills_payload_dir(carrier) / "agents"
+
+
+def carrier_bundles_agents(carrier: PluginCarrier) -> bool:
+    """Whether a carrier PROVABLY bundles the agents surface in its payload.
+
+    The layout fact, not a claim: ``<payload>/agents/`` exists and holds
+    at least one markdown file. A manifest field without the directory
+    proves nothing (the same honesty rule as :func:`_payload_skill_names`
+    — no provable private layer, no ownership claim), so a carrier of a
+    hub version that predates the agents payload fix keeps the flat CLI
+    fallback fully deployed. Pure filesystem, fail-soft on unreadable
+    trees (an OSError is a miss, never an error).
+    """
+    agents = carrier_agents_payload_dir(carrier)
+    try:
+        return any(child.is_file() and child.suffix.lower() == ".md" for child in agents.iterdir())
+    except OSError:
+        return False
 
 
 def _is_carrier_dir_name(name: str) -> bool:
@@ -1355,6 +1409,20 @@ COLLISION_SURFACES: dict[str, frozenset[str]] = {
     "~/.zcode/skills": frozenset({"zcode-cache"}),
 }
 
+#: The agents-class twin of :data:`COLLISION_SURFACES` (HIM wave
+#: 2026-12-24): flat ``agents`` deploy surfaces whose canonical owner is
+#: an agents-bundling plugin carrier. A deliberately SEPARATE table — the
+#: skills-class drift pin against ``vesma.cli.healer.HEALABLE_SURFACES``
+#: (the Phase 2 ownership table, mirrored byte-for-byte) stays stable,
+#: and the agents class heals through ``integration prune`` (carrier-
+#: gated, see :meth:`IntegrationManager.prune_flat_skill_surfaces`), not
+#: through the healer legs. Flat stamped copies beside a live carrier
+#: that bundles the agents payload = DUPLICATE (the carrier also SHADOWS
+#: them); the remedy row names the prune mover, never ``update``.
+COLLISION_AGENT_SURFACES: dict[str, frozenset[str]] = {
+    "~/.zcode/agents": AGENTS_CARRIER_FACES,
+}
+
 
 @dataclass(frozen=True)
 class SurfaceCollision:
@@ -1370,6 +1438,11 @@ class SurfaceCollision:
     carrier_home: Path
     #: Skill names present on BOTH layers (sorted, capped by the report).
     names: tuple[str, ...]
+    #: Artefact class of the collision: ``"skills"`` (the M-slice class)
+    #: or ``"agents"`` (the carrier-first agents class, HIM wave
+    #: 2026-12-24). Report surfaces print it so an agents row is never
+    #: mistaken for a skills row.
+    kind: str = "skills"
 
 
 def _payload_skill_names(sighting: CarrierSighting) -> set[str]:
@@ -1387,6 +1460,25 @@ def _payload_skill_names(sighting: CarrierSighting) -> set[str]:
         return set()
 
 
+def _payload_agent_names(sighting: CarrierSighting) -> set[str]:
+    """Entry names of the carrier's own agents payload directory.
+
+    The agents twin of :func:`_payload_skill_names` — flat ``<name>.md``
+    entries (the payload ships agents flat, never nested). Empty when the
+    carrier bundles no provable agents layer, which also disarms the
+    agents collision class for that sighting: nothing private to shadow.
+    """
+    agents = carrier_agents_payload_dir(sighting.carrier)
+    try:
+        return {
+            child.name
+            for child in agents.iterdir()
+            if child.is_file() and child.suffix.lower() == ".md"
+        }
+    except OSError:
+        return set()
+
+
 def surface_collisions(primary: Path | None = None) -> list[SurfaceCollision]:
     """The §owner collision verdicts for one home (read-only).
 
@@ -1395,48 +1487,63 @@ def surface_collisions(primary: Path | None = None) -> list[SurfaceCollision]:
     ``vesma-*`` entry whose name the carrier payload also carries — an
     unstamped generic-only skill is user property, and with NO carrier
     the generic layer is the legitimate owning surface (no collision,
-    design pin (b)). One row per (surface, owning face) pair; deterministic
-    order (COLLISION_SURFACES order, then CARRIER_DETECTORS face order).
+    design pin (b)). The same predicate per artefact class: the skills
+    table compares against the carrier's ``skills/`` payload, the agents
+    table (:data:`COLLISION_AGENT_SURFACES`) against its ``agents/``
+    payload, so a carrier that predates the agents payload fix yields no
+    agents rows and the flat layer stays the legitimate surface. One row
+    per (surface, owning face) pair; deterministic order (skills table
+    first in :data:`COLLISION_SURFACES` order, then the agents table in
+    :data:`COLLISION_AGENT_SURFACES` order, each in CARRIER_DETECTORS
+    face order).
     """
     home = primary if primary is not None else Path.home()
     sightings = discover_carriers(home)
     if not sightings:
         return []
     detector_faces = [face for face, _ in CARRIER_DETECTORS]
+    tables: tuple[
+        tuple[str, dict[str, frozenset[str]], Callable[[CarrierSighting], set[str]]], ...
+    ] = (
+        ("skills", COLLISION_SURFACES, _payload_skill_names),
+        ("agents", COLLISION_AGENT_SURFACES, _payload_agent_names),
+    )
     collisions: list[SurfaceCollision] = []
-    for rel, owners in COLLISION_SURFACES.items():
-        surface = _expand(rel, home)
-        if not surface.is_dir():
-            continue
-        try:
-            entries = sorted(surface.iterdir())
-        except OSError:
-            continue
-        generic: dict[str, Path] = {}
-        for entry in entries:
-            if not entry.name.startswith(VESMA_SKILL_PREFIX):
+    for kind, table, payload_names in tables:
+        for rel, owners in table.items():
+            surface = _expand(rel, home)
+            if not surface.is_dir():
                 continue
-            if IntegrationManager._entry_is_stamped_vesma(entry):
-                generic[entry.name] = entry
-        if not generic:
-            continue
-        for face in detector_faces:
-            if face not in owners:
+            try:
+                entries = sorted(surface.iterdir())
+            except OSError:
                 continue
-            for sighting in sightings:
-                if sighting.face != face:
+            generic: dict[str, Path] = {}
+            for entry in entries:
+                if not entry.name.startswith(VESMA_SKILL_PREFIX):
                     continue
-                shared = sorted(set(generic) & _payload_skill_names(sighting))
-                if shared:
-                    collisions.append(
-                        SurfaceCollision(
-                            surface=surface,
-                            label=rel,
-                            face=face,
-                            carrier_home=sighting.home,
-                            names=tuple(shared),
+                if IntegrationManager._entry_is_stamped_vesma(entry):
+                    generic[entry.name] = entry
+            if not generic:
+                continue
+            for face in detector_faces:
+                if face not in owners:
+                    continue
+                for sighting in sightings:
+                    if sighting.face != face:
+                        continue
+                    shared = sorted(set(generic) & payload_names(sighting))
+                    if shared:
+                        collisions.append(
+                            SurfaceCollision(
+                                surface=surface,
+                                label=rel,
+                                face=face,
+                                carrier_home=sighting.home,
+                                names=tuple(shared),
+                                kind=kind,
+                            )
                         )
-                    )
     return collisions
 
 
@@ -1452,6 +1559,11 @@ class ArtefactKind(StrEnum):
     #: ``~/.zcode/agents/*.md``); never nested-rewritten (unlike skills) and
     #: never block-injected (unlike ``agents_md``). Stamped like every other
     #: markdown artefact, so verify/uninstall ownership stays uniform.
+    #: Carrier-first (HIM wave 2026-12-24, doctrine «частное над общим»,
+    #: card b192f6c9): the flat surface is the FALLBACK channel — under a
+    #: live plugin carrier that bundles the agents payload the deploy leg
+    #: is skipped, stamped flat copies are swept, and the collision class
+    #: reports them (:meth:`IntegrationManager._carrier_owns_agents`).
     AGENTS = "agents"
     PROMPTS = "prompts"
     EXTENSION = "extensions"
@@ -1526,6 +1638,30 @@ def flat_skill_surfaces(home: Path, cfg: TargetsConfig | None = None) -> list[tu
             continue
         seen.add(dest)
         surfaces.append((f"{dest.parent.name}-legacy", dest))
+    return surfaces
+
+
+def flat_agent_surfaces(home: Path, cfg: TargetsConfig | None = None) -> list[tuple[str, Path]]:
+    """The flat-AGENTS prune table for one home (registry-derived).
+
+    Every target the shipped ``targets.yaml`` deploys AGENTS to, in
+    registry order; duplicate destinations collapse (one row per distinct
+    path). Unlike the skills table this one has no LEGACY additions —
+    and it is pruned ONLY under a live agents-bundling carrier (the gate
+    lives at :meth:`IntegrationManager.prune_flat_skill_surfaces`):
+    without the private layer the flat agent files are the legitimate
+    fallback surface (the hub payload fix is not guaranteed to be in the
+    market), never a prune victim.
+    """
+    cfg = cfg if cfg is not None else load_targets(home=home)
+    surfaces: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for target in cfg.targets:
+        dest = target.deploy_map.get(ArtefactKind.AGENTS.value)
+        if dest is None or dest in seen:
+            continue
+        seen.add(dest)
+        surfaces.append((target.name, dest))
     return surfaces
 
 
@@ -2495,6 +2631,24 @@ class IntegrationManager:
                     result.redirects.append(self._carrier_redirect(target.name, "skills", sighting))
                 continue
 
+            if kind is ArtefactKind.AGENTS and self._carrier_owns_agents(target):
+                # Carrier-first agents (HIM wave 2026-12-24, card b192f6c9,
+                # doctrine «частное над общим»): a live plugin carrier that
+                # BUNDLES the agents payload IS the agents surface for the
+                # targets that name it (:data:`AGENTS_CARRIER_TARGETS`) —
+                # the same skip+stamped-only-sweep class as the carrier-
+                # skills leg, plus redirect rows keyed ``kind="agents"``
+                # when an owning face needs a refresh through its owning
+                # channel. Without the bundle proof the leg below deploys
+                # the flat fallback exactly as before (pin).
+                _, redirect_sightings = self._carrier_state_for_faces(AGENTS_CARRIER_FACES)
+                result.files.extend(
+                    self._skip_carrier_agents(target, files, dest_dir, dry_run=dry_run)
+                )
+                for sighting in redirect_sightings:
+                    result.redirects.append(self._carrier_redirect(target.name, "agents", sighting))
+                continue
+
             for src in files:
                 rel = src.relative_to(self.pack_root / kind.value)
                 dest = target.dest_for(kind.value, rel)
@@ -2581,18 +2735,56 @@ class IntegrationManager:
             return True
         return target.name in AGENTS_COMPAT_SKILLS_TARGETS and self._plugin_carrier_present()
 
-    def _skip_carrier_skills(
-        self, target: Target, files: list[Path], dest_dir: Path, *, dry_run: bool
-    ) -> list[FileResult]:
-        """Skip the flat-skills deploy leg under a live carrier, then sweep.
+    def _agents_carrier_live(self) -> bool:
+        """Whether a live carrier on this machine BUNDLES the agents surface.
 
-        One SKIPPED ``FileResult`` per pack skill carrying
-        :data:`ZCODE_CARRIER_SKILLS_NOTE` (honest record: nothing written),
-        followed by the stamped-only sweep: flat copies already in the
-        destination carrying a valid ``vesma-integration`` stamp are
-        removed with a note — the resurrection class (the 6.21.0
-        self-update re-deploy minted the flat layer back beside the live
-        carrier on 2026-12-14). Files without the stamp are never ours and
+        The payload-conditional twin of the skills presence gate: an
+        OWNING-face sighting (:data:`AGENTS_CARRIER_FACES`) whose plugin
+        payload really ships ``agents/*.md`` (:func:`
+        carrier_bundles_agents`). Presence alone is NOT enough — the hub
+        payload fix lands on the hub's own release train, so until that
+        version is in the market every installed carrier keeps the flat
+        CLI layer as the only agent surface. Machine-scoped like the
+        other carrier gates (cross-home :func:`discover_carriers`).
+        """
+        return any(
+            s.face in AGENTS_CARRIER_FACES and carrier_bundles_agents(s.carrier)
+            for s in discover_carriers(self.home)
+        )
+
+    def _carrier_owns_agents(self, target: Target) -> bool:
+        """True when an agents-bundling plugin carrier owns this surface.
+
+        Keyed by TARGET NAME (:data:`AGENTS_CARRIER_TARGETS`) exactly like
+        the skills rule — a target without an ``agents`` deploy line can
+        never be owned (the deploy loop skips the kind before this gate
+        anyway). Unlike skills, ownership requires the BUNDLE PROOF:
+        a live carrier that predates the agents payload does not serve
+        agents, and the flat fallback stays bit-for-bit unchanged (pin:
+        the 6.23.x carrier + flat agents machine must keep deploying).
+        """
+        if target.name not in AGENTS_CARRIER_TARGETS:
+            return False
+        return self._agents_carrier_live()
+
+    def _skip_carrier_flat_surface(
+        self,
+        target: Target,
+        files: list[Path],
+        dest_dir: Path,
+        kind: ArtefactKind,
+        *,
+        skip_note: str,
+        removal_note: str,
+        dry_run: bool,
+    ) -> list[FileResult]:
+        """Shared engine of the carrier-owned flat-surface skip.
+
+        One SKIPPED ``FileResult`` per pack file with ``skip_note`` (honest
+        record: nothing written), followed by the stamped-only sweep: flat
+        copies already in the destination carrying a valid
+        ``vesma-integration`` stamp are removed with ``removal_note`` —
+        the resurrection class. Files without the stamp are never ours and
         stay untouched — the same discipline as :meth:`_remove_orphans`.
 
         TOCTOU note (accepted residual, review 2026-12-18): a carrier
@@ -2602,13 +2794,13 @@ class IntegrationManager:
         """
         results: list[FileResult] = []
         for src in files:
-            rel = src.relative_to(self.pack_root / ArtefactKind.SKILLS.value)
+            rel = src.relative_to(self.pack_root / kind.value)
             results.append(
                 FileResult(
                     source=src,
-                    destination=target.dest_for(ArtefactKind.SKILLS.value, rel),
+                    destination=target.dest_for(kind.value, rel),
                     status=DeployStatus.SKIPPED,
-                    note=ZCODE_CARRIER_SKILLS_NOTE,
+                    note=skip_note,
                 )
             )
 
@@ -2622,22 +2814,65 @@ class IntegrationManager:
                     # User file — not ours, leave it alone.
                     continue
                 # Stamped flat copy beside the carrier — duplicate layer,
-                # remove it (the carrier serves the same skills).
+                # remove it (the carrier serves the same surface).
                 if not dry_run:
                     path.unlink()
                     self._cleanup_empty_parents(path, dest_dir)
                 results.append(
                     FileResult(
-                        source=Path("<carrier-skills>"),
+                        source=Path(f"<carrier-{kind.value}>"),
                         destination=path,
                         status=DeployStatus.UPDATED,
                         deployed_version=deployed_version,
-                        note=(
-                            "stamped flat copy removed — skills owned by the vesma plugin carrier"
-                        ),
+                        note=removal_note,
                     )
                 )
         return results
+
+    def _skip_carrier_skills(
+        self, target: Target, files: list[Path], dest_dir: Path, *, dry_run: bool
+    ) -> list[FileResult]:
+        """Skip the flat-skills deploy leg under a live carrier, then sweep.
+
+        The skills instantiation of :meth:`_skip_carrier_flat_surface` —
+        notes verbatim from the carrier-skills wave (2026-12-14), pinned
+        by the existing tests: SKIPPED rows carry
+        :data:`ZCODE_CARRIER_SKILLS_NOTE`, removals the «stamped flat copy
+        removed — skills owned by the vesma plugin carrier» line. The
+        resurrection class this rides (the 6.21.0 self-update re-deploy
+        minted the flat layer back beside the live carrier on 2026-12-14)
+        applies unchanged.
+        """
+        return self._skip_carrier_flat_surface(
+            target,
+            files,
+            dest_dir,
+            ArtefactKind.SKILLS,
+            skip_note=ZCODE_CARRIER_SKILLS_NOTE,
+            removal_note="stamped flat copy removed — skills owned by the vesma plugin carrier",
+            dry_run=dry_run,
+        )
+
+    def _skip_carrier_agents(
+        self, target: Target, files: list[Path], dest_dir: Path, *, dry_run: bool
+    ) -> list[FileResult]:
+        """Skip the flat-agents deploy leg under an agents-bundling carrier.
+
+        The agents instantiation of :meth:`_skip_carrier_flat_surface`
+        (HIM wave 2026-12-24, card b192f6c9): SKIPPED rows carry
+        :data:`ZCODE_CARRIER_AGENTS_NOTE`, removals name the agents
+        surface. The same stamped-only sweep class — user and foreign
+        agent files (the GCW layer, unstamped edits) are never touched.
+        """
+        return self._skip_carrier_flat_surface(
+            target,
+            files,
+            dest_dir,
+            ArtefactKind.AGENTS,
+            skip_note=ZCODE_CARRIER_AGENTS_NOTE,
+            removal_note="stamped flat copy removed — agents owned by the vesma plugin carrier",
+            dry_run=dry_run,
+        )
 
     # ── Duplicate-skills prune ─────────────────────────────────────────────────
 
@@ -2781,11 +3016,22 @@ class IntegrationManager:
         invariants of :meth:`prune_duplicate_skills` applied across the
         table. Surfaces that do not exist on this home are silently out
         of scope (nothing to move, no rows).
+
+        Agents-class extension (HIM wave 2026-12-24, card b192f6c9): the
+        registry-derived flat-AGENTS table (:func:`flat_agent_surfaces`)
+        rides the SAME mover, but CARRIER-GATED — its surfaces are swept
+        only while a live owning-face carrier bundles the agents payload
+        (:meth:`_agents_carrier_live`); without the private layer the
+        flat agent files are the legitimate fallback surface and never
+        prune victims. The skills-class table semantics are untouched.
         """
         backup_dir = self._prune_backup_dir()
         planned: set[Path] = set()
         results: list[SkillPruneResult] = []
-        for _label, surface in flat_skill_surfaces(self.home, self.targets):
+        surfaces = list(flat_skill_surfaces(self.home, self.targets))
+        if self._agents_carrier_live():
+            surfaces.extend(flat_agent_surfaces(self.home, self.targets))
+        for _label, surface in surfaces:
             if not surface.is_dir():
                 continue
             results.append(
@@ -3001,10 +3247,17 @@ class IntegrationManager:
                 # the carrier's, not the CLI's — verify has nothing to
                 # attest, so the kind is skipped entirely (the same
                 # not-applicable treatment as a kind missing from the
-                # deploy map). Reporting the pack skills as MISSING would
-                # nag forever: the deploy skip (:meth:`_skip_carrier_skills`)
+                # deploy map). Reporting the pack skills as MISSING
+                # would nag forever: the deploy skip (:meth:`_skip_carrier_skills`)
                 # guarantees they never exist. Reconciliation surfacing for
                 # leftover flat copies lives in doctor (report-only).
+                continue
+
+            if kind is ArtefactKind.AGENTS and self._carrier_owns_agents(target):
+                # The same attestation rule for the agents surface (HIM wave
+                # 2026-12-24): under an agents-bundling carrier the flat
+                # copies are not the CLI's surface — no MISSING rows; without
+                # the bundle proof verify attests the flat layer as before.
                 continue
 
             if kind is ArtefactKind.SCHEMAS:
@@ -3323,7 +3576,11 @@ class IntegrationManager:
         Carrier-skills (2026-12-14): on the zcode-family targets a live
         zcode plugin carrier rides the same skip+cleanup through
         ``deploy`` (:meth:`_skip_carrier_skills`) — flat skills are not
-        re-minted and the stamped flat copies are swept.
+        re-minted and the stamped flat copies are swept. The agents twin
+        (HIM wave 2026-12-24, card b192f6c9): under a live carrier that
+        BUNDLES the agents payload, the flat agents leg rides the same
+        skip+sweep (:meth:`_skip_carrier_agents`); without the bundle
+        proof the flat fallback deploys unchanged.
         """
         # deploy() already updates stale in-pack files in place.
         result = self.deploy(target_name, dry_run=dry_run)

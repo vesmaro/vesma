@@ -851,13 +851,16 @@ def _check_integration() -> CheckResult:
 
     stale_listings = _cap_listing(inpack_lines) + _cap_listing(orphan_lines)
 
-    # Collision class (owner word 2026-12-23, «частное над общим»): a skill
-    # name living on BOTH the proven private carrier layer and a shared-
-    # generic flat surface is a DEFECT state, visible in every Integration
-    # verdict. The prescription is the PRUNE mover (mv-only, recoverable
-    # backups) — never ``update``: refreshing the generic layer only
-    # deepens the masking of the canonical one. Read-only here; the heal
-    # itself is operator-invoked.
+    # Collision class (owner word 2026-12-23, «частное над общим»): an
+    # artefact name (skill or agent) living on BOTH the proven private
+    # carrier layer and a shared-generic flat surface is a DEFECT state,
+    # visible in every Integration verdict. The prescription is the PRUNE
+    # mover (mv-only, recoverable backups) — never ``update``: refreshing
+    # the generic layer only deepens the masking of the canonical one.
+    # The agents-class rows (kind=agents, HIM wave 2026-12-24) appear
+    # when a live carrier bundles the agents payload and stamped flat
+    # copies sit beside it. Read-only here; the heal itself is
+    # operator-invoked.
     from vesma.cli.integration import surface_collisions
 
     collisions = surface_collisions()
@@ -868,7 +871,9 @@ def _check_integration() -> CheckResult:
             names = ", ".join(c.names[:5])
             if len(c.names) > 5:
                 names += f" (+{len(c.names) - 5} more)"
-            listing.append(f"{c.surface} vs {c.face} carrier in {c.carrier_home}: {names}")
+            listing.append(
+                f"{c.surface} [{c.kind}] vs {c.face} carrier in {c.carrier_home}: {names}"
+            )
         more = f" (+{len(collisions) - 5} more surface(s))" if len(collisions) > 5 else ""
         collision_note = (
             " — COLLISION: private carrier layer canonical, generic flat copies shadow it "
