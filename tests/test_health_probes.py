@@ -10,8 +10,11 @@ Pinned behaviors:
 
 * ``store_roundtrip`` — OK + ZERO leftover rows; a failed delete is a
   FAIL (the leftover-row contract);
-* ``compress_retrieve`` — roundtrip + both strict negatives (bogus
-  hash, wrong-issuer validation); SKIP when ``ccr.enabled=false``;
+* ``compress_retrieve`` — marker-shaped roundtrip + strict negatives
+  (bogus hash, wrong-issuer validation, hash-only refusal under
+  ``ccr.validate_markers=true``); green at BOTH validate_markers values
+  (A2 review F2 — the historical bug was a hash-only positive leg);
+  SKIP when ``ccr.enabled=false``;
 * ``assemble_usage`` — metrics_id issued + empty-touched usage_report
   accepted; SKIP when the vitals plane is disabled;
 * ``graph_status`` — read-only (no reindex), SKIP when the graph is
@@ -137,7 +140,50 @@ class TestCompressRetrieve:
         assert result.metrics["original_chars"] >= 500
         assert result.metrics["roundtrip_ok"] == 1
         assert result.metrics["negatives_ok"] == 1
+        assert result.metrics["hash_only_closure"] == "skipped-lax"
         assert result.metrics["redactions"] == 0  # synthetic text: no secrets
+
+    @pytest.mark.parametrize("strict", [False, True], ids=["lax", "strict"])
+    def test_green_at_both_validate_marker_modes(
+        self, manager: MemoryManager, strict: bool
+    ) -> None:
+        """Strict-compat pin (A2 review F2): the probe must stay green at
+        BOTH ``ccr.validate_markers`` values. The historical FAIL was a
+        hash-only roundtrip leg refused by a WORKING strict gate — the
+        positive leg is marker-shaped now, so the gate runs on the
+        probe's own issuer and passes; the hash-only closure leg asserts
+        the refusal under strict and reports skipped under lax."""
+        manager.settings.ccr.validate_markers = strict
+        result = probe_mod.run_compress_retrieve(manager, **KW)
+        assert result.status is ProbeStatus.OK, result.detail
+        assert result.metrics["roundtrip_ok"] == 1
+        assert result.metrics["negatives_ok"] == 1
+        expected = "refused-ok" if strict else "skipped-lax"
+        assert result.metrics["hash_only_closure"] == expected
+
+    def test_hash_only_closure_refuses_under_strict(self, manager: MemoryManager) -> None:
+        """Manager-side pin of the negative leg's contract: an
+        issuer-stamped row redeemed HASH-ONLY under strict comes back
+        refused with the fixed reason and no content; the marker-shaped
+        redemption of the same row succeeds."""
+        manager.settings.ccr.validate_markers = True
+        text = probe_mod._synthetic_ccr_text("closed1", deep=False)
+        compressed = manager.compress_content(
+            text, project=PROJECT_TAG, agent="health-check", session="health-closed1"
+        )
+        h = str(compressed["hash"])
+        refused = manager.retrieve_content(h, project=PROJECT_TAG)
+        assert refused.get("refused") is True
+        assert refused.get("reason") == "marker validation required"
+        assert "original" not in refused
+        ok = manager.retrieve_content(
+            h,
+            project=PROJECT_TAG,
+            original_chars=int(compressed["original_size"]),
+            agent="health-check",
+            session="health-closed1",
+        )
+        assert ok.get("found") and ok.get("original") == text
 
     def test_skip_when_ccr_disabled(self, manager: MemoryManager) -> None:
         manager.settings.ccr.enabled = False

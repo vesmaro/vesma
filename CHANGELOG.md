@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **health `compress_retrieve` probe is strict-CCR compatible (triage card d29315be)**: the roundtrip leg redeemed the issuer-stamped cache row HASH-ONLY, so a WORKING `ccr.validate_markers=true` gate (the A2 review F2 closure in `retrieve_content`) legitimately refused it — the probe reported `failed legs: roundtrip` on every strict deployment since the gate landed (historical, not a 6.24.0 regression; proven by an isolated-venv matrix 6.24.0/6.23.6 × default/strict). The positive leg is now MARKER-SHAPED — it passes the same `(agent, session, original_chars)` metadata its own marker carries, so the validation gate runs on the probe's own issuer context and passes at both knob values — and a fourth leg asserts the F2 contract itself: under strict, a hash-only retrieve of the stamped row must come back refused with no content (`hash_only_closure=refused-ok`; reported `skipped-lax` when `validate_markers=false`, where the closure is off by configuration). Pinned by parametrized probe tests at both `ccr.validate_markers` values plus a manager-side refusal-shape pin. No product gate was relaxed — the probe was wrong, the product was right.
+
 ## [6.24.0] — 2026-12-24
 
 ### Added
