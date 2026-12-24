@@ -77,15 +77,19 @@ under the ``ingest.rollout`` verb vitals and
 ``stats()["session_ledger"]["rollout"]`` carries the counters.
 Honesty of the counters: they are PROCESS-LOCAL (a restart zeroes
 them — durability lives in the persisted offsets, not here), and the
-stall accounting splits in two classes: a cycle that stops because the
-quota snapshot predicted no room increments ``stalls_total`` WITHOUT
+stall accounting splits in two classes: a PREDICTED per-session quota
+stall (the headroom snapshot predicted no room BEFORE a flush was
+attempted) increments ``stalls_total`` WITHOUT
 ``flush_failures_total`` (no flush was attempted — the refusal was
-foreseen, not observed), while a refusal actually raised by the flush
-(a racing writer consumed the window: REST flushes share the bucket)
-increments BOTH. A rate-limited or backpressured flush STOPS the drain
-for the cycle with the offset left at the last successful group
-boundary — the unconsumed bytes are re-read next cycle (pull-based,
-nothing is lost, only late).
+foreseen, not observed) and ends only THAT file's drain — the next
+tracked file is its own session with its own headroom snapshot, so a
+hot producer (a session writing faster than its limiter window
+recharges) cannot starve its siblings, and several files may stall
+within one cycle. A refusal actually raised by the flush (a racing
+writer consumed the window: REST flushes share the bucket) increments
+BOTH counters and ends the whole cycle. In every stop shape the offset
+is left at the last successful group boundary — the unconsumed bytes
+are re-read next cycle (pull-based, nothing is lost, only late).
 
 Still out of scope: the upstream PreCompact wiring (track 2b — waits
 for the vendor channel, owner's word), compact-summary production (the
@@ -324,9 +328,13 @@ class RolloutWatchIngester:
         batches through ``mgr.ledger_flush`` and persists the per-file
         offsets. Groups are capped to the limiter's current headroom
         (partial-safe — a full group never deadlocks the drain, map
-        ae7564d5). A ledger quota/ceiling refusal (or any flush
-        failure) ends the cycle with the offsets at the last successful
-        group — the unconsumed bytes are re-read next cycle.
+        ae7564d5). A PREDICTED per-session quota stall (no flush was
+        attempted) ends only that file's drain — the next tracked file
+        is a different session with its own headroom snapshot, so the
+        cycle continues. A flush refusal/error actually RAISED by the
+        flush (the plane refusing) ends the cycle; in both cases the
+        offsets sit at the last successful group — the unconsumed bytes
+        are re-read next cycle.
         """
         result: dict[str, int] = {
             "scanned_files": 0,
@@ -369,11 +377,24 @@ class RolloutWatchIngester:
             result["flushes"] += consumed["flushes"]
             if consumed["flushes"]:
                 result["files_ingested"] += 1
+            # The budget is spent by whatever was ingested — including a
+            # file that went on to stall (the ingested bytes are real);
+            # with a predicted-stall continue this MUST happen before the
+            # stall check or the cycle would exceed the byte budget.
+            budget_left -= consumed["bytes_ingested"]
             if consumed["stalled"]:
                 result["stalled"] += 1
                 self.counters["stalls_total"] += 1
-                break  # quota/ceiling/error: end the cycle, retry next cycle
-            budget_left -= consumed["bytes_ingested"]
+                if consumed["stall_predicted"]:
+                    # A PREDICTED per-session quota stall: only THIS
+                    # session's window is spent. Siblings own their own
+                    # sessions (each per-file drain re-snapshots its own
+                    # headroom), so a hot producer must not starve them —
+                    # keep draining the next file.
+                    continue
+                # A real flush refusal/error/backpressure: the plane is
+                # refusing — end the cycle, retry next cycle.
+                break
         # Reconcile: a state-tracked file that vanished BETWEEN cycles
         # (LRU rotation / rm -rf) is not in this scan — drop its state
         # quietly. A file merely beyond the cap still stats fine and
@@ -403,14 +424,27 @@ class RolloutWatchIngester:
 
         Returns the consumed counters, or ``None`` when the file was
         dropped/reset/skipped (nothing to ingest this cycle). The
-        ``stalled`` flag marks a quota/ceiling/error stop (the caller
-        ends the whole drain).
+        ``stalled`` flag marks a quota/ceiling/error stop; the
+        ``stall_predicted`` sub-flag splits the classes for the caller:
+        a PREDICTED per-session stall (the headroom snapshot showed no
+        room BEFORE any flush was attempted) is only THIS session's
+        window being spent — the caller CONTINUES with the next tracked
+        file (each file's drain re-snapshots its own session's headroom,
+        so a hot producer cannot starve its siblings), while a real
+        flush refusal/error (``stall_predicted`` = 0) ends the whole
+        drain. A FAILED headroom snapshot itself (transient DB error)
+        takes the predicted shape too — a conservative per-file stall
+        that keeps the ``Never raises`` contract.
         """
         counters: dict[str, int] = {
             "bytes_ingested": 0,
             "items_flushed": 0,
             "flushes": 0,
             "stalled": 0,
+            # 1 = the PREDICTED quota stall (no flush attempted) — the
+            # caller may continue with the next tracked file; a real
+            # flush refusal/error leaves it 0 and ends the whole drain.
+            "stall_predicted": 0,
         }
         session = self._session_of(path)
         if session is None:
@@ -484,7 +518,24 @@ class RolloutWatchIngester:
         # rows (dedup'd re-deliveries consume nothing); a racing       ──
         # writer can still make a flush refuse — the existing stall    ──
         # path below covers that case.                                  ──
-        headroom = ledger_flush_headroom(mgr, self._project, session)
+        try:
+            headroom = ledger_flush_headroom(mgr, self._project, session)
+        except Exception as exc:
+            # The headroom snapshot is a DB READ — a transient DB error
+            # must NOT escape the drain (the manager's ``Never raises``
+            # contract): degrade to a CONSERVATIVE stall for this file
+            # (predicted shape → the caller continues with the siblings;
+            # the next cycle re-reads the same bytes, nothing is lost).
+            logger.warning(
+                "rollout_ingest: headroom snapshot failed (%s) — conservative "
+                "stall for this file, retry next cycle: %s session=%s",
+                type(exc).__name__,
+                path.name,
+                session,
+            )
+            counters["stalled"] = 1
+            counters["stall_predicted"] = 1
+            return counters
         build_cap = flush_cap if headroom < 0 else max(1, min(flush_cap, headroom))
         quota_left = -1 if headroom < 0 else headroom
         # Blank-line-only content arrives as an items-less group — the
@@ -502,14 +553,26 @@ class RolloutWatchIngester:
             if 0 <= quota_left < len(group.items):
                 # The window's room is spent (this cycle's own flushes
                 # took it; a racing REST writer can take it too). Stop
-                # cleanly BEFORE a doomed flush attempt: the offset sits
-                # at the last accepted group, the remaining bytes are
-                # re-read next cycle. Counters honesty: this is a
-                # STALL, not a flush FAILURE — nothing was attempted.
+                # BEFORE attempting a flush the snapshot predicts will
+                # refuse: the offset sits at the last accepted group,
+                # the remaining bytes are re-read next cycle. Counters
+                # honesty: this is a STALL, not a flush FAILURE —
+                # nothing was attempted. Honesty caveat on the
+                # predicate: it counts every group item as NEW, so an
+                # all-dedup group (re-read after a state reset) stalls
+                # until the window slides even though the real flush
+                # would pass quota-free (it skips the limiter at
+                # pending=0) — self-healing on the next window, not a
+                # defect. ``stall_predicted`` tells the caller this is a
+                # PER-SESSION window limit (each file's drain re-snapshots
+                # its own session's headroom), so the cycle may continue
+                # with the siblings instead of ending.
                 counters["stalled"] = 1
+                counters["stall_predicted"] = 1
                 logger.warning(
                     "rollout_ingest: quota headroom exhausted (%d left < %d items) "
-                    "— drain stalls for this cycle; offset kept at %d: %s session=%s",
+                    "— this file's drain stalls for the cycle; offset kept at %d: "
+                    "%s session=%s",
                     quota_left,
                     len(group.items),
                     state.offset,
@@ -531,6 +594,8 @@ class RolloutWatchIngester:
                     LedgerRateLimitError,
                 )
 
+                # ``stall_predicted`` stays 0 — a real refusal/error means
+                # the PLANE refused: the caller ends the whole drain.
                 self.counters["flush_failures_total"] += 1
                 counters["stalled"] = 1
                 if isinstance(exc, (LedgerRateLimitError, LedgerBackpressureError)):
