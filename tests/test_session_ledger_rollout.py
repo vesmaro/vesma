@@ -35,15 +35,21 @@ from __future__ import annotations
 import json
 import tempfile
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from vesma.config import Settings
+from vesma.config import SessionLedgerConfig, Settings
 from vesma.manager import MemoryManager
-from vesma.session_ledger import LEDGER_TAG, NO_FEDERATE_TAG, SOURCE_SESSION_LEDGER
+from vesma.session_ledger import (
+    LEDGER_TAG,
+    NO_FEDERATE_TAG,
+    SOURCE_SESSION_LEDGER,
+    ledger_flush_headroom,
+)
 from vesma.session_ledger_rollout import (
     ROLLOUT_STATE_PREFIX,
     RolloutWatchIngester,
@@ -465,6 +471,191 @@ class TestFailurePosture:
         # The offset stayed at the discovery boundary.
         state = json.loads(mgr.sqlite.get_meta(ROLLOUT_STATE_PREFIX + _state_suffix(path)) or "{}")
         assert state["offset"] == 0
+
+
+# ── default-deadlock fix (map ae7564d5): partial-safe headroom grouping ───────
+
+
+def _settings_with(tmp: Path, session_ledger: dict[str, int]) -> Settings:
+    settings = Settings(
+        vesma={
+            "vault_path": str(tmp / "vault"),
+            "data_dir": str(tmp / "data"),
+            "db_name": "test.db",
+        },
+        scanner={"enabled": False},
+        session_ledger=session_ledger,
+    )
+    settings.resolve_paths()
+    return settings
+
+
+def _age_ledger_rows(mgr: MemoryManager, minutes: int = 2) -> None:
+    """Slide the rate-limit window: age every row past the 60 s bucket.
+
+    The test-ring stand for "the next minute" — the limiter counts by
+    ``created_at``, so re-stamping is exactly what waiting would do.
+    """
+    conn = mgr.sqlite._get_conn()
+    stamp = (datetime.now(UTC) - timedelta(minutes=minutes)).isoformat()
+    conn.execute("UPDATE memories SET created_at = ?", (stamp,))
+    conn.commit()
+
+
+class TestHeadroomPartialSafety:
+    def test_default_numbers_are_consistent(self) -> None:
+        """Pin (c): the shipped defaults are self-consistent — a full
+        group (``max_items_per_flush``) fits under the per-session
+        limiter with a margin (post-train map ae7564d5: 64 over 60
+        meant a FULL group could never pass the batch-atomic check
+        even at recent=0)."""
+        cfg = SessionLedgerConfig()
+        assert cfg.max_items_per_flush == 48
+        assert cfg.writes_per_minute_per_session == 60
+        assert cfg.max_items_per_flush < cfg.writes_per_minute_per_session
+        assert cfg.priority_writes_per_minute_per_session > cfg.max_items_per_flush
+
+    def test_default_full_group_never_deadlocks(self, env: Any) -> None:
+        """Pin (a) at the shipped defaults: recent=0, a full-cap group
+        arrives → rows ARE accepted and the offset GROWS (the live
+        2026-12-24 shape: RATE LIMITED every cycle, offset frozen)."""
+        mgr, watch = env
+        watch.mkdir()
+        path = watch / f"model-io-{SESSION}.jsonl"
+        path.write_text("", encoding="utf-8")
+        ing = _ingester(watch)
+        ing.drain(mgr)  # discovery (first sight = EOF, forward-only)
+        lines = [f"unique line {i:03d} about the gateway manifest\n" for i in range(60)]
+        path.write_text("".join(lines), encoding="utf-8")
+        result = ing.drain(mgr)
+        assert result["stalled"] == 0
+        assert result["items_flushed"] == 60
+        assert len(mgr.sqlite.ledger_rows(PROJECT, SESSION)) == 60
+        state = json.loads(mgr.sqlite.get_meta(ROLLOUT_STATE_PREFIX + _state_suffix(path)) or "{}")
+        assert state["offset"] == path.stat().st_size
+
+    def test_cap_above_limiter_still_advances_and_keeps_order(self, tmp_path: Path) -> None:
+        """Pins (a)+(b) regardless of the numbers: cap 250 over a
+        10/min limiter. The cycle ACCEPTS the headroom (60→10 rows),
+        stops cleanly at the exhausted window (a STALL, not a flush
+        failure — nothing was attempted), the offset sits at the exact
+        source-byte boundary, and after the window slides the
+        remainder arrives IN ORDER — nothing lost, nothing duplicated
+        (the pre-fix shape here was permanent RATE LIMITED at
+        recent=0 with a frozen offset)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            mgr = _manager(
+                _settings_with(
+                    tmp,
+                    {
+                        "max_items_per_flush": 250,
+                        "writes_per_minute_per_session": 10,
+                    },
+                )
+            )
+            try:
+                watch = tmp / "rollout"
+                watch.mkdir()
+                path = watch / f"model-io-{SESSION}.jsonl"
+                path.write_text("", encoding="utf-8")
+                ing = _ingester(watch)
+                ing.drain(mgr)
+                lines = [f"unique line {i:03d} about the gateway manifest\n" for i in range(15)]
+                path.write_text("".join(lines), encoding="utf-8")
+                result = ing.drain(mgr)
+                assert result["items_flushed"] == 10
+                assert result["stalled"] == 1
+                assert ing.counters["stalls_total"] == 1
+                # Counters honesty: the stop was PREDICTED from the
+                # headroom snapshot — no doomed flush was attempted.
+                assert ing.counters["flush_failures_total"] == 0
+                state = json.loads(
+                    mgr.sqlite.get_meta(ROLLOUT_STATE_PREFIX + _state_suffix(path)) or "{}"
+                )
+                assert state["offset"] == sum(len(line.encode("utf-8")) for line in lines[:10])
+                # The next window takes the remainder, in file order.
+                _age_ledger_rows(mgr)
+                result = ing.drain(mgr)
+                assert result["stalled"] == 0
+                assert result["items_flushed"] == 5
+                rows = mgr.sqlite.ledger_rows(PROJECT, SESSION)
+                assert len(rows) == 15
+                seqs = [row.metadata["ledger"]["seq"] for row in rows]
+                assert seqs == sorted(seqs)
+                order = [
+                    next(i for i, line in enumerate(lines) if line.strip() in row.content)
+                    for row in rows
+                ]
+                assert order == list(range(15))
+            finally:
+                mgr.close()
+
+    def test_limiter_off_headroom_is_unbounded(self, tmp_path: Path) -> None:
+        """Both knobs 0 = the limit is OFF (mirrors the flush's own
+        ``limit > 0`` gate): the helper reports -1 and the drain runs
+        the whole file uncapped by headroom."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            mgr = _manager(
+                _settings_with(
+                    tmp,
+                    {
+                        "writes_per_minute_per_session": 0,
+                        "writes_per_minute_per_project": 0,
+                    },
+                )
+            )
+            try:
+                assert ledger_flush_headroom(mgr, PROJECT, SESSION) == -1
+                watch = tmp / "rollout"
+                watch.mkdir()
+                path = watch / f"model-io-{SESSION}.jsonl"
+                path.write_text("", encoding="utf-8")
+                ing = _ingester(watch)
+                ing.drain(mgr)
+                lines = [f"unique line {i:03d} about the gateway manifest\n" for i in range(100)]
+                path.write_text("".join(lines), encoding="utf-8")
+                result = ing.drain(mgr)
+                assert result["stalled"] == 0
+                assert result["items_flushed"] == 100
+            finally:
+                mgr.close()
+
+    def test_headroom_helper_min_of_buckets_and_class_split(self, tmp_path: Path) -> None:
+        """The helper mirrors the flush's class-split check: min of the
+        session and project room; the compact class owns separate
+        buckets (a priority flush never deadlocks on the normal
+        anti-spam — the same invariant, read side)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            mgr = _manager(
+                _settings_with(
+                    tmp,
+                    {
+                        "writes_per_minute_per_session": 5,
+                        "writes_per_minute_per_project": 3,
+                    },
+                )
+            )
+            try:
+                assert ledger_flush_headroom(mgr, PROJECT, SESSION) == 3  # project binds
+                mgr.ledger_flush(
+                    project=PROJECT,
+                    agent=AGENT,
+                    session=SESSION,
+                    diffs=["turn one about the gateway", "turn two about the canary"],
+                )
+                assert ledger_flush_headroom(mgr, PROJECT, SESSION) == 1
+                mgr.ledger_flush(
+                    project=PROJECT, agent=AGENT, session=SESSION, diffs=["turn three"]
+                )
+                assert ledger_flush_headroom(mgr, PROJECT, SESSION) == 0
+                # Normal buckets exhausted — the compact class is
+                # untouched (defaults 240/1200).
+                assert ledger_flush_headroom(mgr, PROJECT, SESSION, priority="compact") == 240
+            finally:
+                mgr.close()
 
 
 # ── manager plane: fail-closed gates + stats posture ─────────────────────────
