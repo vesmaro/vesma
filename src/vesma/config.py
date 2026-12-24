@@ -794,7 +794,14 @@ class SessionLedgerConfig(BaseModel):
     priority_writes_per_minute_per_project: int = Field(default=1200, ge=0, le=100_000)
     max_total_bytes: int = Field(default=268_435_456, ge=0)  # 256 MiB; 0 disables
     ttl_days: int = Field(default=30, ge=1, le=365)
-    max_items_per_flush: int = Field(default=64, ge=1, le=1000)
+    # Kept CONSISTENT with the normal per-session limiter (60/min): a full
+    # flush group must fit the bucket even before the R14.3 headroom split —
+    # at 64 vs 60 every full group refused WHOLE (batch-atomic, contract §2.2)
+    # with recent=0: the rollout drain deadlocked (post-train map ae7564d5,
+    # 2026-12-24). 48 = 60 minus a 12-row safety margin; the headroom-aware
+    # grouping in the rollout ingester makes any numeric combination
+    # deadlock-free, this default keeps naive callers self-consistent.
+    max_items_per_flush: int = Field(default=48, ge=1, le=1000)
     max_content_chars: int = Field(default=1_048_576, ge=1)
     lane_budget_share: float = Field(default=0.2, gt=0.0, le=1.0)
     lane_max_blocks: int = Field(default=6, ge=1, le=100)

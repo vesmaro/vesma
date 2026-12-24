@@ -8195,7 +8195,12 @@ class MemoryManager:
         instance is created lazily on the first gated call and lives
         for the process (its in-memory state is the processor thread's;
         the per-file offsets persist in the meta plane, so a restart
-        resumes). Never raises — the drain is counter-logged end to end.
+        resumes). Never raises — the drain is counter-logged end to
+        end. Counter honesty: the health counters are PROCESS-LOCAL (a
+        restart zeroes them; durability lives in the persisted
+        offsets), and a cycle that stops on an exhausted quota window
+        still reports the work it ACCEPTED before the stop
+        (partial-safe grouping, map ae7564d5).
         """
         cfg = self.settings.session_ledger
         if not cfg.enabled or not cfg.rollout_watch_enabled:
