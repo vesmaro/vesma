@@ -20,8 +20,14 @@ audit/heal for any plugin and all kinds (R3). Waves A/B/C landed and accepted.
 in the agent-plugins repository; reference implementation `tools/plugin-sync`
 in the same repository (pinned build `0d672aea` at contract time;
 re-vendored to hub `edd11ff` / sha256 `82dbb018…c5fb` by the 6.23.6
-train — the contract-time build broke on Python 3.14.4 argparse
-`SUPPRESS`).
+train, and to hub `19cd2a9`
+(`19cd2a90a9a2555f76a92afe8ddc823164eab2c5`, the `v0.1.0` state
+carrying ADR-0003 waves R1–R3; blob `0c38ef1d94e8fadc52ae4503a8ac74f35c1e6b24`;
+sha256 `4d1c0aa594ea7d449cda201db26c2ed8b9c47d61da291b5cfd8ddd291badeb3c`)
+by the 6.24.0 train — the contract-time build broke on Python 3.14.4
+argparse `SUPPRESS`; the new pin was verified double-downloaded
+byte-identical and against the offline git object, clean on Python
+3.14.4).
 
 ## Why the seam exists
 
@@ -264,7 +270,9 @@ note together with the acceptance gate.
   (agent-plugins repository).
 - Reference implementation: `tools/plugin-sync`, agent-plugins repository,
   pinned build `0d672aea` at contract time (re-vendored to hub `edd11ff` /
-  sha256 `82dbb018…c5fb` by the 6.23.6 train).
+  sha256 `82dbb018…c5fb` by the 6.23.6 train; re-vendored to hub `19cd2a9`
+  / sha256 `4d1c0aa5…b3c` by the 6.24.0 train — full anchors in the
+  Companion header above).
 - vesma-side executor: `vesma doctor heal`, Phase 2 self-heal, this
   repository (plan line VESMA-R3); M-slice cross-home `known_homes` /
   COLLISION / prune — PR #559 (<https://github.com/vesmaro/vesma/pull/559>),
