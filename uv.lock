@@ -5143,7 +5143,7 @@ wheels = [
 
 [[package]]
 name = "vesma"
-version = "6.24.1"
+version = "6.24.2"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -5304,7 +5304,7 @@ requires-dist = [
     { name = "setuptools", marker = "extra == 'dev'", specifier = ">=84.1.0" },
     { name = "slowapi", specifier = "~=0.1.9" },
     { name = "starlette", specifier = ">=1.3.0,<2.0" },
-    { name = "tokenizers", specifier = ">=0.21" },
+    { name = "tokenizers", specifier = ">=0.21,<1.0" },
     { name = "torch", marker = "extra == 'training'", specifier = ">=2.2" },
     { name = "trafilatura", specifier = ">=1.12" },
     { name = "transformers", marker = "extra == 'training'", specifier = ">=4.51" },

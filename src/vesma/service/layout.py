@@ -324,6 +324,11 @@ def _v15_state_root() -> Path:
 
 
 def _v15_cache_base() -> Path:
+    """The v1.5-era cache slot (``~/.cache/vesma/``, XDG-honoring) — a
+    DETECTION ARTIFACT location only (:func:`legacy_service_artifacts`
+    looks for it there). Not a resolution target anymore: the cache plane
+    resolves generation-independently from the engine tree — see
+    :func:`cache_base` (QA B-9 2026-12-25)."""
     return _xdg_root("XDG_CACHE_HOME", home() / ".cache") / "vesma"
 
 
@@ -638,11 +643,21 @@ def _ensure_runtime_candidate(candidate: Path) -> None:
 
 
 def cache_base() -> Path:
-    """Parent of per-component cache dirs: ``~/.cache/vesma/`` (v1.5) /
-    ``~/.vesma/cache/`` (v2)."""
-    if detect_generation() is LayoutGeneration.V2:
-        return vesma_home() / "cache"
-    return _v15_cache_base()
+    """Parent of per-component cache dirs: ``~/.vesma/cache/`` — the SAME
+    root the engine data plane resolves from (``~/.vesma/data``), so a
+    HOME override moves the whole resolved tree together (QA B-9,
+    2026-12-25). Generation-independent: the v1.5 branch used to honor
+    ``XDG_CACHE_HOME`` — which distrobox deployments export GLOBALLY — so
+    a sandbox HOME override resolved the cache plane into the AMBIENT
+    environment's cache root (``~/.cache/vesma`` stayed at the real home
+    while data/vault/logs followed the override). The v1.5 spec's
+    ``~/.cache/vesma`` slot survives only as a detection artifact
+    (:func:`legacy_service_artifacts`); nothing resolves or writes there
+    anymore. Cache content is regenerable by contract (§3.9, LY-12) —
+    the location change carries no state, and the mover already treats
+    ``cache/`` as a legitimate ``~/.vesma``-root resident
+    (``_ROOT_NON_DATA_DIRS``)."""
+    return vesma_home() / "cache"
 
 
 def cache_dir(name: str) -> Path:
@@ -773,7 +788,10 @@ def _canonical_roots() -> tuple[Path, ...]:
     Resolved at call time so XDG overrides, the detected generation and
     ``$XDG_RUNTIME_DIR`` are honored (an import-time snapshot would go
     stale across monkeypatched environments and per-session runtime dirs).
-    v1.5 spans four XDG planes; v2 folds everything into ``~/.vesma``.
+    v1.5 spans the four XDG planes PLUS the engine tree (``~/.vesma`` —
+    the cache plane resolves there generation-independently since QA B-9,
+    2026-12-25, so the explicit chmod walk must cover it too — never
+    umask-inherited rights); v2 folds everything into ``~/.vesma``.
     """
     roots: list[Path]
     if detect_generation() is LayoutGeneration.V2:
@@ -784,6 +802,8 @@ def _canonical_roots() -> tuple[Path, ...]:
             _v15_data_root(),
             _v15_state_root(),
             _v15_cache_base(),
+            vesma_home(),  # the engine tree: cache_base() lands here on BOTH
+            # generations (QA B-9, 2026-12-25) — the chmod walk must own it.
         ]
     runtime = os.environ.get("XDG_RUNTIME_DIR", "")
     if runtime.strip():

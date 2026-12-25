@@ -10,11 +10,13 @@ import logging
 import sqlite3
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from vesma.cli._manager import get_manager, load_settings_or_exit
 from vesma.cli.migrate_store_cmd import migrate_store
@@ -245,8 +247,12 @@ def _print_saved(memory: Memory, mgr: MemoryManager) -> None:
     # sessions believe writes landed in the real store (the
     # "confabulated receipts" class). Every save receipt now names the
     # concrete store file so a wrong-store write is visible at a glance.
+    # QA B-6 (2026-12-25): a title containing ``[brackets]`` was silently
+    # eaten by rich markup processing (e.g. ``names=[a,b]`` vanished from
+    # the receipt) — a display-only data loss, store rows stay intact.
+    # User-typed fields are escaped here so they render as-is.
     console.print(
-        f"[green]✓[/green] Saved: {memory.auto_title()} ({memory.id})"
+        f"[green]✓[/green] Saved: {escape(memory.auto_title())} ({memory.id})"
         f" → store {mgr.settings.db_path}"
     )
 
@@ -272,7 +278,7 @@ def _validate_cli_tags(tag_list: list[str], *, strict: bool) -> list[str]:
         console.print(
             "[dim]Pass --tags with at least one project:<slug>, one agent:<slug> and "
             "one vesma:<subtype> tag — e.g. "
-            "--tags 'project:myproj,agent:user,vesma:note'.[/dim]"
+            "--tags 'project:myproj,agent:user,vesma:learning'.[/dim]"
         )
         raise typer.Exit(1) from None
 
@@ -319,7 +325,43 @@ def _dry_run_filter_preview(text: str, tag_list: list[str], config: str | None) 
     console.print("[dim][dry-run] Memory would be saved with these filter stats.[/dim]")
 
 
-@app.command()
+# QA sweep 2026-12-25 (UX-3): a stray dash turns the intended content into an
+# EXTRA positional argument — click aborts with exit 2 and the content is
+# silently NOT saved (verified by search in the QA report). The tail after
+# the click error says so in one line, spelling the correct positional
+# form. No rich bracket markup in the tail (canon a75f6b10) — the literal
+# [flags] survives both the plain and the rich error rendering paths
+# (rich renders the message as a Text, which is never markup-parsed).
+_ADD_NOT_SAVED_TAIL = (
+    # RU operator-facing text by spec (QA sweep 25.12 UX-3); RUF001's
+    # lookalike warning is noise for genuinely Russian words.
+    "⚠ КОНТЕНТ НЕ СОХРАНЁН — контент позиционный, без разделителя: "  # noqa: RUF001
+    "vesma add [flags] 'content'"
+)
+
+
+class _AddUsageContext(typer.Context):
+    """add's click context: extra-argument failures carry the not-saved tail.
+
+    click's extra-argument abort (exit 2) rendered only
+    "Got unexpected extra argument(s) ..." — no hint that the intended
+    content was dropped. The tail rides the error message itself, so it
+    appears wherever the error does.
+    """
+
+    def fail(self, message: str) -> NoReturn:
+        if message.startswith("Got unexpected extra argument"):
+            super().fail(f"{message}\n{_ADD_NOT_SAVED_TAIL}")
+        super().fail(message)
+
+
+class _AddCommand(typer.core.TyperCommand):
+    """add's command class — installs :class:`_AddUsageContext`."""
+
+    context_class = _AddUsageContext
+
+
+@app.command(cls=_AddCommand)
 def add(
     content: str = typer.Argument(None, help="Text content to remember"),
     title: str = typer.Option(None, "--title", "-t"),
@@ -650,13 +692,34 @@ def search(
     """
     from vesma.models import MemoryStatus
 
+    # QA sweep 2026-12-25 (B-10): a negative --limit used to pass through
+    # to SQLite, where ``LIMIT -5`` silently means "no limit" — a
+    # non-positive limit is refused as a usage error instead. 0 is
+    # refused too: the flag means "max results" over a default of 10, so
+    # there is no honest "unlimited" reading to map 0 onto.
+    if limit < 1:
+        raise typer.BadParameter(
+            f"limit must be a positive integer, got {limit}",
+            param_hint="--limit",
+        )
     mgr = get_manager(config)
     # Input boundary: normalize legacy mnemos:* spellings so an old-style
     # filter matches the canonical vesma:* tags (exact-match filter).
     tag_list = (
         normalize_tag_aliases([t.strip() for t in tags.split(",") if t.strip()]) if tags else None
     )
-    status_enum = MemoryStatus(status) if status else None
+    if status is not None:
+        # QA sweep 2026-12-25 (B-8): a bogus value escaped as a raw
+        # ValueError traceback; name the valid values instead (the
+        # workflow set --to error form).
+        try:
+            status_enum = MemoryStatus(status)
+        except ValueError:
+            valid_statuses = " | ".join(s.value for s in MemoryStatus)
+            console.print(f"[red]✗[/red] unknown --status {status!r} — valid: {valid_statuses}")
+            raise typer.Exit(1) from None
+    else:
+        status_enum = None
     results = mgr.search(
         query=query,
         tags=tag_list,
@@ -709,10 +772,13 @@ def search(
         return
     table = Table("Score", "Title", "Tags", "Status")
     for r in results:
+        # QA B-6 (2026-12-25): title/tags are user data — wrap as Text so
+        # rich never interprets ``[...]`` in them as markup (the cells
+        # used to lose bracketed segments silently).
         table.add_row(
             f"{r.score:.3f}",
-            r.memory.auto_title(),
-            ", ".join(r.memory.tags[:5]),
+            Text(r.memory.auto_title()),
+            Text(", ".join(r.memory.tags[:5])),
             r.memory.status,
         )
     console.print(table)
@@ -744,8 +810,11 @@ def _print_recall_memories(memories: list[Memory]) -> None:
         console.print("[yellow]No memories found.[/yellow]")
         return
     for m in memories:
-        console.print(f"[cyan]{m.auto_title()}[/cyan]  ({m.id[:8]}…)")
-        console.print(f"  tags: {', '.join(m.tags)}")
+        # QA B-6 (2026-12-25): escape the user-typed title (styled template
+        # keeps its markup) and print tags with markup disabled — bracketed
+        # segments used to vanish from the display.
+        console.print(f"[cyan]{escape(m.auto_title())}[/cyan]  ({m.id[:8]}…)")
+        console.print(f"  tags: {', '.join(m.tags)}", markup=False)
         console.print()
 
 
@@ -940,7 +1009,14 @@ def tags_validate(
     table.add_column("Tags", style="dim")
     table.add_column("Missing", style="red")
     for f in findings:
-        table.add_row(f["id"][:8] + "…", f["snippet"], f["tags"], ", ".join(f["missing"]))
+        # QA B-6: snippet/tags come from user rows (import can carry
+        # arbitrary tags) — render as Text, not markup.
+        table.add_row(
+            f["id"][:8] + "…",
+            Text(f["snippet"]),
+            Text(f["tags"]),
+            ", ".join(f["missing"]),
+        )
     console.print(table)
     console.print("[yellow]Heal with: vesma tags audit --apply[/yellow]")
     raise typer.Exit(1)
@@ -1335,7 +1411,14 @@ def tags_audit(
     table.add_column("Tags", style="dim")
     table.add_column("Missing", style="red")
     for f in shown:
-        table.add_row(f["id"][:8] + "…", f["snippet"], f["tags"], ", ".join(f["missing"]))
+        # QA B-6: snippet/tags come from user rows (import can carry
+        # arbitrary tags) — render as Text, not markup.
+        table.add_row(
+            f["id"][:8] + "…",
+            Text(f["snippet"]),
+            Text(f["tags"]),
+            ", ".join(f["missing"]),
+        )
     console.print(table)
     if len(findings) > len(shown):
         console.print(f"[dim]…and {len(findings) - len(shown)} more (raise --limit)[/dim]")
@@ -1400,7 +1483,8 @@ def delete_memory(
 
     if not yes:
         console.print(f"[yellow]Deleting memory[/yellow] {memory_id}")
-        console.print(f"  title/content: {snippet}")
+        # QA B-6: the preview snippet is user content — escape it.
+        console.print(f"  title/content: {escape(snippet)}")
         console.print(f"  workflow_status: {preview.workflow_status or '(unset)'}")
         console.print(f"  project: {preview.project or '—'}  agent: {preview.agent or '—'}")
         console.print("[dim]No undelete exists in Stage 1 — the row stays tombstoned.[/dim]")
@@ -1429,7 +1513,9 @@ def delete_memory(
     if result["idempotent"]:
         console.print(f"[yellow]=[/yellow] Memory {memory_id} is already tombstoned (no-op)")
         return
-    table = Table(title=f"Deleted — {memory_id}", show_header=False)
+    # QA B-16: min_width keeps the UUID in the panel title un-torn (see reown).
+    title = f"Deleted — {memory_id}"
+    table = Table(title=title, show_header=False, min_width=len(title) + 4)
     table.add_column("Field", style="cyan")
     table.add_column("Value", style="white")
     table.add_row("from_status", str(result["from_status"]))
@@ -1487,13 +1573,19 @@ def reown(
             f"agent:{result['new_owner']} (no-op, nothing written)"
         )
         return
-    table = Table(title=f"Reowned — {memory_id}", show_header=False)
+    # QA B-16 (2026-12-25): the panel title carries a UUID; the table's
+    # auto-computed width (from its narrow columns) used to fold the title
+    # mid-hex. min_width keeps the whole title on one line whenever the
+    # terminal allows it (wrap only at word boundaries when narrower).
+    title = f"Reowned — {memory_id}"
+    table = Table(title=title, show_header=False, min_width=len(title) + 4)
     table.add_column("Field", style="cyan")
     table.add_column("Value", style="white")
     old = f"agent:{result['old_owner']}" if result["old_owner"] else "(unowned)"
     table.add_row("old_owner", old)
     table.add_row("new_owner", f"agent:{result['new_owner']}")
-    table.add_row("reason", result["reason"])
+    # QA B-6: --reason is free-form user text — render as Text.
+    table.add_row("reason", Text(result["reason"]))
     console.print(table)
 
 
@@ -1540,11 +1632,14 @@ def workflow_get(
         console.print(f"[red]✗[/red] Memory {memory_id!r} not found")
         raise typer.Exit(1)
 
-    table = Table(title=f"Workflow — {memory_id}", show_header=False)
+    # QA B-16: min_width keeps the UUID in the panel title un-torn (see reown).
+    title = f"Workflow — {memory_id}"
+    table = Table(title=title, show_header=False, min_width=len(title) + 4)
     table.add_column("Field", style="cyan")
     table.add_column("Value", style="white")
     table.add_row("workflow_status", result["workflow_status"])
-    table.add_row("locked_by", str(result["locked_by"]))
+    # QA B-6: locked_by is a free-form actor id (user-typed) — render as Text.
+    table.add_row("locked_by", Text(str(result["locked_by"])))
     table.add_row("locked_at", str(result["locked_at"]))
     console.print(table)
 
@@ -1588,13 +1683,16 @@ def workflow_set(
         console.print(f"[red]✗[/red] {exc}")
         raise typer.Exit(1) from None
 
-    table = Table(title=f"Workflow transition — {memory_id}", show_header=False)
+    # QA B-16: min_width keeps the UUID in the panel title un-torn (see reown).
+    title = f"Workflow transition — {memory_id}"
+    table = Table(title=title, show_header=False, min_width=len(title) + 4)
     table.add_column("Field", style="cyan")
     table.add_column("Value", style="white")
     table.add_row("from_status", str(result["from_status"]))
     table.add_row("to_status", result["to_status"])
-    table.add_row("actor", result["actor"])
-    table.add_row("locked_by", str(result["locked_by"]))
+    # QA B-6: actor/locked_by are free-form actor ids — render as Text.
+    table.add_row("actor", Text(result["actor"]))
+    table.add_row("locked_by", Text(str(result["locked_by"])))
     table.add_row("force_used", str(result["force_used"]))
     table.add_row("stale_lock_released", str(result["stale_lock_released"]))
     table.add_row("idempotent", str(result["idempotent"]))
@@ -1624,7 +1722,9 @@ def workflow_history(
         console.print(f"[yellow]No workflow transitions recorded for {memory_id!r}.[/yellow]")
         return
 
-    table = Table(title=f"Workflow history — {memory_id}")
+    # QA B-16: min_width keeps the UUID in the panel title un-torn (see reown).
+    title = f"Workflow history — {memory_id}"
+    table = Table(title=title, min_width=len(title) + 4)
     table.add_column("Time (UTC)", style="cyan")
     table.add_column("From", style="white")
     table.add_column("To", style="green")
@@ -1632,13 +1732,14 @@ def workflow_history(
     table.add_column("Force", style="yellow")
     table.add_column("Reason", style="white")
     for row in rows:
+        # QA B-6: actor/reason are free-form user text — render as Text.
         table.add_row(
             row.get("created_at", ""),
             str(row.get("from_status")),
             str(row.get("to_status")),
-            str(row.get("actor")),
+            Text(str(row.get("actor"))),
             "yes" if row.get("force_used") else "",
-            str(row.get("reason") or ""),
+            Text(str(row.get("reason") or "")),
         )
     console.print(table)
 
@@ -1822,13 +1923,23 @@ def reindex_cmd(
 
     Re-embeds every published memory and upserts into the vector store.
     Use after enabling embeddings or switching embedding models.
+
+    A failed row prints ``[failed] <id>: <error>`` (QA sweep 2026-12-25,
+    B-4) and the command exits 1 when any row failed — the previous green
+    exit-0 on partial failure hid broken re-indexing from scripts.
     """
     mgr = get_manager(config)
     result = mgr.rebuild_vector_index(batch_size=batch_size)
     console.print(f"  [cyan]total: {result['total']}[/cyan]")
     console.print(f"  [green]indexed: {result['indexed']}[/green]")
     console.print(f"  [red]failed: {result['failed']}[/red]")
+    for failure in result.get("failures", []):
+        # markup=False: the reason text is data (bracket-eating class,
+        # map a75f6b10) and the [failed] marker itself is literal text.
+        console.print(f"  [failed] {failure['id']}: {failure['error']}", markup=False)
     mgr.close()
+    if result["failed"] > 0:
+        raise typer.Exit(1)
 
 
 # ── search v2 maintenance (issue #313) ──────────────────────────────────────
@@ -2036,7 +2147,9 @@ def filter_cmd(
         print_snapshot_entry(console, "dedup", stats_data["dedup"])
     if "tokens" in stats_data:
         print_snapshot_entry(console, "tokens", stats_data["tokens"])
-    console.print(f"  clean_content:\n{result['clean_content']}")
+    # QA B-6: clean_content derives from user content — disable markup for
+    # the whole line (plain template, nothing styled to preserve).
+    console.print(f"  clean_content:\n{result['clean_content']}", markup=False)
 
 
 # ── serve ──────────────────────────────────────────────────────────────────────

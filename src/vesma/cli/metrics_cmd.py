@@ -35,7 +35,9 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from vesma.cli._manager import get_manager
 from vesma.metrics.baseline import (
@@ -338,8 +340,13 @@ def metrics_session_type(
         table.add_column("session_type")
         table.add_column("updated (UTC)")
         for row in rows:
+            # QA B-6 (2026-12-25): the session string is user-typed at label
+            # time — render as Text so brackets never eat cells. session_type
+            # is enum-constrained, stays raw.
             table.add_row(
-                row[0], row[1], datetime.fromtimestamp(row[2], tz=UTC).isoformat(timespec="seconds")
+                Text(str(row[0])),
+                row[1],
+                datetime.fromtimestamp(row[2], tz=UTC).isoformat(timespec="seconds"),
             )
         console.print(table)
         return
@@ -378,7 +385,8 @@ def metrics_session_type(
         if session_type != SESSION_TYPE_DEFAULT
         else f"{SESSION_TYPE_DEFAULT} (label cleared)"
     )
-    console.print(f"[green]✓[/green] {session} → {shown}")
+    # QA B-6: session is user-typed — escape the echo (shown is enum-constrained).
+    console.print(f"[green]✓[/green] {escape(session)} → {shown}")
 
 
 def _read_labels(sidecar: Path) -> list[tuple[str, str, float]]:

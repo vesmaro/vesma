@@ -10,7 +10,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vesma"
-version = "6.24.1"
+version = "6.24.2"
 description = "Vesma — standalone memory & knowledge server for AI agents (Vesmaro Project)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,7 +29,13 @@ dependencies = [
     # onnxruntime directly — chromadb is gone from the runtime. These three
     # were transitive via chromadb before and are now direct deps.
     "onnxruntime>=1.20",
-    "tokenizers>=0.21",
+    # Cap below the 1.0 line: tokenizers 1.0.0 (2026-12-15) removed
+    # Tokenizer.enable_truncation/enable_padding, which NanoProvider calls
+    # unconditionally at init — pip-resolved 1.0.x production venvs lost the
+    # embedding leg entirely (journal-storm crash loop, incident card
+    # 85832c2f; the locked 0.22.x line is unaffected). The 1.0-API adaptation
+    # is roadmap R16.1 — lift the cap there.
+    "tokenizers>=0.21,<1.0",
     "huggingface_hub>=0.30",
     # API
     "fastapi>=0.138.0",
@@ -379,6 +385,10 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "RUF"]
 # mask_text() (ADR-0056 baseline verdicts are RU words) — Cyrillic IS the
 # tested content, same rationale class as above.
 "tests/test_w5_audit_tool.py" = ["RUF001"]
+# tests/test_cli_error_honesty_sweep.py: pins the RU operator-facing tail
+# "⚠ КОНТЕНТ НЕ СОХРАНЁН …" (QA sweep 2026-12-25 UX-3) verbatim — Cyrillic
+# IS the pinned content, same rationale class as above.
+"tests/test_cli_error_honesty_sweep.py" = ["RUF001", "RUF002"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
