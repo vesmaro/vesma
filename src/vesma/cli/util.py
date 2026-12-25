@@ -38,7 +38,9 @@ from vesma.cli.integration import (
     DeployResult,
     DeployStatus,
     IntegrationManager,
+    PlaneState,
     VerifyResult,
+    agents_surface_report,
     carrier_report_version,
     carrier_shadow_signal,
     discover_carriers,
@@ -419,6 +421,41 @@ def _print_carrier_faces(home: Path | None) -> None:
             "private wins; generic copy shadows/masks — prune candidate "
             f"(`vesma integration prune --home {esc(str(served))}`)"
         )
+    # Plugin-agents surface probe (owner word 2026-12-24): the incident
+    # class where a harness drops the plugin's MCP server and silently
+    # loses the pack's plugin-carried subagents while skills stay visible.
+    # Machine-readable rows keyed per face; the plane GET reproduces the
+    # connector shim's probe logic (3s cap) — status code and latency
+    # only, the house token never leaves memory.
+    for report in agents_surface_report(served):
+        profiles = "ok" if report.unresolvable == 0 else f"{report.unresolvable}-unresolvable"
+        line = (
+            f"  face={report.face} agents={report.state.value} "
+            f"profiles={profiles} plane={report.plane.state.value}"
+        )
+        if report.plane.state in (PlaneState.ALIVE, PlaneState.UNREACHABLE):
+            line += f" code={report.plane.code} latency={report.plane.latency_ms}ms"
+        notes: list[str] = []
+        if report.flat_stamped:
+            names = ", ".join(esc(name) for name in report.flat_stamped[:5])
+            more = (
+                f" (+{len(report.flat_stamped) - 5} more)" if len(report.flat_stamped) > 5 else ""
+            )
+            notes.append(f"flat stamped: {names}{more}")
+        for profile in report.profiles:
+            for server in profile.missing_servers:
+                notes.append(
+                    f"{esc(profile.name)}: server '{esc(server)}' not in the plugin's mcp.json"
+                )
+            for tool in profile.bare_tools:
+                notes.append(f"{esc(profile.name)}: bare tool form '{esc(tool)}'")
+            if profile.parse_error:
+                notes.append(f"{esc(profile.name)}: frontmatter unreadable")
+        if notes:
+            line += " — " + "; ".join(notes)
+        if report.recipe:
+            line += ("; " if notes else " — ") + report.recipe
+        console.print(line)
 
 
 @integration_app.command(name="detect")
@@ -438,6 +475,13 @@ def detect_cmd(
     (including «registry says installed, directory gone»), and the
     private-vs-generic collision rows. That is the diagnostics surface
     the §3.C shadow refusal points at.
+
+    Since the plugin-agents probe (owner word 2026-12-24) every face also
+    gets a machine-readable ``face=<face> agents=<state> profiles=<verdict>
+    plane=<verdict>`` row — the agents-surface state (bundled / fallback /
+    missing / duplicate / absent), how many payload agent profiles resolve
+    against the plugin's own mcp.json, and whether the injector plane
+    answers (read-only GET, connector-shim logic, 3s cap).
     """
     cfg = load_targets(home=home)
     detected = cfg.detected()

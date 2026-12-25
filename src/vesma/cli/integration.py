@@ -53,13 +53,17 @@ import logging
 import os
 import re
 import shutil
+import time
 import tomllib
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlparse
 
 import yaml
 
@@ -404,6 +408,10 @@ ZCODE_CARRIER_AGENTS_NOTE = (
 #: to the prefixed form when a zcode plugin carrier serves MCP, and keeps
 #: the bare form for manual-config deployments.
 BARE_TOOL_PREFIX = "mcp__vesma__"
+#: The server name the bare prefix itself carries (``mcp__vesma__`` →
+#: server ``vesma``) — what a bare tool references INSTEAD of a
+#: plugin-form composite, so the report names the server, never the tool.
+BARE_TOOL_SERVER = "vesma"
 PLUGIN_TOOL_PREFIX = "mcp__plugin_vesma_vesma__"
 
 
@@ -1663,6 +1671,592 @@ def flat_agent_surfaces(home: Path, cfg: TargetsConfig | None = None) -> list[tu
         seen.add(dest)
         surfaces.append((target.name, dest))
     return surfaces
+
+
+# ── Plugin agents surface probe (doctor/detect; owner word 2026-12-24) ────────
+
+#: The incident this probe exists for (owner word 2026-12-24): the harness
+#: failed to attach the plugin's MCP server and silently DROPPED the pack's
+#: plugin-carried subagents (their ``tools:`` lists reference only
+#: ``mcp__plugin_<plugin>_<server>__*`` names), while the skills stayed
+#: visible — the failure class was invisible to every doctor check until a
+#: session actually tried to spawn an agent. Five row classes close it:
+#: static binding (carrier + payload + manifest ``agents`` declaration),
+#: profile resolvability (agent tool servers vs the plugin's OWN
+#: ``mcp.json``), the dynamic injector plane (read-only GET, connector-shim
+#: probe logic REPRODUCED — foreign scripts are never executed), the
+#: flat-fallback state (payload-conditional pin, 6.24.0), and the honest
+#: heal boundary (only the FILE leg is ours to heal; a down plane is a
+#: service/session matter, never a config edit).
+
+#: How long one injector-plane GET may take (the connector shim's own
+#: ``--max-time 3`` contract; the probe reproduces the logic, not the
+#: script). A slower answer reads as unreachable.
+AGENT_PLANE_PROBE_TIMEOUT_S = 3.0
+
+#: The house token file the connector shim falls back to when the harness
+#: userConfig token is empty (the shim ships this exact path; the rotating
+#: token lives there, mounted per-machine). VALUE NEVER LOGGED — the probe
+#: reads it into memory only to build one Authorization header.
+HOUSE_TOKEN_SECRET_PATH = Path("/var/home/abyss/.secrets/vesma_proxy_listener_zcode.secret")
+
+#: Environment override for the house token path (machine topology is
+#: configuration, not a hardcoded path list — same discipline as
+#: :data:`CARRIER_EXTRA_HOMES_ENV`).
+HOUSE_TOKEN_SECRET_ENV = "VESMA_HOUSE_TOKEN_SECRET"  # nosec B105 - environment variable NAME, not a credential
+
+#: A token file larger than this is not a token file — skip rather than
+#: read garbage into memory (the same cheap-bound discipline as
+#: :data:`REGISTRY_MAX_BYTES`).
+HOUSE_TOKEN_MAX_BYTES = 4096
+
+#: Hosts the token may travel to. Mirrors the connector shim's C2 loopback
+#: guard verbatim: a non-loopback probe URL never receives the token.
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+#: Server-namespace lead of a plugin-carried MCP tool name
+#: (``mcp__plugin_<plugin>_<server>__<tool>``) — the composite before the
+#: double underscore is ``<plugin>_<server>``.
+PLUGIN_TOOL_NAMESPACE = "mcp__plugin_"
+
+#: YAML frontmatter splitter for payload agent files (``---`` fenced body).
+AGENT_FRONTMATTER_RE = re.compile(
+    r"\A---\s*\r?\n(?P<body>.*?)\r?\n?---\s*(?:\r?\n|\Z)",
+    re.DOTALL,
+)
+
+
+class AgentsSurfaceState(StrEnum):
+    """Per-face verdict on the agents surface (detect ``agents=`` token).
+
+    ``bundled`` — a live carrier provably ships ``agents/*.md`` and no
+    stamped flat copies sit beside it (the carrier-first target state).
+    ``duplicate`` — the bundle AND stamped flat copies (the prune class).
+    ``fallback`` — no bundle proof, but the flat layer is deployed (the
+    legitimate pre-fix state). ``missing`` — no bundle AND no flat layer:
+    the REQUIRED fallback is absent (the FAIL class — this machine has no
+    working agents channel at all). ``absent`` — nothing to probe on this
+    face (no carrier, no flat directory, or a non-owning face without a
+    bundle) — neutral SKIP, never a defect by itself.
+    """
+
+    BUNDLED = "bundled"
+    FALLBACK = "fallback"
+    MISSING = "missing"
+    DUPLICATE = "duplicate"
+    ABSENT = "absent"
+
+
+class PlaneState(StrEnum):
+    """Injector-plane verdict (detect ``plane=`` token)."""
+
+    ALIVE = "alive"
+    UNREACHABLE = "unreachable"
+    NOT_PROBED = "not-probed"
+
+
+@dataclass(frozen=True)
+class PlaneProbe:
+    """One plane-probe outcome: verdict + the status code + latency.
+
+    Only the code and the latency ever reach a report — the token value
+    is consumed building the header and never stored.
+    """
+
+    state: PlaneState
+    #: HTTP status, 0 when the request never got an answer (timeout,
+    #: connection refused, DNS).
+    code: int = 0
+    latency_ms: int = 0
+
+
+@dataclass(frozen=True)
+class AgentProfile:
+    """One payload agent's frontmatter, with its server-resolution verdict.
+
+    ``missing_servers`` names the server tokens the agent's plugin-form
+    tools reference but the plugin's own ``mcp.json`` does not declare —
+    today this class is invisible until a harness session refuses the
+    spawn. ``bare_tools`` lists ``mcp__vesma__``-form names: valid only
+    under a manual config registration, refused under a plugin deployment
+    (the deploy leg rewrites them — a payload that still carries the bare
+    form is a hub packaging bug). ``parse_error`` is non-empty when the
+    frontmatter could not be read at all.
+    """
+
+    name: str
+    tools: tuple[str, ...] = ()
+    missing_servers: tuple[str, ...] = ()
+    bare_tools: tuple[str, ...] = ()
+    parse_error: str = ""
+
+    @property
+    def resolvable(self) -> bool:
+        return not (self.missing_servers or self.bare_tools or self.parse_error)
+
+
+@dataclass(frozen=True)
+class AgentsFaceReport:
+    """One face's agents-surface report row (the probe's atomic output)."""
+
+    #: Detector face the row is keyed on (``zcode-cache``, ``vscode`` …).
+    face: str
+    #: The home the FLAT surface was expanded under (the served ``--home``).
+    home: Path
+    state: AgentsSurfaceState
+    #: The freshest carrier sighting for this face, when any.
+    carrier: PluginCarrier | None
+    #: Whether the manifest declares an ``agents`` payload (static binding;
+    #: the BUNDLE PROOF stays the layout fact — a missing declaration with
+    #: a present payload is a hub packaging nit, not a verdict flip).
+    declares_agents: bool
+    profiles: tuple[AgentProfile, ...]
+    #: The flat fallback directory probed for this face (owning faces only).
+    flat_dir: Path | None
+    #: Stamped ``vesma-*`` entries found on the flat surface.
+    flat_stamped: tuple[str, ...]
+    plane: PlaneProbe = PlaneProbe(state=PlaneState.NOT_PROBED)
+    #: The file-leg repair recipe for the row's state (empty when neutral).
+    recipe: str = ""
+
+    @property
+    def unresolvable(self) -> int:
+        """Profiles whose tool servers the plugin cannot resolve."""
+        return sum(1 for profile in self.profiles if not profile.resolvable)
+
+
+def carrier_manifest_path(carrier: PluginCarrier) -> Path | None:
+    """Locate the carrier's own ``plugin.json`` (payload first, then root).
+
+    The versioned zcode-cache layout keeps the manifest in the WINNING
+    version dir (:func:`_select_version_child_carrier` pins ``payload``),
+    the flat layouts keep it in the carrier root — probing the payload
+    root covers both (:func:`carrier_skills_payload_dir`). ``None`` for a
+    hollow-presence carrier.
+    """
+    located = _manifest_in_dir(carrier_skills_payload_dir(carrier))
+    return located[0] if located is not None else None
+
+
+def _carrier_json_field(carrier: PluginCarrier, filename: str) -> dict[str, Any]:
+    """Parse a JSON file beside the carrier manifest, fail-soft.
+
+    Bounded by :data:`REGISTRY_MAX_BYTES` (same third-party-JSON posture
+    as the registry probe): unreadable, oversized or non-mapping content
+    yields an empty dict, never an exception.
+    """
+    manifest = carrier_manifest_path(carrier)
+    if manifest is None:
+        return {}
+    path = manifest.parent / filename
+    try:
+        if path.stat().st_size > REGISTRY_MAX_BYTES:
+            return {}
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def carrier_declares_agents(carrier: PluginCarrier) -> bool:
+    """Whether the plugin manifest declares an ``agents`` payload dir.
+
+    The static-binding row (probe class 1): the hub payload fix declares
+    ``"agents": "./agents"`` in ``plugin.json``. A missing declaration is
+    reported, never verdict-flipping — the bundle proof is the directory
+    layout, not the claim (the same honesty rule as
+    :func:`carrier_bundles_agents`).
+    """
+    manifest = carrier_manifest_path(carrier)
+    if manifest is None:
+        return False
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(payload, dict) and "agents" in payload
+
+
+def carrier_mcp_server_names(carrier: PluginCarrier) -> tuple[str, ...]:
+    """MCP server names the plugin ITSELF declares (sorted, deduplicated).
+
+    ``mcp.json`` (``mcpServers`` keys) is the primary source; the
+    manifest's own ``mcpServers`` map is the fallback — a profile whose
+    plugin-form tools reference anything outside this set is the
+    unresolvable-profile class (probe class 2).
+    """
+    servers: set[str] = set()
+    mcp_json = _carrier_json_field(carrier, "mcp.json")
+    block = mcp_json.get("mcpServers")
+    if isinstance(block, dict):
+        servers.update(key for key in block if isinstance(key, str))
+    manifest = carrier_manifest_path(carrier)
+    if manifest is not None:
+        try:
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = {}
+        if isinstance(payload, dict) and isinstance(payload.get("mcpServers"), dict):
+            servers.update(key for key in payload["mcpServers"] if isinstance(key, str))
+    return tuple(sorted(servers))
+
+
+def carrier_connector_shim(carrier: PluginCarrier) -> Path | None:
+    """The connector shim inside the payload (``mcp/*.sh``), when any.
+
+    Presence gate for the dynamic plane probe (probe class 3): the probe
+    REPRODUCES the shim's GET logic — the script itself is never executed
+    (running foreign executables is not a read-only doctor's business).
+    """
+    mcp_dir = carrier_skills_payload_dir(carrier) / "mcp"
+    try:
+        for child in sorted(mcp_dir.iterdir()):
+            if child.is_file() and child.suffix == ".sh":
+                return child
+    except OSError:
+        return None
+    return None
+
+
+def carrier_default_mcp_url(carrier: PluginCarrier) -> str | None:
+    """The default MCP endpoint the plugin manifest ships (``userConfig``).
+
+    ``plugin.json`` → ``userConfig.vesmaUrl.default`` (the connector's
+    ``VESMA_URL`` fallback chain starts here). ``None`` when the manifest
+    carries no default — the plane is then not probed (no guesswork).
+    """
+    manifest = carrier_manifest_path(carrier)
+    if manifest is None:
+        return None
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    user_config = payload.get("userConfig")
+    if not isinstance(user_config, dict):
+        return None
+    entry = user_config.get("vesmaUrl")
+    if not isinstance(entry, dict):
+        return None
+    default = entry.get("default")
+    return default if isinstance(default, str) and default else None
+
+
+def _house_token_path() -> Path:
+    """The house token file for this machine (env override, then default)."""
+    override = os.environ.get(HOUSE_TOKEN_SECRET_ENV)
+    return Path(override) if override else HOUSE_TOKEN_SECRET_PATH
+
+
+def _read_house_token(path: Path) -> str | None:
+    """Read the house token into memory (never logged, never echoed).
+
+    ``None`` when the file is absent, unreadable or implausibly large —
+    the probe then runs unauthenticated (the connector's own fallback
+    order: the plane answers 401/403 either way, which still proves it
+    alive).
+    """
+    try:
+        if path.stat().st_size > HOUSE_TOKEN_MAX_BYTES:
+            return None
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
+def probe_injector_plane(
+    url: str,
+    *,
+    timeout: float = AGENT_PLANE_PROBE_TIMEOUT_S,
+    token_path: Path | None = None,
+) -> PlaneProbe:
+    """One read-only GET against the injector plane (connector-shim logic).
+
+    Reproduces the shim's ``probe()`` verbatim — a GET with an optional
+    Bearer header, a hard timeout, and the alive set ``{200, 401, 403}``:
+    an auth rejection still proves the plane is answering. The token is
+    attached ONLY to loopback URLs (the shim's C2 exfiltration guard).
+    Failures read ``code=0`` (timeout / refused) → ``unreachable`` — the
+    FAIL class where restarting the harness session will NOT help.
+    """
+    try:
+        parsed = urlparse(url)
+        hostname = (parsed.hostname or "").lower()
+    except ValueError:  # malformed authority (e.g. a bad IPv6 literal)
+        return PlaneProbe(state=PlaneState.NOT_PROBED)
+    if parsed.scheme not in {"http", "https"} or not hostname:
+        return PlaneProbe(state=PlaneState.NOT_PROBED)
+    # curl (the shim's probe) always sends ``Accept: */*`` — without it an
+    # MCP endpoint answers 406 Not Acceptable and every verdict would be a
+    # false «unreachable». Same headers, same verdicts.
+    headers: dict[str, str] = {"Accept": "*/*"}
+    if hostname in _LOOPBACK_HOSTS:
+        token = _read_house_token(token_path if token_path is not None else _house_token_path())
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310 - read-only probe GET, URL from the carrier manifest, loopback-gated token attach, 3s cap
+            code = int(response.status)
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+    except (urllib.error.URLError, OSError, ValueError):
+        latency = int((time.monotonic() - started) * 1000)
+        return PlaneProbe(state=PlaneState.UNREACHABLE, code=0, latency_ms=latency)
+    latency = int((time.monotonic() - started) * 1000)
+    state = PlaneState.ALIVE if code in (200, 401, 403) else PlaneState.UNREACHABLE
+    return PlaneProbe(state=state, code=code, latency_ms=latency)
+
+
+def parse_agent_frontmatter(path: Path) -> tuple[dict[str, Any], str]:
+    """Parse a payload agent's YAML frontmatter, fail-soft.
+
+    Returns ``(metadata, "")`` on success and ``({}, reason)`` when the
+    file is unreadable, has no ``---`` fence, or the YAML body is not a
+    mapping — a corrupt agent file is a REPORT row, never a crash.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return {}, f"unreadable: {exc}"
+    match = AGENT_FRONTMATTER_RE.match(text)
+    if match is None:
+        return {}, "no YAML frontmatter"
+    try:
+        data = yaml.safe_load(match.group("body"))
+    except yaml.YAMLError as exc:
+        return {}, f"frontmatter parse failed: {exc}"
+    if not isinstance(data, dict):
+        return {}, "frontmatter is not a mapping"
+    return data, ""
+
+
+def _missing_server_token(tool: str, plugin_name: str, declared: frozenset[str]) -> str:
+    """The server token a plugin-form tool implies, when it is not declared.
+
+    ``mcp__plugin_<plugin>_<server>__<tool>`` resolves when ``<server>``
+    is one of the plugin's own ``mcpServers`` keys; the returned token is
+    what the profile references INSTEAD (named in the report row).
+    """
+    composite = tool[len(PLUGIN_TOOL_NAMESPACE) :].split("__", 1)[0]
+    for server in declared:
+        if composite == f"{plugin_name}_{server}":
+            return ""
+    prefix = f"{plugin_name}_"
+    tail = composite[len(prefix) :] if composite.startswith(prefix) else composite
+    return tail or composite
+
+
+def agent_profile(
+    path: Path, *, plugin_name: str, declared_servers: frozenset[str]
+) -> AgentProfile:
+    """Resolve one payload agent file against the plugin's own servers."""
+    data, error = parse_agent_frontmatter(path)
+    if error:
+        return AgentProfile(name=path.stem, parse_error=error)
+    name = data.get("name")
+    name = str(name) if isinstance(name, str) and name else path.stem
+    raw_tools = data.get("tools")
+    if isinstance(raw_tools, str):
+        tools: list[str] = [raw_tools]
+    elif isinstance(raw_tools, list):
+        tools = [str(tool) for tool in raw_tools if isinstance(tool, str)]
+    else:
+        tools = []
+    missing: list[str] = []
+    bare: list[str] = []
+    for tool in tools:
+        if tool.startswith(PLUGIN_TOOL_NAMESPACE):
+            token = _missing_server_token(tool, plugin_name, declared_servers)
+            if token and token not in missing:
+                missing.append(token)
+        elif tool.startswith(BARE_TOOL_PREFIX):
+            # Bare server spelling: unresolvable under a plugin deployment
+            # (the harness refuses the spawn; deploy rewrites these). The
+            # referenced server is the bare prefix itself — not the tail.
+            if BARE_TOOL_SERVER not in missing:
+                missing.append(BARE_TOOL_SERVER)
+            bare.append(tool)
+    return AgentProfile(
+        name=name,
+        tools=tuple(tools),
+        missing_servers=tuple(missing),
+        bare_tools=tuple(bare),
+    )
+
+
+def payload_agent_profiles(sighting: CarrierSighting) -> tuple[AgentProfile, ...]:
+    """Resolve EVERY payload agent of one sighting against its own plugin.
+
+    The plugin name and the declared server set come from the sighting's
+    own manifest/``mcp.json`` — a face whose manifest is unreadable has
+    no declared servers, so every plugin-form tool it ships reads as
+    unresolvable (the honest extreme of the class).
+    """
+    if not carrier_bundles_agents(sighting.carrier):
+        return ()
+    agents = carrier_agents_payload_dir(sighting.carrier)
+    manifest = carrier_manifest_path(sighting.carrier)
+    plugin_name = PLUGIN_CARRIER_DIR_NAME
+    if manifest is not None:
+        try:
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("name"), str):
+                plugin_name = payload["name"]
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    declared = frozenset(carrier_mcp_server_names(sighting.carrier))
+    try:
+        files = sorted(child for child in agents.iterdir() if child.is_file())
+    except OSError:
+        return ()
+    return tuple(
+        agent_profile(child, plugin_name=plugin_name, declared_servers=declared)
+        for child in files
+        if child.suffix.lower() == ".md"
+    )
+
+
+def _face_agents_flat_surfaces(face: str, home: Path) -> list[Path]:
+    """The flat fallback directories this face owns (table inversion).
+
+    :data:`COLLISION_AGENT_SURFACES` maps each flat agents surface to its
+    owning carrier faces — inverting it keeps this probe table-driven:
+    a new owning face joins the probe by editing that table, never this
+    function.
+    """
+    return [
+        _expand(rel, home) for rel, owners in COLLISION_AGENT_SURFACES.items() if face in owners
+    ]
+
+
+def _stamped_vesma_agent_names(surface: Path) -> tuple[str, ...]:
+    """Stamped ``vesma-*`` entry names on a flat agents surface.
+
+    The same ownership predicate as the collision scan (prefix + a valid
+    current-generation stamp somewhere inside; unstamped names are user
+    property) — so a reported fallback/duplicate state and the collision
+    rows can never disagree about what is ours.
+    """
+    try:
+        entries = sorted(surface.iterdir())
+    except OSError:
+        return ()
+    return tuple(
+        entry.name
+        for entry in entries
+        if entry.name.startswith(VESMA_SKILL_PREFIX)
+        and IntegrationManager._entry_is_stamped_vesma(entry)
+    )
+
+
+def agents_face_report(
+    face: str,
+    home: Path,
+    sightings: list[CarrierSighting] | None = None,
+    *,
+    probe_plane: bool = True,
+    fallback_targets: dict[Path, str] | None = None,
+) -> AgentsFaceReport:
+    """One face's agents-surface verdict (all five row classes at once).
+
+    State machine (owning faces — :data:`AGENTS_CARRIER_FACES`): a
+    bundling carrier wins the surface, stamped flat copies beside it are
+    the DUPLICATE class; without the bundle proof the flat layer is the
+    REQUIRED fallback (present → ``fallback``, absent → ``missing``,
+    the FAIL class). Non-owning faces carry no fallback contract — a
+    carrier without the agents payload reads ``absent`` (the hub payload
+    fix rides its own train), never ``missing``. The plane is probed only
+    when the carrier ships both a connector shim and a default URL.
+    """
+    if sightings is None:
+        sightings = discover_carriers(home)
+    face_hits = [s for s in sightings if s.face == face]
+    sighting = freshest_sighting(face_hits)
+    carrier = sighting.carrier if sighting is not None else None
+    owning = face in AGENTS_CARRIER_FACES
+    flat_dirs = _face_agents_flat_surfaces(face, home)
+    flat_dir = flat_dirs[0] if flat_dirs else None
+    flat_names = tuple(name for dir_ in flat_dirs for name in _stamped_vesma_agent_names(dir_))
+    flat_exists = any(dir_.is_dir() for dir_ in flat_dirs)
+    bundles = carrier is not None and carrier_bundles_agents(carrier)
+    probe = PlaneProbe(state=PlaneState.NOT_PROBED)
+    if probe_plane and carrier is not None:
+        url = carrier_default_mcp_url(carrier)
+        if url and carrier_connector_shim(carrier) is not None:
+            probe = probe_injector_plane(url)
+    if not owning:
+        state = AgentsSurfaceState.BUNDLED if bundles else AgentsSurfaceState.ABSENT
+    elif bundles:
+        state = AgentsSurfaceState.DUPLICATE if flat_names else AgentsSurfaceState.BUNDLED
+    elif flat_names:
+        state = AgentsSurfaceState.FALLBACK
+    elif flat_exists or sighting is not None:
+        # The harness is (or was) served here — the fallback is REQUIRED.
+        state = AgentsSurfaceState.MISSING
+    else:
+        state = AgentsSurfaceState.ABSENT
+    recipe = ""
+    if state is AgentsSurfaceState.MISSING:
+        target = (fallback_targets or {}).get(flat_dir) if flat_dir is not None else None
+        recipe = (
+            f"`vesma integration update --target {target}` redeploys the flat fallback"
+            if target
+            else "`vesma integration update` redeploys the flat fallback"
+        )
+    elif state is AgentsSurfaceState.DUPLICATE:
+        recipe = f"`vesma integration prune --home {home}` relocates the stamped copies"
+    return AgentsFaceReport(
+        face=face,
+        home=home,
+        state=state,
+        carrier=carrier,
+        declares_agents=carrier is not None and carrier_declares_agents(carrier),
+        profiles=payload_agent_profiles(sighting) if sighting is not None else (),
+        flat_dir=flat_dir,
+        flat_stamped=flat_names,
+        plane=probe,
+        recipe=recipe,
+    )
+
+
+def agents_surface_report(
+    home: Path | None = None, *, probe_plane: bool = True
+) -> list[AgentsFaceReport]:
+    """The per-face agents-surface probe for one home (doctor + detect).
+
+    One row per face that has a sighting, plus the owning faces
+    (:data:`AGENTS_CARRIER_FACES`) even without one — a vanished carrier
+    on the owning face is exactly the incident class. Deterministic
+    order (:data:`CARRIER_DETECTORS` order). Read-only; the only network
+    touch is the bounded plane GET (off with ``probe_plane=False``).
+    """
+    served = home if home is not None else Path.home()
+    sightings = discover_carriers(served)
+    fallback_targets: dict[Path, str] = {}
+    try:
+        for target_name, dest in flat_agent_surfaces(served):
+            fallback_targets.setdefault(dest, target_name)
+    except Exception:  # registry trouble must not kill the probe
+        logger.debug("agents surface probe: flat table unavailable", exc_info=True)
+    reports: list[AgentsFaceReport] = []
+    for face, _detector in CARRIER_DETECTORS:
+        face_hits = [s for s in sightings if s.face == face]
+        if face_hits or face in AGENTS_CARRIER_FACES:
+            reports.append(
+                agents_face_report(
+                    face,
+                    served,
+                    sightings=sightings,
+                    probe_plane=probe_plane,
+                    fallback_targets=fallback_targets,
+                )
+            )
+    return reports
 
 
 # ── Pack-root resolution ─────────────────────────────────────────────────────
