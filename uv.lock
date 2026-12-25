@@ -5143,7 +5143,7 @@ wheels = [
 
 [[package]]
 name = "vesma"
-version = "6.24.1"
+version = "6.24.2"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
