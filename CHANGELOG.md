@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **rich markup no longer silently eats `[bracketed]` segments in user data across the CLI (QA sweep 2026-12-25, B-6 + B-16)**: rich parsed user-typed fields as markup, so a title like `[QA-bracket] names=[vesma-recall,vesma-search] test` rendered as `names= test` — the bracketed segment vanished from the display (no error, exit 0; store rows stayed intact, a pure display-loss class). User-data renders are now markup-proof on every fixed surface: the add receipt (`✓ Saved: <title>`), the search table (Title/Tags cells), recall output (title + tags), the tags-audit tables, the delete preview, workflow/reown tables (actor/reason cells), the filter `clean_content` line, and the agent-token/metrics receipts (`escape()` where the template carries styling, `Text(...)` cells or `markup=False` where it does not; charset-constrained slugs, machine ids, statuses and error-path texts deliberately untouched — the latter belong to the error-honesty wave). Additionally (B-16) the `workflow get/set/history`, `reown` and `delete` panel titles no longer fold the memory UUID mid-hex: the tables carry a `min_width` sized to the title, so the wrap can only happen at word boundaries.
+
 ## [6.24.1] — 2026-12-25
 
 ### Fixed

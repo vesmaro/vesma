@@ -27,6 +27,7 @@ from typing import Annotated, Any
 import typer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from vesma.agent_tokens import (
@@ -129,7 +130,10 @@ def token_issue(
     finally:
         store.close()
     console.print("[green]✓[/green] Agent token issued:")
-    console.print(f"  agent    : [bold]{claims.sub}[/bold]")
+    # QA B-6 (2026-12-25): agent slugs are length-checked only — a bracketed
+    # name used to lose segments to rich markup in the receipt. Escape the
+    # user echo (jti/aud/scope stay raw: machine-minted / enum charset).
+    console.print(f"  agent    : [bold]{escape(claims.sub)}[/bold]")
     console.print(f"  node/aud : [bold]{claims.aud}[/bold]")
     console.print(f"  scope    : [bold]{', '.join(claims.scope)}[/bold]")
     console.print(f"  expires  : [bold]{_fmt_ts(claims.exp)}[/bold]")
@@ -180,7 +184,7 @@ def token_rotate(
         raise typer.Exit(1) from None
     finally:
         store.close()
-    console.print(f"[green]✓[/green] Rotated agent [bold]{agent}[/bold]:")
+    console.print(f"[green]✓[/green] Rotated agent [bold]{escape(agent)}[/bold]:")
     console.print(f"  old tokens graced : {graced} (valid until grace window ends)")
     console.print(f"  new expires       : [bold]{_fmt_ts(claims.exp)}[/bold]")
     console.print(f"  new jti           : [dim]{claims.jti}[/dim]")
@@ -227,7 +231,9 @@ def token_revoke(
                 raise typer.Exit(1)
         else:
             count = store.revoke_agent(agent or "", now=now)
-            console.print(f"[green]✓[/green] Revoked {count} live token(s) of agent {agent}.")
+            console.print(
+                f"[green]✓[/green] Revoked {count} live token(s) of agent {escape(agent or '')}."
+            )
     finally:
         store.close()
 
