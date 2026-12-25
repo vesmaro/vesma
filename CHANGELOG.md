@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **tests: the meta-poller stop-kill pin no longer flakes on a mid-write state read (CI flake 2026-12-25)** (`tests/test_meta_poller.py`) — the CI run of `TestTickLoop::test_stop_grace_cancel_kills_inflight_child` on the 6.24.1 release commit died with `json.decoder.JSONDecodeError: Expecting value: line 1 column 1`: the mesh script double wrote its JSON state with a plain `open(path, "w")` (truncate-then-write), and the pin polls that file every 0.05s while the child is alive — a read landing in the truncate window saw an empty file and crashed the poll loop (the sibling noise `RuntimeError('Event loop is closed')` in the same run is the loop closing while the killed child's watcher/transport callbacks are still in flight — noise, not the failure). The pinned invariant itself («stop with an expired grace KILLS the in-flight mesh child, not merely cancels the `await`») is untouched. Fixes, all fixture/test-side: the double now writes the state file ATOMICALLY (tmp + `os.replace`, distinct `.child.tmp`/`.parent.tmp` scratch names per writer side) at all four write sites and in `MeshDouble._flush`; `MeshDouble.reload()` gained a bounded retry (~100ms ceiling, 20 × 5ms) that re-raises honestly on a torn read instead of masking it; the pid-appearance budget grew 5s → 15s (spawn budget only — the asserted invariant `elapsed < META_POLL_PAGE_TIMEOUT_S` unchanged); and the reap-success path settles 0.1s on the LIVE loop before returning so the killed child's callbacks land before `asyncio.run` closes the loop (removes the noise). Same-principle stabilization of the file's second fixed-sleep test: `test_run_loop_survives_tick_exception_and_stops` now waits for the raising tick on observable `ticks` state (5s bounded) instead of assuming a fixed 0.4s scheduling budget. Verified: target file 20 consecutive green runs (`taskset -c 2,3`, `-p no:cacheprovider`).
+
 ## [6.24.1] — 2026-12-25
 
 ### Fixed
