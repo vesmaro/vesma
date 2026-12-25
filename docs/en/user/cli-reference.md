@@ -28,16 +28,21 @@ vesma [GLOBAL-OPTIONS] SUBCOMMAND [SUBCOMMAND-OPTIONS] [ARGS]
 | [`tags validate`](#tags-validate) | Validate the tag contract across the live store; exit 1 on violations |
 | [`tags audit`](#tags-audit) | Scan for tag-contract non-conformance; `--apply` heals additively |
 | [`workflow`](#workflow) | Memory workflow lifecycle: `get` / `set` / `history` |
+| [`delete`](#delete) | Soft-delete a memory (tombstone; no undelete in Stage 1) |
+| [`reown`](#reown) | Operator-only ownership reassignment (`--agent` + mandatory `--reason`, audit log) |
 | [`stats`](#stats) | Show health counters |
 | [`fts`](#fts) | FTS5 index management (`rebuild`) |
 | [`processor`](#processor) | Background pipeline control: `status` / `run` / `start` / `stop` |
 | [`reindex`](#reindex) | Re-embed all published memories into the vector index |
 | [`filter`](#filter) | Run the Context Filter on a memory |
+| [`backfill-embedding-ids`](#backfill-embedding-ids) | Stamp `memories.embedding_id` from the vector store (search v2); dry run by default |
+| [`edge-stats`](#edge-stats) | edge_stats feedback-table maintenance: `stats` / `purge` |
 | [`serve`](#serve) | Start the HTTP API server (FastAPI / Uvicorn) |
 | [`mcp-server`](#mcp-server) | Start the MCP stdio server for VS Code Copilot |
 | [`mcp-bridge`](#mcp-bridge) | Run the stdio<->HTTP MCP bridge (the plugin connector front) |
 | [`migrate from-ai-brain`](#migrate-from-ai-brain) | One-shot import from a legacy `ai-brain` install |
 | [`auth`](#auth) | API bearer tokens (`auth token`) and TOTP 2FA (`auth totp`) |
+| [`agent-token`](#agent-token) | W3 AgentGateway tokens: `issue` / `rotate` / `revoke` / `list` |
 | [`integration`](#integration) | Deploy / verify the integration layer (`setup` / `update` / `verify` / `detect` / `uninstall`; full guide: [integration-guide.md](integration-guide.md)) |
 | [`completion`](#completion) | Install shell completion (bash / zsh / fish) |
 | [`doctor`](#doctor) | Diagnose the installation (`fix` / `paths` / `service` / `heal` subcommands; checks: config, database, vault, …) |
@@ -46,13 +51,17 @@ vesma [GLOBAL-OPTIONS] SUBCOMMAND [SUBCOMMAND-OPTIONS] [ARGS]
 | [`system`](#system) | SYSTEM profile (FHS, root): `install` / `update` / `uninstall` — plus `doctor` and `config` (`set --file` is the only conffile write) |
 | [`config`](#config) | Inspect / validate the USER profile's config — read-only (`show` / `validate` / `paths`) |
 | [`self-update`](#self-update) | Application self-update family (`check` / `apply` / `timer` / `components`) — the canonical name of the former top-level `update` |
-| [`export`](export-import.md) | Export memories to a JSON / SQLite backup (dedicated page) |
-| [`import`](export-import.md) | Import memories from an export file (dedicated page) |
+| [`export`](#export) | Export memories to a JSON / SQLite backup (details: [export-import.md](export-import.md)) |
+| [`import`](#import) | Import memories from an export file (details: [export-import.md](export-import.md)) |
 | [`logs`](#logs) | View pipeline traces (`--task`, `--project`, `--follow`); `logs NAME` answers the old component habit with a redirect to `service logs` |
 | [`integration memory`](#integration-memory) | Memory-attachment status per harness — the canonical home of the former `memory status` |
-| [`sync`](sync.md) | Federation batch sync export / import (dedicated page) |
+| [`sync`](#sync) | Federation batch sync export / import (details: [sync.md](sync.md)) |
 | [`meta-poll`](#meta-poll) | Federation metadata poll: run one poller pass manually (S2 phase 2) |
+| [`fetch`](#fetch) | S2 lazy fetch: pull full records from an origin peer (explicit, confirmed) |
 | [`scanner`](#scanner) | Background secrets scanner: `run` / `status` |
+| [`graph`](#graph) | Project-graph registration lifecycle: `register` / `repoint` / `delete` + graph service-user grants (`grant` / `revoke` / `grants list`) |
+| [`metrics`](#metrics) | Money metrics over the turn-usage plane: `baseline` / `session-type` |
+| [`ledger`](#ledger) | Session Context Ledger operator surface: `status` / `verify` / `purge` / `close` / `disable` / `enable` |
 | [`awareness`](#awareness) | Native awareness heartbeat: `get` / `set` (mode switch) / `stats` (gate metrics) |
 
 > The `tags` group also provides `tags normalize` and `tags rename` (bulk prefix rename with dry-run); `migrate tags` is a deprecated alias for `vesma tags rename --from gcw: --to vesma: --no-dry-run`. Renames of the project namespace do not touch the subtype prefix. `vesma:` is the canonical storage prefix (6.0 flip); the legacy `mnemos:` spelling is accepted as an input alias everywhere (see [tag-contract.md](tag-contract.md)).
@@ -406,6 +415,67 @@ vesma workflow history "$ID" --limit 20
 
 ---
 
+## `delete`
+
+Soft-delete a memory: the row becomes a tombstone and disappears from every read surface (search, list, recall, mesh export). Its embed is removed and `derived_from` children are quarantined as lineage-broken. One hash-chained entry lands in the deletion journal — tamper-evident, verified by `vesma doctor`. **There is no undelete in Stage 1** — hard purge is a later stage.
+
+```text
+vesma delete MEMORY_ID [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `MEMORY_ID` (positional) | — | Target memory id. Required. |
+| `--actor` | `owner-cli` | Operator identity recorded in the journal. |
+| `--reason` | `""` | Why the memory is being deleted (journal). |
+| `--yes` | `false` | Skip the typed confirmation (non-interactive scripts). |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+Interactively the CLI prints a preview (title/content, workflow status, project/agent) and asks you to **type the memory id** to confirm. A non-interactive stdin without `--yes` is refused. An already-tombstoned id is an idempotent no-op, not an error.
+
+Exit codes: `0` deleted (including the idempotent no-op) · `1` unknown id, confirmation mismatch/abort, or a manager refusal.
+
+### Example
+
+```bash
+vesma delete 550e8400-e29b-41d4-a716-446655440000 --reason "superseded by 814af2b0"
+vesma delete "$ID" --yes   # scripted deletion
+```
+
+---
+
+## `reown`
+
+Operator-only command (off the MCP plane): reassign a memory's ownership to another agent. Motivation — board cards created before 6.10.0 under a legacy identity (`agent:tech-lead`): a live token cannot mutate such rows (`vesma_workflow set` refuses even with force — ownership ≠ lock), so the operator reassigns the row instead of replacing the identity.
+
+```text
+vesma reown MEMORY_ID --agent SLUG --reason TEXT
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `MEMORY_ID` (positional) | — | Target memory id. |
+| `--agent` | — | New owner — a slug from the `agent:` namespace. Required. |
+| `--reason` | — | Why the row is reassigned. Required — lands in the audit log verbatim: never put secrets (tokens, keys) in it. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+Rules:
+
+- Only the `agent:` tag is rewritten (old removed, new minted); `project:` / `vesma:` / `specialist:` / `task:` and free-form tags pass through untouched.
+- Tombstoned rows and unknown ids refuse loudly (exit 1).
+- Off-plane admin path (W3, ADR-0050 §4): the on-plane namespace gates do not run here by design — the approved administrative loophole for legacy rows, not a bypass of plane gates.
+- Reowning to the current owner is a no-op (exit 0, nothing written). After a reown, `vesma_workflow set` works under the new owner.
+
+Exit codes: `0` reassigned or no-op · `1` refusal (unknown id, tombstoned row, validation error).
+
+### Example
+
+```bash
+vesma reown 550e8400-e29b-41d4-a716-446655440000 --agent harness-new --reason "legacy board hygiene, hand over to live team"
+```
+
+---
+
 ## `stats`
 
 Show Vesma health counters and key paths.
@@ -558,6 +628,66 @@ vesma filter 550e8400-e29b-41d4-a716-446655440000 --profile terminal
 
 ---
 
+## `backfill-embedding-ids`
+
+Stamp `memories.embedding_id` from the vector store (search v2, issue #313). Pre-v2 writes never set the column — the vector leg still RESOLVED by memory id and worked, so the column is diagnostics, not a lookup key. Idempotent; every write from search v2 on is stamped automatically.
+
+Dry run by default: run without `--apply` first, review the counts, then re-run.
+
+```text
+vesma backfill-embedding-ids [--apply]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--apply` | `false` | Write the stamps. Without it the command only reports the counts. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+Output: `vectors in store` / `missing embedding_id` / `stamped` / `already set (skipped)`. Exit code `0` in both modes (the dry run is a preview, not a failure).
+
+### Example
+
+```bash
+vesma backfill-embedding-ids             # dry run — counts only
+vesma backfill-embedding-ids --apply     # stamp
+```
+
+---
+
+## `edge-stats`
+
+Maintenance surface for the `edge_stats` feedback table (used/rejected capture, ADR-0030 A0). The former bare form (`vesma edge-stats`, which ran `stats`) now shows this help — spell the subcommand.
+
+### `edge-stats stats`
+
+Read-only report: rows per kind against the global cap, whether feedback capture is currently enabled, and the last-purge stamp. Pair with `purge` when the table approaches the cap. Exit code `0`.
+
+### `edge-stats purge`
+
+Drop the OLDEST rows past an explicit `--keep-last` retention — the one operator path that may shrink the append-only table. Runs as a single maintenance transaction and stamps the purge into the meta audit trail. There is NO automatic eviction: once the global cap is reached, capture stays dropped until an operator purges.
+
+```text
+vesma edge-stats purge --keep-last N [--apply]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--keep-last / -k` | — | Required. The NEWEST N rows survive, everything older is dropped. No default retention by design — an operator states it explicitly. |
+| `--apply` | `false` | Execute the purge. Default is a dry run reporting what would be dropped. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+Exit codes: `0` stats / dry run / purge · `1` missing `--keep-last` or a negative value.
+
+### Example
+
+```bash
+vesma edge-stats stats
+vesma edge-stats purge --keep-last 100000          # dry run
+vesma edge-stats purge --keep-last 100000 --apply  # executes
+```
+
+---
+
 ## `serve`
 
 Start the Vesma HTTP API server (FastAPI / Uvicorn).
@@ -680,6 +810,79 @@ Notes:
 - The per-peer watermark is persisted after every successfully imported page, so a restart (or crash) mid-peer resumes exactly after the last consumed row; the next request carries `--since <watermark>`. `has_more: true` pages chain immediately (up to 10 pages per peer per tick).
 - One peer's failure never stops the loop: it is logged at INFO, written to `federation_poll_state.last_error`, and the peer is retried on the next tick (the interval is the backoff).
 - With `runtime.uvicorn_workers > 1` every worker process runs its own poller — imports are idempotent (LWW), so this is redundant fetches, never corruption; `serve` prints a warning.
+
+---
+
+## `fetch`
+
+S2 lazy fetch, explicit: pull full records from an origin peer. The index mirror carries metadata only; this command resolves each `--id` to its origin peer (federation index), shows the plan, asks for an interactive `y/N` confirmation (or `--yes`), pulls the compact records through the mesh CLI, and imports them in-process through the same path WriteMemory uses (ACL, duplicate gate, moderation, secrets scanner). Requires `federation.fetch.mesh_config_path` in the config.
+
+```text
+vesma fetch --id fed:<agent>:<uuid> [--id ...] [--yes]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--id` | — | Federation record id (`fed:<agent>:<uuid>`); repeat for multiple records. |
+| `--yes` | `false` | Skip the interactive confirmation. Required when stdin is not a TTY. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+The summary line reports `fetched / imported / duplicates / gated / not_found / skipped / errors`. Policy refusals of the import gate (`gated`) are warnings, not failures — the fetch itself succeeded. Every id resolving to a local skip prints an explicit "nothing to fetch" verdict (exit 0), so a script never mistakes a skip for a silent success.
+
+Exit codes: `0` fetched/imported, all-gated, or an all-skips no-op · `1` no `--id` given, `federation.fetch.mesh_config_path` unset, mesh federation unavailable in this install (missing gRPC stubs), declined/impossible confirmation, resolution failure, or any record failed to fetch/import.
+
+### Example
+
+```bash
+vesma fetch --id fed:codey:1e2d3a4b-0000-4000-8000-000000000001 --yes
+```
+
+---
+
+## `sync`
+
+Federation Phase 0 batch sync — move shared projects between two vesma instances as file-based batches. Operator-curated, offline, no network call by vesma itself (transfer is out-of-band: rsync / scp / shared volume). Full guide: [sync.md](sync.md).
+
+### `sync export`
+
+Write the shared projects (config `federation.shared_projects`, or an explicit `--shared-projects` list) to `--output` as one compact `vesmaro.federation.v1` payload — moderation-filtered, secrets-redacted, PII-anonymized.
+
+```text
+vesma sync export [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--output / -o` | `vesma-sync.json` | Output file path (absolute recommended). |
+| `--encrypt` | `false` | AES-256-GCM. Passphrase read from the `VESMA_EXPORT_PASSPHRASE` env var. |
+| `--shared-projects` | config value | Space- or comma-separated project slugs to sync (overrides the config). |
+| `--dry-run` | `false` | Build the payload and print the summary; do NOT write the file. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+### `sync import`
+
+Merge a compact payload on the RECEIVING instance — idempotent by record id, so re-importing the same file is a no-op and retries after a partial run are safe.
+
+```text
+vesma sync import SOURCE [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `SOURCE` (positional) | — | Compact payload file to import. Required. |
+| `--passphrase-env` | `VESMA_EXPORT_PASSPHRASE` | Name of the env var holding the decryption passphrase. |
+| `--dry-run` | `false` | Validate without writing. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+Exit codes: `0` export/import clean (a dry run is also `0`) · `1` refused export (e.g. no shared projects configured), or any per-record import errors.
+
+### Example
+
+```bash
+vesma sync export --shared-projects project-a project-b --encrypt
+# scp vesma-sync.json peer:
+vesma sync import ./vesma-sync.json
+```
 
 ---
 
@@ -821,6 +1024,73 @@ $ vesma migrate-store --from ~/.mnemos --to ~/.vesma --apply  # execute (a secon
 - [Store migration ADR](../../project/adr/0044-store-migration.md)
 - [Migration runbook](../admin/runbooks/migrate.md)
 
+---
+
+## `export`
+
+Write a portable backup of the store: JSON (metadata; compactable with federation payloads) or a full SQLite snapshot — optionally compressed (`gzip` / `zstd`) and encrypted (AES-256-GCM). Tombstoned rows are INCLUDED (the CLI is an operator surface: round-trip fidelity, Stage 1 delete). Full guide: [export-import.md](export-import.md).
+
+```text
+vesma export [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--output / -o` | `vesma-export.json` | Output file path. |
+| `--format / -f` | `json` | `json` or `sqlite`. |
+| `--compress` | `none` | `none` / `gzip` / `zstd`. |
+| `--encrypt` | `false` | AES-256-GCM. Without `--passphrase-file` the passphrase is prompted (hidden, confirmed). |
+| `--passphrase-file` | — | Read the passphrase from this file. |
+| `--project` / `--agent` | — | Filter by project / agent slug. |
+| `--status` | — | Filter by memory status: `raw` / `processing` / `processed` / `published` / `archived`. |
+| `--tags` | — | Comma-separated tags. `mnemos:` is accepted as an input alias for the canonical `vesma:` prefix. |
+| `--since` / `--until` | — | Only memories created/updated after/before this ISO date. |
+| `--dry-run` | `false` | Validate inputs and filters without writing. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+Exit codes: `0` exported or dry run · `2` an invalid `--since` / `--until` date (parameter error).
+
+### Example
+
+```bash
+vesma export -o backup.json --project vesma --status published
+vesma export -o snapshot.sqlite -f sqlite --compress zstd --encrypt --passphrase-file ~/vesma-export-pass
+```
+
+---
+
+## `import`
+
+Import memories from an export file. **Merge is the safe default**: idempotent by record id, `--overwrite` refreshes rows that already exist. **Restore DELETES everything first** — it refuses to run without `--confirm`, and `--backup-dir` takes a safety snapshot of the current DB before the clobber. Options may appear before or after the positional file (plain command — options and the argument interleave freely).
+
+```text
+vesma import SOURCE [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `SOURCE` (positional) | — | Export file to import. Required. |
+| `--mode / -m` | `merge` | `merge` (idempotent) or `restore` (destructive). |
+| `--overwrite` | `false` | Update existing memories in merge mode. |
+| `--confirm` | `false` | Confirm destructive restore (required for restore mode). |
+| `--dry-run` | `false` | Validate the file without writing. |
+| `--passphrase-file` | — | Read the decryption passphrase from this file. |
+| `--backup-dir` | — | Backup the current DB here before a restore. |
+| `--trusted-restore` | `false` | Operator asserts the export is a trusted self-backup: canon-line server-minted keys (checkpoint stamps, canon envelopes, canon warnings) are kept verbatim. Default is UNTRUSTED input — those keys are stripped from every row, so a forged checkpoint dedup key or canon envelope can never land as if the server had minted it. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+Exit codes: `0` imported / dry run · `1` restore without `--confirm`, or any per-record import errors (the first ten are printed).
+
+### Example
+
+```bash
+vesma import ./backup.json --dry-run
+vesma import ./backup.json                    # merge (idempotent)
+vesma import ./backup.json -m restore --confirm --backup-dir ~/vesma-pre-restore
+```
+
+---
+
 ## `auth`
 
 Manage API auth tokens and TOTP 2FA (ADR-0014). Two sub-groups: `auth token` (bearer tokens) and `auth totp` (second factor). Token secrets are stored hashed in the SQLite DB next to your memories.
@@ -859,6 +1129,63 @@ vesma auth token create --name "laptop" --expires 2027-01-01
 # ✓ Token created:
 #   token_id : 7c9e6679-7425-40de-944b-e07fc1f90ae7
 #   bearer   : <plaintext token — store it now, it will not be shown again>
+```
+
+---
+
+## `agent-token`
+
+Manage W3 AgentGateway tokens (ADR-0018-T §5): short-lived Ed25519-signed tokens agents use to authenticate to federation peers. `issue` mints one (plaintext shown once), `rotate` replaces a live token with a grace window, `revoke` denylists immediately, `list` shows metadata only — no token values exist to leak. The signing key is created on first use under the data dir (override: `federation.agent_token_key_path`).
+
+### `agent-token issue`
+
+```text
+vesma agent-token issue --agent ID --node ID [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--agent` | — | Agent (harness) id — the token sub. Required. |
+| `--node` | — | Gateway node id — the token aud (node binding). Required. |
+| `--scope` | `read` | Comma-separated grants: `read`, `rw`, `project:<slug>` (narrows the token). |
+| `--ttl-hours` | `8` | Token TTL in hours; max 24 (TM §3). |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+Only the signed plaintext is printed — the store keeps issuance metadata only. Copy it now (0600 file, never in env vars or CLI args); it will not be shown again. The `token` line is soft-wrapped: it stays one logical line for scripted extraction.
+
+### `agent-token rotate`
+
+```text
+vesma agent-token rotate --agent ID [--grace-minutes N]
+```
+
+Issues a fresh token for `--agent` (new jti) and lets the OLD one keep working for `--grace-minutes` (default 5, TM §5) so in-flight jobs finish — after the window the old jti is denylisted. Prints the new plaintext once. The standard key-hygiene operation; run it per agent regularly.
+
+### `agent-token revoke`
+
+```text
+vesma agent-token revoke (--jti ID | --agent ID)
+```
+
+Instant denylist write (TM §5) — the emergency kill switch; a revoked jti is rejected on sight, no grace window. Exactly one of `--jti <id>` (a single token) or `--agent <id>` (every live token of that agent) must be given: passing both is refused loudly, not silently resolved.
+
+### `agent-token list`
+
+```text
+vesma agent-token list [--json]
+```
+
+Audit view: jti, agent, node/aud, scope, iat, exp, status (`live` / `grace` / `grace-expired` / `expired` / `revoked`). The table truncates long jtis to fit the terminal; `--json` prints one complete JSON object per line (JSONL, script-friendly) — use it to feed an exact `--jti` to `revoke`.
+
+Exit codes: `0` success · `1` errors — signing-key error, issuance/rotation error, unknown or already-revoked jti, missing or conflicting revoke selectors.
+
+### Example
+
+```bash
+vesma agent-token issue --agent codey --node gw-1 --scope read,project:vesma
+vesma agent-token list --json
+vesma agent-token rotate --agent codey --grace-minutes 10
+vesma agent-token revoke --agent codey   # compromise response: all live tokens
 ```
 
 ---
@@ -1104,6 +1431,106 @@ health_check:
   timeout_s: 10.0
   probes:
     transport: false       # per-probe toggle; unknown ids fail config load loudly
+```
+
+---
+
+## `metrics`
+
+Money metrics over the turn-usage plane (nhi-15) — read-only over every store it reads. (The HTTP dashboard endpoints are a different surface: [metrics.md](metrics.md).)
+
+### `metrics baseline`
+
+Money baseline over the last `--days`: medians/p90 tokens per turn and per session, USD/day priced through the versioned tariff table, the session-type breakdown and the cached-input share. Source: the sidecar's own `turn_usage` plane, or an explicit harness ledger via `--from-harness` (STRICTLY READ-ONLY — the baseline never mutates a store it reads). An empty plane is a loud NO-DATA (`n/a`), never a zero; unknown models are FLAGGED in the table, never priced. Every run writes a JSON snapshot under `<data_dir>/baselines/`; `--by-harness` adds the cross-harness cut (always present in the JSON snapshot).
+
+```text
+vesma metrics baseline [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--days / -d` | `7` | Window length in days (1–400), ending now (UTC). |
+| `--from-harness` | — | Read turns from a harness ledger (e.g. a ZCode `db.sqlite`) — strictly read-only. |
+| `--no-snapshot` | `false` | Do not write the JSON snapshot. |
+| `--by-harness` | `false` | Print the per-harness_id cut: USD/day + per-turn medians. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+Exit codes: `0` report printed · `1` baseline source unavailable · `2` `--days` outside 1–400 (parameter error).
+
+### `metrics session-type`
+
+The operator's manual classification axis: label a session `task` / `chat` / `background`, or clear a label with `unclassified`. Writes the born-final `session_labels` table of the metrics sidecar; `--list` prints the current labels. The baseline groups unlabeled sessions under `unclassified`.
+
+```text
+vesma metrics session-type SESSION task|chat|background
+vesma metrics session-type --list
+```
+
+Exit codes: `0` labeled / cleared / listed · `1` no metrics sidecar (start the server once first) or a sidecar write failure · `2` missing arguments or an unknown session type.
+
+### Example
+
+```bash
+vesma metrics baseline --days 30 --by-harness
+vesma metrics session-type sess_abc123 task
+vesma metrics session-type --list
+```
+
+---
+
+## `ledger`
+
+Session Context Ledger operator surface (VESMA-R14.1): per-session status, byte-verify, cascade purge, lifecycle closure and the per-project opt-out. No command ever displays row content — counters and ids only. All subcommands take `--config` (no short form on this group).
+
+### `ledger status`
+
+Global ledger counters (rows / bytes / redactions, `max_total_bytes`, `ttl_days`) plus serving and TTL panels, then a per-session rollup (rows, bytes, seq span). `--project` / `--session` narrow the rollup.
+
+```text
+vesma ledger status [--project SLUG] [--session ID]
+```
+
+### `ledger verify SESSION --project PROJECT`
+
+Byte-verify one session's rows: recomputes every row's SHA-256 over the bytes at rest and compares against the minted `content_hash` — the zero-loss check the compact flow relies on. `--project` is required.
+
+```text
+vesma ledger verify SESSION --project PROJECT
+```
+
+### `ledger purge SESSION --project PROJECT [--force]`
+
+Cascade-purge one session: memory rows, their chunk vectors, FTS entries and counters — a journal row without content. Destructive by nature: the typed session-id confirmation is required unless `--force`.
+
+```text
+vesma ledger purge SESSION --project PROJECT [--force]
+```
+
+### `ledger close SESSION --project PROJECT --agent AGENT [--note TEXT]`
+
+Lifecycle closure (R14.4): flushes the `close` role and runs the closure rotation — the chain is sealed (`closed_at` on every session row), the serving cursor is retired, active pointers are rotated. The closed session stops being a live serving target while its data stays intact; purge and TTL cleanup are separate surfaces, and closing deletes nothing. Identity-bound: `--agent` must match the session's binding — the first closer of an unbound session becomes its binder, and a foreign agent closing a bound session is refused with the session left untouched. `--note` defaults to `"Session closed."`.
+
+```text
+vesma ledger close SESSION --project PROJECT --agent AGENT [--note TEXT]
+```
+
+### `ledger disable --project PROJECT` / `ledger enable --project PROJECT`
+
+The per-project opt-out plane: `disable` makes flushes refuse and silences the session-lane for that project; `enable` clears it. The global knob `vesma.session_ledger.enabled` stays authoritative in both directions.
+
+```text
+vesma ledger disable --project PROJECT
+vesma ledger enable --project PROJECT
+```
+
+Exit codes: `0` success · `1` missing `--project` / `--agent`, a confirmation mismatch, a verify mismatch (rows named), or a forbidden close.
+
+### Example
+
+```bash
+vesma ledger status
+vesma ledger verify sess_abc123 --project vesma
+vesma ledger close sess_abc123 --project vesma --agent codey --note "wave done"
 ```
 
 ---
@@ -1634,6 +2061,82 @@ vesma scanner run --full
 
 ---
 
+## `graph`
+
+Project-graph registration lifecycle: register a project root on disk so the code-graph tools can index and search it, re-point a ghost registration when the checkout moved, delete a graph index — plus the filesystem grants of the graph service user. All commands are thin adapters over the graph service: the confinement gates and the audit trail live there, and a refusal prints its reason and exits 1 (loud, never a traceback). Full guide: [project-graph.md](project-graph.md).
+
+### `graph register PROJECT ROOT`
+
+Register a project root (the CLI twin of the `vesma_register_project` MCP tool). The root must exist, be an absolute path, carry a packaging manifest or `.git`, and not be `$HOME` / the filesystem root. Idempotent when the same root is already registered. Registers as `source="operator"` — the MCP agent-registration gate does not apply to this path.
+
+```text
+vesma graph register PROJECT ROOT [--agent ID]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--agent` | `cli-operator` | Audit actor (PG7 attribution). |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+### `graph repoint PROJECT NEW_ROOT`
+
+Re-point a ghost registration (root moved on disk) at its new location: rewrites the root and purges the stale index — it describes the OLD tree, which is derived, rebuildable data. The next index run rebuilds fresh.
+
+```text
+vesma graph repoint PROJECT NEW_ROOT [--agent ID] [--reason TEXT]
+```
+
+`--reason` defaults to `graph-repoint`.
+
+### `graph delete PROJECT`
+
+A LIVE registration (root exists on disk) loses only its derived index — the registration row stays. A GHOST (root gone) is removed ENTIRELY — index and registration row — behind the evidence gate: `--force` plus `--confirm-name PROJECT` (echo of the name).
+
+```text
+vesma graph delete PROJECT [--force --confirm-name PROJECT] [--agent ID] [--reason TEXT]
+```
+
+`--reason` defaults to `graph-delete`; `vesma graph register` brings a deleted ghost registration back when needed.
+
+### `graph grant ZONES...`
+
+Open one or more ZONES — top-level directories such as `~/LABs` — for the graph service user: everything under a granted zone is natively visible, no per-project grants. No sudo. The private home itself (mode 700) stays the only wall; its traverse-only entry is part of every plan — that is what lets the service reach the zone at all. Honest trade-off: the service user can read world-readable files under your home; private files (0600/0700) stay private.
+
+```text
+vesma graph grant ~/LABs [--service-user USER] [--dry-run]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--service-user` | `vesma` | The system user the vesma service runs as. |
+| `--dry-run` | `false` | Print the plan without touching anything. |
+| `--config / -c` | — | Path to `config.yaml`. |
+
+### `graph revoke ZONES...`
+
+Close granted zones again — multi-zone safe: an ACL entry another still-granted zone needs (the home traverse keystone, a shared ancestor) stays in place until the LAST zone using it is revoked. The grants journal (`~/.config/vesma/graph-grants.json`) decides what is shared. Same options as `grant`.
+
+### `graph grants list`
+
+Show every issued grant as it stands NOW: the journal records what was granted, `getfacl` verifies what still IS — each zone reports `granted`, `MISSING` or `drifted` (perms changed by other means), with the home traverse keystone alongside. `--json` emits the state for scripting. Works natively on the host and inside distrobox (the transport is chosen per environment).
+
+```text
+vesma graph grants list [--service-user USER] [--json]
+```
+
+Exit codes: `0` success · `1` any service/gate refusal (registration gates, ghost gate, grant errors).
+
+### Example
+
+```bash
+vesma graph register vesma ~/LABs/Projects/Project-Vesma/vesma
+vesma graph grants list
+vesma graph grant ~/LABs --dry-run
+vesma graph delete old-project --force --confirm-name old-project
+```
+
+---
+
 ## `awareness`
 
 Operator surface for the native awareness heartbeat (ADR-0035): view and
@@ -1729,11 +2232,32 @@ slugs never print (zero peer content, ADR-0035 CWE-359 posture).
 
 | Code | Meaning |
 |------|---------|
-| 0 | Success |
-| 1 | User error (missing argument, invalid tag, component refusal, supervisor unreachable, etc.) |
-| 2 | Usage error (unknown flag, bare `vesma service logs`); `vesma doctor`: one or more checks warn, nothing is broken |
+| 0 | Success — including honest no-op paths (an already-tombstoned `delete`, "nothing to fetch", dry-run previews) |
+| 1 | User / runtime error: bad argument values, refused operations (unknown id, tombstoned row, supervisor refusal), and failure verdicts (`tags validate` violations, `ledger verify` mismatch, `health check` FAIL, `doctor` FAIL) |
+| 2 | Usage error — unknown flag or missing required argument (the click/Typer default). Deliberate overloads: `vesma doctor` warnings-only; `vesma doctor heal` warnings-only; `vesma health check` config/usage-layer error; `vesma metrics session-type` missing/unknown arguments |
+| 3 | Command-specific outcome — see the table below |
 
-The CLI does not return non-zero for "no results" — `vesma search` exits 0 with an empty table.
+The CLI does not return non-zero for "no results" — `vesma search` exits 0 with an empty table. WARN and SKIP never flip an exit code; only FAIL does.
+
+### Command-specific exit codes
+
+Commands with semantics beyond the convention above (verified against the CLI source; `vesma <cmd> --help` names the ladder where one exists):
+
+| Command | Code | Meaning |
+|---------|------|---------|
+| `vesma doctor` | 0 / 1 / 2 | all checks passed / at least one check FAIL / warnings only, nothing broken |
+| `vesma doctor heal` | 0 / 1 / 2 / 3 | clean (or nothing to heal) / refusals or a verification defect / warnings only / hollow owning carrier (takes precedence) |
+| `vesma health check` | 0 / 1 / 2 | no FAIL / at least one FAIL / config or usage error (WARN/SKIP never flip the code) |
+| `vesma tags validate` | 1 | tag-contract violations exist — CI-friendly gate |
+| `vesma ledger verify` | 1 | hash mismatch on at least one row |
+| `vesma fetch` | 1 | declined confirmation, resolution failure, or any record failed to fetch/import; gate refusals stay 0 with a warning |
+| `vesma metrics session-type` | 2 / 1 | missing/unknown arguments / no metrics sidecar or write failure |
+| `vesma integration setup` / `update` | 3 | carrier-shadow refusal or carrier-redirect refresh gate — nothing was deployed |
+| `vesma self-update` | 0 / 1 / 2 / 3 | up to date or applied / refused before any change / applied then auto-rolled back / ROLLBACK INCOMPLETE |
+| `vesma migrate-store` | 0, 2–16 | its own ladder — e.g. 2 usage error, 3 discovery refused (explicit `--from` required), 7 already migrated; each class is named in the command's help |
+| `vesma config validate` | 0 / 1 | valid / invalid |
+
+> Scripts should test the specific command's contract, not just "non-zero means broken": exit 3 on `self-update` (rollback incomplete) and exit 3 on `doctor heal` (hollow carrier) demand different follow-ups.
 
 ---
 
@@ -1749,4 +2273,4 @@ The CLI does not return non-zero for "no results" — `vesma search` exits 0 wit
 
 ---
 
-_Last updated: 2026-10-23_
+_Last updated: 2026-12-25_
