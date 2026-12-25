@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+import warnings
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -801,6 +802,9 @@ class SessionLedgerConfig(BaseModel):
     # 2026-12-24). 48 = 60 minus a 12-row safety margin; the headroom-aware
     # grouping in the rollout ingester makes any numeric combination
     # deadlock-free, this default keeps naive callers self-consistent.
+    # The cap is CLASS-INDEPENDENT under the class-split limiters: one
+    # group size serves both the normal and the priority flush surface
+    # (the priority buckets are higher, so a group never trips them first).
     max_items_per_flush: int = Field(default=48, ge=1, le=1000)
     max_content_chars: int = Field(default=1_048_576, ge=1)
     lane_budget_share: float = Field(default=0.2, gt=0.0, le=1.0)
@@ -871,6 +875,32 @@ class SessionLedgerConfig(BaseModel):
     serving_cursor_enabled: bool = True
     serving_decay: float = Field(default=0.5, gt=0.0, le=1.0)
     serving_max_consecutive: int = Field(default=2, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def _flush_cap_not_above_session_limiter(self) -> SessionLedgerConfig:
+        """Warn when a full-cap flush group cannot fit an EMPTY session bucket.
+
+        ``writes_per_minute_per_session`` at or below ``max_items_per_flush``
+        means a naive caller that builds a full-cap group and flushes it at
+        ``recent=0`` gets a batch-atomic WHOLE refusal (contract §2.2) — the
+        exact default-deadlock shape of map ae7564d5. The rollout ingester is
+        protected STRUCTURALLY (headroom-aware grouping, map ae7564d5 fix),
+        but REST/CLI callers are not — hence a WARNING, not an error: a
+        RATE LIMITED refusal is a legal contract response for API callers,
+        only the structural self-consistency of the defaults is advised here.
+        """
+        if 0 < self.writes_per_minute_per_session <= self.max_items_per_flush:
+            warnings.warn(
+                "session_ledger.writes_per_minute_per_session "
+                f"({self.writes_per_minute_per_session}) <= max_items_per_flush "
+                f"({self.max_items_per_flush}): a naive full-cap caller refuses "
+                "WHOLE at recent=0 — partial-safe ingester is protected "
+                "structurally, REST/CLI callers are not; consider "
+                "max_items_per_flush < writes_per_minute_per_session",
+                UserWarning,
+                stacklevel=2,
+            )
+        return self
 
 
 class CacheAlignerConfig(BaseModel):
