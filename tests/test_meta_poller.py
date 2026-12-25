@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -68,13 +69,31 @@ runner = CliRunner()
 #: (timeout tests; the double records its pid into ``pids`` BEFORE
 #: sleeping so tests can assert the child's fate). Every invocation
 #: records its argv into ``calls`` and the ``--since`` value into
-#: ``seen_since`` for assertions.
+#: ``seen_since`` for assertions. ALL state writes — child side and
+#: fixture side — are ATOMIC (tmp + ``os.replace``): the stop-kill pin
+#: polls the state file while the child is alive, and a mid-write read
+#: of a truncated (empty) file was the CI flake of 2026-12-25.
 FAKE_MESH_CLI = '''#!/usr/bin/env python3
 """Script double for `mnemos-mesh sync-meta` (test fixture)."""
 import json
 import os
 import sys
 import time
+
+
+def save_state(path: str, state: dict) -> None:
+    """Replace the state file ATOMICALLY (tmp + os.replace).
+
+    A plain ``open(path, "w")`` truncates the file BEFORE writing, so a
+    concurrent read landing in that window sees an empty/partial file
+    and dies with JSONDecodeError (CI flake 2026-12-25). ``os.replace``
+    is atomic on POSIX: a reader sees the old or the new COMPLETE file,
+    never a fragment.
+    """
+    tmp = path + ".child.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, path)
 
 
 def main() -> int:
@@ -89,23 +108,20 @@ def main() -> int:
     spec = state.get("peers", {}).get(peer, {})
 
     if spec.get("fail"):
-        with open(state_path, "w") as f:
-            json.dump(state, f)
+        save_state(state_path, state)
         sys.stderr.write(str(spec["fail"]))
         return int(spec.get("fail_code", 3))
     # Noisy stdout (hardening tests): INFO chatter BEFORE the envelope.
     for i in range(int(spec.get("noise") or 0)):
         sys.stdout.write(f"INFO 2026-09-21T10:00:00Z mesh leg chatter line {i}\\n")
     if spec.get("bad_json"):
-        with open(state_path, "w") as f:
-            json.dump(state, f)
+        save_state(state_path, state)
         bad = spec["bad_json"]
         sys.stdout.write(bad if isinstance(bad, str) else "this is not json")
         return 0
     if spec.get("sleep_s"):
         state.setdefault("pids", []).append(os.getpid())
-        with open(state_path, "w") as f:
-            json.dump(state, f)
+        save_state(state_path, state)
         time.sleep(float(spec["sleep_s"]))
 
     if "loop_page" in spec:
@@ -114,8 +130,7 @@ def main() -> int:
         page = spec["pages"].pop(0)
     else:
         page = {"records": [], "latest_rev": int(since or 0), "has_more": False}
-    with open(state_path, "w") as f:
-        json.dump(state, f)
+    save_state(state_path, state)
     sys.stdout.write(json.dumps(page))
     return 0
 
@@ -151,6 +166,15 @@ def _page(records: list[dict[str, Any]], latest_rev: int, has_more: bool = False
 class MeshDouble:
     """Fixture handle: install the fake CLI + its JSON state file."""
 
+    #: Bounded retry budget for a state read racing the child's write.
+    #: The child replaces the file atomically (``save_state`` in
+    #: ``FAKE_MESH_CLI``), so a torn read should not happen; the retry
+    #: is defense in depth (CI flake 2026-12-25) — bounded at
+    #: ``_RELOAD_ATTEMPTS * _RELOAD_DELAY_S`` (~100ms), then it
+    #: re-raises honestly instead of masking the failure.
+    _RELOAD_ATTEMPTS = 20
+    _RELOAD_DELAY_S = 0.005
+
     def __init__(self, tmp_path: Path) -> None:
         self.bin_path = tmp_path / "fake-mnemos-mesh"
         self.bin_path.write_text(FAKE_MESH_CLI)
@@ -161,15 +185,39 @@ class MeshDouble:
         self.env = {**os.environ, "VESMA_TEST_MESH_STATE": str(self.state_path)}
 
     def _flush(self) -> None:
-        self.state_path.write_text(json.dumps(self.state))
+        """Write the state file ATOMICALLY (tmp + os.replace).
+
+        Same rationale as the child's ``save_state``; a distinct
+        ``.parent.tmp`` suffix keeps this tmp name disjoint from the
+        child's ``.child.tmp`` so the two writer sides can never share
+        a scratch file even by accident.
+        """
+        tmp = Path(str(self.state_path) + ".parent.tmp")
+        tmp.write_text(json.dumps(self.state))
+        os.replace(tmp, self.state_path)
 
     def set_peer(self, peer_id: str, spec: dict[str, Any]) -> None:
         self.state["peers"][peer_id] = spec
         self._flush()
 
     def reload(self) -> dict[str, Any]:
-        self.state = json.loads(self.state_path.read_text())
-        return self.state
+        """Re-read the state file; bounded retry on a torn read.
+
+        A read landing mid-write used to surface as
+        ``JSONDecodeError: Expecting value: line 1 column 1`` (the CI
+        flake of 2026-12-25). Writes are atomic now, so the retry is a
+        safety net, not a synchronization device.
+        """
+        for attempt in range(self._RELOAD_ATTEMPTS):
+            try:
+                self.state = json.loads(self.state_path.read_text())
+            except json.JSONDecodeError:
+                if attempt == self._RELOAD_ATTEMPTS - 1:
+                    raise
+                time.sleep(self._RELOAD_DELAY_S)
+                continue
+            return self.state
+        raise AssertionError("unreachable: the last attempt returns or raises")  # pragma: no cover
 
     @property
     def calls(self) -> list[list[str]]:
@@ -694,7 +742,16 @@ class TestTickLoop:
 
         async def scenario() -> None:
             poller.start()
-            await asyncio.sleep(0.4)  # first tick raises
+            loop = asyncio.get_running_loop()
+            # Wait for the raising tick on OBSERVABLE state, not a fixed
+            # sleep: under runner load the task's first scheduling can
+            # overshoot any fixed budget, and stop() called before the
+            # first step would let run() exit on the _stop flag WITHOUT
+            # ever ticking — the trailing assert would fail spuriously.
+            deadline = loop.time() + 5
+            while not ticks and loop.time() < deadline:
+                await asyncio.sleep(0.01)
+            assert ticks  # the first (raising) tick ran
             assert poller.running  # the loop survived
             await poller.stop()
             assert not poller.running
@@ -732,7 +789,11 @@ class TestTickLoop:
         async def scenario() -> tuple[int, float] | None:
             poller.start()
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + 5
+            # Generous budget for SPAWNING the child (fork + exec +
+            # interpreter start) on a loaded CI runner — the invariant
+            # below does not depend on this budget, it only bounds the
+            # wait for the pid to appear.
+            deadline = loop.time() + 15
             pid: int | None = None
             while loop.time() < deadline:
                 pids = mesh.reload().get("pids", [])
@@ -751,6 +812,13 @@ class TestTickLoop:
                 try:
                     os.kill(pid, 0)
                 except ProcessLookupError:
+                    # Settle on the LIVE loop before it closes: the killed
+                    # child's watcher/transport callbacks need the loop
+                    # alive to land. Returning immediately reaps fine but
+                    # can close the loop mid-callback — the noisy
+                    # (harmless) RuntimeError('Event loop is closed') of
+                    # the 2026-12-25 CI incident.
+                    await asyncio.sleep(0.1)
                     return pid, elapsed  # dead AND reaped
                 await asyncio.sleep(0.1)
             return pid, elapsed
