@@ -31,16 +31,17 @@ from vesma.service.envfile import TaintedValue, TaintedValues, load_env_file
 
 @pytest.fixture(autouse=True)
 def v15_cache_vehicle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin the LY-12 vehicle to the v1.5 XDG-routed cache plane.
+    """Keep the LY-12 vehicle hermetic under an explicit generation stamp.
 
-    The suite predates the layout-v2 resolver wave and asserts the cache
-    writer at ``$XDG_CACHE_HOME/vesma/<name>`` — a v1.5-only routing (v2
-    ignores XDG cache dirs, §3.2-b, and resolves ``~/.vesma/cache/``; the
-    v2 slot's mode discipline is covered by
-    ``tests/test_service_layout.py::TestCachePlaneModeDiscipline``). The
+    The suite predates the layout-v2 resolver wave. The cache writer
+    resolves ``~/.vesma/cache/<name>`` on BOTH generations since QA B-9
+    (2026-12-25) — ``XDG_CACHE_HOME`` no longer routes the cache plane
+    (the v1.5 ``~/.cache/vesma`` slot is a detection artifact only, and
+    the v1.5 engine tree is a canonical root for the mode walk). The
     conftest ``isolated_store_home`` autouse fixture has already flipped
-    HOME to a virgin fake home (v2 by detection) — stamping v1.5 here
-    restores the XDG-routing vehicle without touching the taint legs.
+    HOME to a virgin fake home; the v1.5 stamp stays so the suite keeps
+    exercising the legacy-generation detection path while the mode
+    discipline legs run over the (now generation-independent) cache root.
     """
     home = Path(os.environ["HOME"])
     home.joinpath(".vesma").mkdir(exist_ok=True)
@@ -84,7 +85,8 @@ class TestWriteApiRefusal:
     def test_declared_taint_refused_even_for_plain_str(self, tmp_path: Path) -> None:
         with pytest.raises(CacheWriteRefusedError):
             put_under_cache("mycomp", "probe", "innocent-looking", tainted=True)
-        assert not (tmp_path / "cache").exists()  # nothing written on refusal
+        # nothing written on refusal — the REAL cache root stays absent
+        assert not (Path(os.environ["HOME"]) / ".vesma" / "cache").exists()
 
     def test_every_mapping_value_refused(self, tmp_path: Path) -> None:
         values = load_env_file(_write_env(tmp_path / "comp.env"))
@@ -101,25 +103,25 @@ class TestUntaintedAccepted:
     def test_untainted_value_accepted_with_dir_mode(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))  # ignored by resolution
         old_umask = os.umask(0o077)  # LY-01 posture: modes are explicit, not umask-derived
         try:
             path = put_under_cache("mycomp", "embeddings.bin", "payload")
         finally:
             os.umask(old_umask)
         assert path.read_text(encoding="utf-8") == "payload"
-        cache_root = tmp_path / "cache" / "vesma" / "mycomp"
+        cache_root = Path(os.environ["HOME"]) / ".vesma" / "cache" / "mycomp"
         assert stat.S_IMODE(cache_root.stat().st_mode) == CACHE_DIR_MODE == 0o750
 
     def test_bytes_value_accepted(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))  # ignored by resolution
         path = put_under_cache("mycomp", "blob", b"\x00\x01\x02")
         assert path.read_bytes() == b"\x00\x01\x02"
 
     def test_overwrite_is_atomic_replacement(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))  # ignored by resolution
         put_under_cache("mycomp", "state", "v1")
         path = put_under_cache("mycomp", "state", "v2")
         assert path.read_text(encoding="utf-8") == "v2"
@@ -146,11 +148,11 @@ class TestRegenerable:
     def test_rm_rf_cache_does_not_break_operation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))  # ignored by resolution
         first = put_under_cache("mycomp", "state", "v1")
         assert first.exists()
         # rm -rf the whole cache root — the LY-12 checklist leg.
-        cache_root = tmp_path / "cache" / "vesma"
+        cache_root = Path(os.environ["HOME"]) / ".vesma" / "cache"
         for child in sorted(cache_root.rglob("*"), reverse=True):
             if child.is_dir():
                 child.rmdir()

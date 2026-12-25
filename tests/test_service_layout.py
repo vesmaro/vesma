@@ -167,6 +167,42 @@ class TestCachePlaneModeDiscipline:
         assert layout.verify_dir(layout.cache_dir("comp") / "sub", 0o750)
 
 
+class TestCacheFollowsHome:
+    """QA B-9 (2026-12-25): the cache plane resolves from the SAME root as
+    the engine data plane (``~/.vesma``), generation-independently — a HOME
+    override (sandbox/distrobox env contract) moves the cache with the
+    tree, and an inherited ``XDG_CACHE_HOME`` (distrobox exports it
+    globally) can no longer resolve the cache into the AMBIENT home."""
+
+    def test_cache_follows_home_against_ambient_xdg_cache(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The QA B-9 pin: HOME=$SB, XDG_CACHE_HOME elsewhere → the cache
+        stays INSIDE $SB. The override var is ignored by resolution."""
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "ambient-cache"))
+        assert layout.cache_base() == isolated_home / ".vesma" / "cache"
+        assert layout.cache_dir("comp") == isolated_home / ".vesma" / "cache" / "comp"
+
+    def test_cache_is_generation_independent_on_v15_machines(
+        self, v15_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A v1.5-detected machine (legacy artifacts on disk) resolves the
+        cache from the engine tree too — the v1.5 ``~/.cache/vesma`` slot
+        is a DETECTION artifact only, never a resolution target."""
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        assert layout.detect_generation() is layout.LayoutGeneration.V1_5
+        assert layout.cache_base() == v15_home / ".vesma" / "cache"
+        assert layout.cache_dir("comp") == v15_home / ".vesma" / "cache" / "comp"
+
+    def test_legacy_cache_slot_remains_a_detection_artifact(self, isolated_home: Path) -> None:
+        """The v1.5 ``~/.cache/vesma`` dir still CLASSIFIES an installation
+        as legacy (detection must not lose the signal the resolution
+        dropped)."""
+        (isolated_home / ".cache" / "vesma").mkdir(parents=True)
+        artifacts = layout.legacy_service_artifacts()
+        assert isolated_home / ".cache" / "vesma" in artifacts
+
+
 class TestVerifyDir:
     def test_missing_path_is_false(self, tmp_path: Path) -> None:
         assert layout.verify_dir(tmp_path / "absent", 0o700) is False
@@ -270,14 +306,17 @@ class TestV15PlanesUnderLegacyFixture:
         assert layout.logs_dir("comp") == (
             v15_home / ".local" / "state" / "vesma" / "logs" / "comp"
         )
-        assert layout.cache_dir("comp") == v15_home / ".cache" / "vesma" / "comp"
+        # QA B-9 (2026-12-25): the cache plane resolves from the engine tree,
+        # generation-independently — the v1.5 ``~/.cache/vesma`` slot is a
+        # detection artifact only.
+        assert layout.cache_dir("comp") == v15_home / ".vesma" / "cache" / "comp"
         assert layout.state_root() == v15_home / ".local" / "state" / "vesma"
         assert layout.unit_canonical_path() == layout.installed_unit_path()
 
     def test_v15_unit_rw_ro_paths(self, v15_home: Path) -> None:
         assert layout.unit_rw_paths() == (
             v15_home / ".local" / "state" / "vesma",
-            v15_home / ".cache" / "vesma",
+            v15_home / ".vesma" / "cache",  # QA B-9: cache from the engine tree
             v15_home / ".local" / "share" / "vesma",
         )
         assert layout.unit_ro_paths() == (

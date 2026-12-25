@@ -293,6 +293,75 @@ class TestLegacyConfigDiagnostics:
         assert MIGRATE_HINT in result.detail
 
 
+# ── Unknown top-level key: bounded CLI error (QA B-5, 2026-12-25) ─────────────
+
+
+class TestUnknownTopKeyCleanError:
+    """QA B-5: an unknown top-level config key used to print a 79-line
+    pydantic traceback on EVERY manager-creating command. The CLI boundary
+    (`load_settings_or_exit`) now renders ≤5 lines — offending key names,
+    the error essence and one remediation line — and exits 1. The
+    validation SEMANTICS are untouched: `load_settings` still raises the
+    raw ValidationError (fail-closed; the warn-not-die forward-compat is a
+    separate wave) — see test_unknown_typo_key_stays_raw_pydantic."""
+
+    def _seed_config(self, fake_home: Path, body: str) -> None:
+        cfg = fake_home / ".vesma" / "config.yaml"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(body, encoding="utf-8")
+
+    def test_unknown_top_key_is_five_lines_with_key_and_exit_one(self, fake_home: Path) -> None:
+        """The B-5 pin: ≤5 lines, the offending key name present, the
+        essence present, exit 1, never a traceback."""
+        self._seed_config(fake_home, "totally_unknown_top_key:\n  nested: 1\n")
+        result = runner.invoke(cli_app, ["stats"])
+        assert result.exit_code == 1
+        stderr = getattr(result, "stderr", "") or ""
+        lines = [line for line in stderr.splitlines() if line.strip()]
+        assert 1 <= len(lines) <= 5
+        merged = " ".join(stderr.split())
+        assert "totally_unknown_top_key" in merged
+        assert "Extra inputs are not permitted" in merged
+        assert "vesma doctor" in merged  # the remediation line
+        assert "Traceback" not in merged
+
+    def test_mixed_errors_stay_bounded_and_name_the_fields(self, fake_home: Path) -> None:
+        """An unknown key mixed with a bad known-key value: still ≤5 lines,
+        both offenders named (loc dotted, msg, type)."""
+        self._seed_config(fake_home, "totally_unknown_top_key: 1\napi:\n  port: nope\n")
+        result = runner.invoke(cli_app, ["stats"])
+        assert result.exit_code == 1
+        stderr = getattr(result, "stderr", "") or ""
+        lines = [line for line in stderr.splitlines() if line.strip()]
+        assert 1 <= len(lines) <= 5
+        merged = " ".join(stderr.split())
+        assert "totally_unknown_top_key" in merged
+        assert "api.port" in merged
+        assert "Traceback" not in merged
+
+    def test_many_errors_truncate_with_a_more_line(self, fake_home: Path) -> None:
+        """>3 errors: 2 details + '+N more' pointer, the report stays ≤5."""
+        self._seed_config(
+            fake_home,
+            "unknown_one: 1\nunknown_two: 2\nunknown_three: 3\n"
+            "unknown_four: 4\nunknown_five: 5\napi:\n  port: nope\n",
+        )
+        result = runner.invoke(cli_app, ["stats"])
+        assert result.exit_code == 1
+        stderr = getattr(result, "stderr", "") or ""
+        lines = [line for line in stderr.splitlines() if line.strip()]
+        assert len(lines) <= 5
+        assert "+4 more" in stderr  # 6 errors - 2 shown
+        assert "Traceback" not in stderr
+
+    def test_valid_config_still_reaches_the_manager(self, fake_home: Path) -> None:
+        """The boundary only re-renders failures — a valid config runs the
+        command end-to-end (exit 0), byte-for-byte as before."""
+        self._seed_config(fake_home, "vesma:\n  data_dir: ~/.vesma/data\n")
+        result = runner.invoke(cli_app, ["stats"])
+        assert result.exit_code == 0, _streams(result)
+
+
 # ── Update hint ───────────────────────────────────────────────────────────────
 
 

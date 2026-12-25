@@ -792,7 +792,7 @@ mechanics.
 | `~/.config/vesma/` | Service-layer config: `vesma.yaml`, the `components.d/` manifests, `env/` secret files |
 | `~/.local/share/vesma/` | Component data + the engine and component venvs (`venv/`, `venvs/`) — owned by the install flow, never edit by hand |
 | `~/.local/state/vesma/` | Logs, the transition journal, the fallback runtime |
-| `~/.cache/vesma/` | Cache — regenerable, safe to delete at any moment (recreated on demand) |
+| `~/.vesma/cache/` | Cache — regenerable, safe to delete at any moment (recreated on demand; the same tree as the engine store — QA B-9, 2026-12-25: follows HOME consistently, `XDG_CACHE_HOME` no longer routes it) |
 
 **What to remove:**
 

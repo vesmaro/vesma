@@ -1,6 +1,8 @@
 """Component cache write API (specs/layout/v1 §3.9, checklist LY-12).
 
-``~/.cache/vesma/<name>/`` (mode ``0750``) holds regenerable content only
+``~/.vesma/cache/<name>/`` (mode ``0750`` — the same root the engine data
+plane resolves from; the v1.5 ``~/.cache/vesma`` slot is a detection
+artifact only since QA B-9, 2026-12-25) holds regenerable content only
 and NEVER secrets. The contract places the enforcement at the ENGINE
 WRITE-API level: values originating from env files carry the secret taint
 at load time (:class:`vesma.service.envfile.TaintedValue`) and this API
@@ -61,7 +63,7 @@ def put_under_cache(
     - component names outside the manifest grammar or keys that are not a
       safe single path segment.
 
-    Creates ``~/.cache/vesma/<name>/`` (``0750``, umask-independent) on
+    Creates ``~/.vesma/cache/<name>/`` (``0750``, umask-independent) on
     demand and writes atomically (temp file + rename). Returns the entry
     path. Deleting the directory is always safe — the next call
     regenerates it.
