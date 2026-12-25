@@ -17,6 +17,12 @@ resolve is trivially the v1.5 form):
 
 Everything here is exact-path: a single character of drift in any legacy
 resolve fails the wave.
+
+Sanctioned post-wave deviation (QA B-9, 2026-12-25): the CACHE plane
+resolves generation-independently from ``~/.vesma/cache`` — the same root
+the engine data plane uses — so a HOME override (sandbox/distrobox) moves
+the cache with the tree; the v1.5 ``~/.cache/vesma`` slot survives as a
+DETECTION artifact only.
 """
 
 from __future__ import annotations
@@ -110,9 +116,12 @@ class TestV15ResolvesPinned:
         assert layout.run_fallback_dir() == home / ".local" / "state" / "vesma" / "run"
 
     def test_cache_plane(self, home_fixture: str, request: pytest.FixtureRequest) -> None:
+        """QA B-9 (2026-12-25): the cache plane resolves from the SAME root
+        as the engine data plane (``~/.vesma``) — HOME-consistent, no XDG
+        dispatch; the v1.5 ``~/.cache/vesma`` slot is detection-only."""
         home = request.getfixturevalue(home_fixture)
-        assert layout.cache_base() == home / ".cache" / "vesma"
-        assert layout.cache_dir("comp") == home / ".cache" / "vesma" / "comp"
+        assert layout.cache_base() == home / ".vesma" / "cache"
+        assert layout.cache_dir("comp") == home / ".vesma" / "cache" / "comp"
 
     def test_placeholder_table(
         self, home_fixture: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
@@ -155,9 +164,14 @@ class TestV15EnvOverrideSemanticsPinned:
     def test_xdg_overrides(
         self, v15_by_artifacts: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """XDG overrides are honored by BOTH resolution and generation
-        detection — one XDG view, consistently (an install whose artifacts
-        live under an override keeps legacy resolution there)."""
+        """XDG overrides are honored by config/data/state resolution AND
+        generation detection — with the sanctioned QA B-9 (2026-12-25)
+        exception: the CACHE plane resolves from the engine tree
+        (``~/.vesma/cache``) regardless of ``XDG_CACHE_HOME`` — an
+        inherited (distrobox-exported) XDG cache root must never drag the
+        cache out of a HOME-override sandbox. The override-created
+        ``~/.cache/vesma`` dir still feeds DETECTION (the legacy artifact
+        location)."""
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
@@ -173,7 +187,7 @@ class TestV15EnvOverrideSemanticsPinned:
         assert layout.config_root() == tmp_path / "cfg" / "vesma"
         assert layout.data_root() == tmp_path / "data" / "vesma"
         assert layout.state_root() == tmp_path / "state" / "vesma"
-        assert layout.cache_base() == tmp_path / "cache" / "vesma"
+        assert layout.cache_base() == v15_by_artifacts / ".vesma" / "cache"
 
     def test_empty_xdg_var_means_default(
         self, v15_by_artifacts: Path, monkeypatch: pytest.MonkeyPatch

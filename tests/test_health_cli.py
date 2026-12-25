@@ -143,6 +143,47 @@ def test_json_payload_replaces_text_and_is_pure(patched_runner) -> None:
     assert payload["summary"] == {"ok": 1, "warn": 0, "fail": 0, "skip": 1}
 
 
+def _fail_legs_report() -> HealthReport:
+    """A report shaped like the compress_retrieve FAIL the QA sweep saw
+    (legs list riding the detail) plus one OK row."""
+    return HealthReport(
+        started_at="2026-12-11T09:00:00+00:00",
+        duration_ms=12.0,
+        results=(
+            _result(
+                "compress_retrieve",
+                ProbeStatus.FAIL,
+                detail="failed legs: roundtrip",
+                metrics={"roundtrip_ok": 0, "negatives_ok": 1},
+            ),
+            _result("store_roundtrip", ProbeStatus.OK, metrics={"hits": 1}),
+        ),
+    )
+
+
+def test_json_probe_rows_carry_name_verdict_latency_details(
+    patched_runner,
+) -> None:
+    """QA UX-9 (2026-12-25) pin: `health check --json` is the machine
+    surface — every probe row carries the probe name, the verdict, a
+    numeric latency and the details (metrics dict + detail text; failed
+    LEGS surface in the detail, so scripting/CI gets the root cause)."""
+    patched_runner["set"](_fail_legs_report())
+    result = runner.invoke(app, ["health", "check", "--json"])
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    rows = {row["probe_id"]: row for row in payload["results"]}
+    fail_row = rows["compress_retrieve"]
+    assert fail_row["status"] == "fail"
+    assert isinstance(fail_row["latency_ms"], (int, float))
+    assert fail_row["metrics"] == {"roundtrip_ok": 0, "negatives_ok": 1}
+    assert "failed legs: roundtrip" in fail_row["detail"]
+    ok_row = rows["store_roundtrip"]
+    assert ok_row["status"] == "ok"
+    assert ok_row["latency_ms"] == 1.5
+    assert ok_row["detail"] == "one line"
+
+
 def test_exit_code_one_on_fail(patched_runner) -> None:
     patched_runner["set"](_report([ProbeStatus.OK, ProbeStatus.FAIL]))
     result = runner.invoke(app, ["health", "check"])
