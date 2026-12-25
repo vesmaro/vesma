@@ -22,6 +22,34 @@
   нормализация по правилам базы.
 - **Приёмка**: L1 выборочно верифицирует; отчёт владельцу — CR-010/082.
 
+### Волна 25.12 — поезд 6.24.1 + residuals (план-ID `VESMA-R15`) — открыта 25.12 (ротация CR-062, L1 sess_f4286763)
+
+Нумерация R15.x — следующие свободные после R14 (в формулировке мандата стояло «R8+»;
+слоты R8–R11 заняты Планом усиления). Ноги волны:
+
+- `VESMA-R15.1` (P1) config forward-compat: CLI N терпит конфиг N+1 в MAJOR-окно —
+  warn-not-die на неизвестных top-ключах (crash-класс = extra_forbidden top-level;
+  ignore-extras-секции совместимы уже сейчас; карта kgate-инцидента в сторе).
+- `VESMA-R15.2` (P1) хаб-шим: self-update вне коннект-пути коннектора (репо
+  /var/home/abyss/LABs/MCP/agent-plugins; поезд хаба — GWS).
+- `VESMA-R15.3` (P2) доктор-проба «плагинные агенты + config version-skew»: ветка
+  feat/doctor-agents-surface (wt/doctor-agents-probe, 52 пина в 2 файлах, написаны,
+  НЕ гонялись) — прогон целевых тестов → PR → CI → мерж в этой волне (ребейз на
+  свежий main).
+- `VESMA-R15.4` (P2) стабилизация service-plane CI (флейк-семейство; 3 жертвы за день).
+- `VESMA-R15.5` (P2) триаж 422 SessionStart-хуков Orvex/KAP (bridge-log
+  vesma-sessionstart-bridge.log).
+- `VESMA-R15.6` (P1) pure-MCP деградация агентов curator/processor: Bash-нога в
+  профилях (вариант A).
+- `VESMA-R15.7` (P2) наблюдение 6.24.1: rollout stats, R14.4 TTL/cursor, health-приёмка
+  (телеметрия — в слот `VESMA-R8`).
+- `VESMA-R15.8` (P2) vscode-box конвергенция: рестарт + вердикт панели; дубликаты
+  GCW-агентов уйдут при install-all (грань в состоянии duplicate по живой пробе).
+- `VESMA-R15.9` (P2) wt-гигиена ~25 старых ворктаймов + бэкапы home (нейтрали — по
+  слову владельца).
+- `VESMA-R15.10` (P3) пин pytest.warns на 4 UserWarning-эмитящих теста config-валидатора
+  (каскадный nit, не вошёл в PR #566).
+
 ## План усиления (по результатам R7, открыт 21.12; диспетчеризация — словом владельца или дежурством L1)
 
 Артефакты ре-аудита: `docs/project/audit/tools-reaudit-2026-12-21/` (синтез + отчёты ног A/B).
@@ -273,3 +301,7 @@ worktree; ревендор gcw-vesma в хабе (полый плагин лом
   tombstones P3, R14.3-развилка 2a/2b, GCW-линия (21 манифест _local + gcw-core, кросс-проект
   = слово владельца), catchup-6.23.3 dist-tag (нейтраль владельца), SSL-mesh P2, wt-гигиена,
   ~/.mnemos, бэкапы home (вопрос владельцу).
+- 2026-12-25 (волна 25.12, открытие): PR #566 merged (5dad0e5f, CI 5/5) → ветка+wt сняты;
+  поезд 6.24.1 открыт (заморозка в этой волне); волна VESMA-R15 (10 ног: config
+  forward-compat P1, хаб-шим P1, доктор-проба PR, service-plane CI, 422-триаж,
+  pure-MCP P1, наблюдение→R8, vscode-box, wt-гигиена, pytest.warns-пин).

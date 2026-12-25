@@ -3,7 +3,7 @@
 **🌐 Language / Язык:** [English](../../en/user/getting-started.md) · Русский
 
 > Полный жизненный цикл пользователя Vesma: установка → сервис → интеграция →
-> doctor → обновления → вычистка легаси. Актуально для релиза 6.24.0. Дом
+> doctor → обновления → вычистка легаси. Актуально для релиза 6.24.1. Дом
 > стора — `~/.vesma/` (с 6.0.0; переезд с 5.x описан в
 > [migration-6-0.md](migration-6-0.md)).
 
@@ -147,14 +147,14 @@ podman run -d --name vesma \
   -v vesma-vault:/vault \
   -e VESMA_API__TOTP_MASTER_KEY="${VESMA_API__TOTP_MASTER_KEY}" \
 <!-- version:image -->
-  ghcr.io/vesmaro/vesma:6.24.0
+  ghcr.io/vesmaro/vesma:6.24.1
 <!-- /version:image -->
 
 curl -s http://localhost:8787/health | jq
 ```
 
 <!-- version:tags -->
-Теги: `6.24.0` (фиксированная) · `:latest` (rolling).
+Теги: `6.24.1` (фиксированная) · `:latest` (rolling).
 <!-- /version:tags -->
 
 Полное руководство: [container-deployment.md](../admin/runbooks/container-deployment.md).
@@ -163,7 +163,7 @@ curl -s http://localhost:8787/health | jq
 
 <!-- version:pip -->
 ```bash
-pip install vesma==6.24.0
+pip install vesma==6.24.1
 ```
 <!-- /version:pip -->
 
@@ -1091,4 +1091,4 @@ console-скрипт той установки, которая последне�
 
 ---
 
-_Последнее обновление: 2026-12-24 (релиз 6.24.0)
+_Последнее обновление: 2026-12-25 (релиз 6.24.1)
