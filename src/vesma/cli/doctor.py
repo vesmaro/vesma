@@ -16,12 +16,15 @@ import os
 import sqlite3
 import tomllib
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, get_args
 
 import typer
+import yaml
+from pydantic import BaseModel
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
@@ -111,6 +114,124 @@ def _check_config() -> CheckResult:
         CheckStatus.PASS,
         f"{cfg_path} (valid)",
         extra={"settings": settings},
+    )
+
+
+def _nested_section_model(annotation: Any) -> type[BaseModel] | None:
+    """The BaseModel subclass a Settings section field carries.
+
+    Unwraps ``Optional[...]``/union annotations; plain-dict sections
+    (``policies``, ``components``) and scalars return ``None`` — their
+    sub-keys are arbitrary by type and never skew evidence.
+    """
+    for candidate in (annotation, *get_args(annotation)):
+        if isinstance(candidate, type) and issubclass(candidate, BaseModel):
+            return candidate
+    return None
+
+
+def _config_skew_keys(raw: dict[str, Any]) -> list[str]:
+    """Dotted config keys the CURRENT Settings schema refuses (version-skew).
+
+    The incident class (2026-12-24, kgate): the 6.24.0 daemon wrote its
+    new ``session_ledger`` section into the shared ``config.yaml``; the
+    6.23.5 CLI on the same file died at Settings construction (pydantic
+    ``extra_forbidden``) and the plugin connector died with it — the
+    session only recovered through a CLI self-update. The probe walks the
+    raw yaml against THIS CLI's schema:
+
+    * top-level keys — ``Settings`` is ``extra="forbid"`` (pydantic-
+      settings default), so ANY unknown section is a crash on an older
+      CLI reading the same file;
+    * sub-keys of known sections whose model is itself ``extra="forbid"``
+      — a newer daemon appending knobs into an existing forbid section
+      crashes the older CLI the same way.
+
+    Sections that ignore extras are skipped on purpose: their unknown
+    sub-keys are forward-compatible by design (the honest asymmetry —
+    the daemon can add them, an older CLI will not fall over). The
+    extra modes are read off the models at call time, never assumed.
+    """
+    from vesma.config import Settings
+
+    unknown: list[str] = []
+    fields = Settings.model_fields
+    if Settings.model_config.get("extra", "ignore") == "forbid":
+        unknown.extend(key for key in raw if key not in fields)
+    for key, value in raw.items():
+        section = fields.get(key)
+        if section is None or not isinstance(value, dict):
+            continue
+        model = _nested_section_model(section.annotation)
+        if model is None or model.model_config.get("extra", "ignore") != "forbid":
+            continue
+        unknown.extend(f"{key}.{sub}" for sub in value if sub not in model.model_fields)
+    return unknown
+
+
+def _check_config_skew() -> CheckResult:
+    """Config version-skew: this CLI vs the keys the config file carries.
+
+    The probe complements the Config check (which validates the file
+    AGAINST THIS CLI — it cannot see a file written by a NEWER version
+    without failing on load) by reading the raw yaml and comparing the
+    key SET with the schema. Unknown keys mean a NEWER CLI wrote them:
+    any older CLI on this machine reading the same shared config will
+    refuse to start (the kgate incident class). The detail always names
+    the CLI version (importlib.metadata) and the config schema version —
+    none exists today, so the compare is the key set itself.
+    """
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as dist_version
+
+    from vesma.config import find_config_file
+
+    try:
+        path = find_config_file()
+    except Exception as exc:  # doctor reports, doesn't crash
+        return CheckResult("Config skew", CheckStatus.FAIL, f"config path probe failed: {exc}")
+    if path is None:
+        return CheckResult(
+            "Config skew",
+            CheckStatus.SKIP,
+            "no config file on this profile — built-in defaults, skew not applicable",
+        )
+    cli_version = __version__
+    with suppress(PackageNotFoundError):  # an ephemeral source-tree run keeps __version__
+        cli_version = dist_version("vesma")
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        return CheckResult(
+            "Config skew",
+            CheckStatus.SKIP,
+            f"{path} unreadable ({exc}) — the Config check reports the load "
+            "failure; skew not assessable",
+        )
+    if not isinstance(raw, dict):
+        return CheckResult(
+            "Config skew",
+            CheckStatus.SKIP,
+            f"{path} is not a mapping — skew not assessable",
+        )
+    schema_note = f"CLI v{cli_version}; config schema version: none (key-set compare)"
+    unknown = _config_skew_keys(raw)
+    if unknown:
+        shown = unknown[:8]
+        more = f" (+{len(unknown) - 8} more)" if len(unknown) > 8 else ""
+        listing = ", ".join(shown) + more
+        return CheckResult(
+            "Config skew",
+            CheckStatus.WARN,
+            f"{path} carries keys this CLI does not know ({listing}) — a CLI older "
+            "than the version that introduced them refuses to start on this config "
+            "(pydantic extra_forbidden; the plugin connector dies with it). Update: "
+            f"`vesma self-update --scope user --yes` [{schema_note}]",
+        )
+    return CheckResult(
+        "Config skew",
+        CheckStatus.PASS,
+        f"{path} matches this CLI's schema ({len(raw)} top-level key(s)) [{schema_note}]",
     )
 
 
@@ -1629,6 +1750,130 @@ def _check_agent_wiring() -> CheckResult:
     )
 
 
+def _check_plugin_agents() -> CheckResult:
+    """Check the plugin-carried agents surface (owner word 2026-12-24).
+
+    The incident class this closes: the harness failed to attach the
+    plugin's MCP server and silently DROPPED the pack's plugin-carried
+    subagents, while skills stayed visible — invisible until a session
+    tried to spawn an agent. Per carrier face the check reports every
+    probe class with an honest status:
+
+    * static binding — carrier found, payload ``agents/`` non-empty,
+      manifest declares ``agents`` (a missing declaration alone is a nit,
+      the bundle proof stays the layout fact);
+    * profile resolvability — every payload agent's plugin-form
+      ``mcp__plugin_*`` tools reference a server the plugin's OWN
+      ``mcp.json`` declares (unresolvable = WARN/P2 with the agent name
+      and the missing server);
+    * the dynamic injector plane — read-only GET reproducing the
+      connector shim's probe logic (the shim itself is NEVER executed);
+      ``200/401/403`` = alive, no answer = FAIL — restarting the harness
+      session will NOT help, the plane is a service matter;
+    * the flat-fallback state — a bundling carrier makes stamped flat
+      copies a DUPLICATE (prune class); no bundle makes the flat layer
+      REQUIRED (absent = FAIL «MISSING fallback»).
+
+    Heal boundary (honest by contract): this check only NAMES file-leg
+    recipes (``integration update`` / ``integration prune``); the plane
+    is not healable by this product — the prescription stays «check
+    ``vesma service status``, then restart the harness session».
+    """
+    try:
+        from vesma.cli.integration import (
+            AgentsSurfaceState,
+            PlaneState,
+            agents_surface_report,
+        )
+    except ImportError as exc:
+        return CheckResult("Plugin agents", CheckStatus.FAIL, f"init failed: {exc}")
+
+    try:
+        reports = agents_surface_report()
+    except Exception as exc:  # doctor reports, doesn't crash
+        return CheckResult("Plugin agents", CheckStatus.FAIL, f"probe crashed: {exc}")
+
+    if not reports:
+        return CheckResult(
+            "Plugin agents",
+            CheckStatus.SKIP,
+            "no vesma plugin-carrier faces on this machine — not applicable",
+        )
+
+    rows: list[str] = []
+    fails = 0
+    warns = 0
+    live_rows = 0
+    for report in reports:
+        fragments: list[str] = [f"agents={report.state.value}"]
+        if report.carrier is not None:
+            version = report.carrier.version or "?"
+            fragments.append(f"carrier=v{version}")
+            declares = "yes" if report.declares_agents else "no"
+            fragments.append(f"manifest declares agents: {declares}")
+        if report.profiles:
+            ok = len(report.profiles) - report.unresolvable
+            fragments.append(f"profiles={ok}/{len(report.profiles)} resolvable")
+            for profile in report.profiles:
+                if profile.parse_error:
+                    warns += 1
+                    fragments.append(f"{profile.name}: frontmatter unreadable")
+                for server in profile.missing_servers:
+                    warns += 1
+                    fragments.append(
+                        f"{profile.name}: tool server '{server}' not in the plugin's mcp.json"
+                        " — the harness will refuse this agent's spawn"
+                    )
+                for tool in profile.bare_tools:
+                    warns += 1
+                    fragments.append(
+                        f"{profile.name}: bare tool form '{tool}' — unresolvable under a"
+                        " plugin deployment"
+                    )
+        elif report.state in (AgentsSurfaceState.BUNDLED, AgentsSurfaceState.DUPLICATE):
+            fragments.append("profiles=0 payload agents")
+        if report.flat_stamped:
+            names = ", ".join(report.flat_stamped[:5])
+            extra = len(report.flat_stamped) - 5
+            more = f" (+{extra} more)" if extra > 0 else ""
+            fragments.append(f"flat stamped: {names}{more}")
+        if report.plane.state is PlaneState.ALIVE:
+            fragments.append(f"plane alive (code={report.plane.code}, {report.plane.latency_ms}ms)")
+        elif report.plane.state is PlaneState.UNREACHABLE:
+            fails += 1
+            code_note = f"code={report.plane.code}" if report.plane.code else "no answer"
+            fragments.append(
+                f"plane NOT answering ({code_note}, {report.plane.latency_ms}ms)"
+                " — restarting the harness session will NOT help; check"
+                " `vesma service status` (the injector plane is a service matter,"
+                " not a config edit)"
+            )
+        row = f"{report.face}: " + "; ".join(fragments)
+        if report.recipe:
+            row += f" — {report.recipe}"
+        rows.append(row)
+        if report.state in (AgentsSurfaceState.BUNDLED, AgentsSurfaceState.FALLBACK):
+            live_rows += 1
+        if report.state is AgentsSurfaceState.MISSING:
+            fails += 1
+        if report.state is AgentsSurfaceState.DUPLICATE:
+            warns += 1
+
+    name = "Plugin agents"
+    detail = "; ".join(rows)
+    if fails:
+        return CheckResult(name, CheckStatus.FAIL, detail)
+    if warns:
+        return CheckResult(name, CheckStatus.WARN, detail)
+    if live_rows:
+        return CheckResult(name, CheckStatus.PASS, detail)
+    return CheckResult(
+        name,
+        CheckStatus.SKIP,
+        detail + " — no agents surface applies on this machine",
+    )
+
+
 # ── Paths overview ────────────────────────────────────────────────────────────
 
 
@@ -1789,11 +2034,13 @@ def _run_all_checks() -> list[CheckResult]:
 
     # No-arg checks.
     for check in (
+        _check_config_skew,
         _check_mcp_server,
         _check_integration,
         _check_him_surfaces,
         _check_completion,
         _check_agent_wiring,
+        _check_plugin_agents,
         _check_mcp_transport,
     ):
         try:
