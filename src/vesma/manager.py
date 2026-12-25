@@ -221,6 +221,34 @@ def _derive_feedback_event_id(
 # warning replaces the per-row flood.
 HEAL_CONSECUTIVE_FAILURE_CUTOFF: Final[int] = 10
 
+# Incident 85832c2f (2026-12-25, QA wave leg H): tokenizers 1.0.0 removed
+# ``Tokenizer.enable_truncation``, so ``NanoProvider.__init__`` raised
+# AttributeError on EVERY attempt. The lazy ``embedder`` property
+# re-attempted init on every access and the background processor loop
+# re-logged a full traceback every cycle (~2 min ⇒ 844 journal
+# records/day). These constants are that crash-loop's fix map: repeated
+# init failures back off exponentially (30s → x2, capped at 10 min)
+# instead of retrying each cycle; the process stays alive and the vector
+# leg reports the degraded state through ``stats()["embedding_status"]``.
+EMBEDDER_INIT_BACKOFF_BASE_SEC: Final[float] = 30.0
+EMBEDDER_INIT_BACKOFF_FACTOR: Final[float] = 2.0
+EMBEDDER_INIT_BACKOFF_MAX_SEC: Final[float] = 600.0
+
+
+class EmbedderDegradedError(RuntimeError):
+    """The embedder init path is failing and is in exponential backoff.
+
+    Raised by the :attr:`MemoryManager.embedder` property when a previous
+    init attempt failed (ANY exception on the init path) and the backoff
+    window has not elapsed yet — the caller must treat the VECTOR LEG as
+    unavailable and degrade (skip the pass / FTS-only), never retry init
+    by touching this property again (the backoff owns the retry cadence).
+    The original init failure is chained as ``__cause__``; the manager
+    logs the state transition (ok→degraded, backoff tick, degraded→ok) —
+    consumers catching this error stay silent on the log plane (logging
+    per access was the journal storm of incident 85832c2f).
+    """
+
 
 class _SeamNotBuilt:
     """The «decision seam not built YET» sentinel (ADR-0004 B0 seam).
@@ -658,6 +686,19 @@ class MemoryManager:
         self.vault = VaultManager(settings.vesma.vault_path)
         self.vectors = VectorStore(settings.vesma.data_dir)
         self._embedder: EmbeddingProvider | None = None
+        # Incident 85832c2f — embedder init backoff state (see the
+        # EMBEDDER_INIT_BACKOFF_* constants above): the failure bookkeeping
+        # behind the lazy ``embedder`` property so a repeatedly-failing
+        # init degrades instead of re-attempting (and re-crashing) on
+        # every access. ``_embedder_retry_at`` is a time.monotonic()
+        # deadline; ``_embedder_degraded`` is the ok→degraded transition
+        # flag driving the journal discipline (one line per transition,
+        # not per attempt).
+        self._embedder_init_lock = threading.Lock()
+        self._embedder_init_failures = 0
+        self._embedder_retry_at: float | None = None
+        self._embedder_init_error: str | None = None
+        self._embedder_degraded = False
         # ADR-0032 slice 6 — the project-graph wiring: the sidecar
         # service is built LAZILY on first use (get_codegraph_service,
         # behind the master ``code_graph.enabled`` flag) and the watch
@@ -1151,9 +1192,110 @@ class MemoryManager:
 
     @property
     def embedder(self) -> EmbeddingProvider:
-        if self._embedder is None:
-            self._embedder = create_embedding_provider(self.settings.embedding)
-        return self._embedder
+        """The lazily-built embedder with init-failure backoff.
+
+        First access builds the provider via ``create_embedding_provider``.
+        When a build attempt fails, the incident 85832c2f backoff engages:
+        further accesses raise :class:`EmbedderDegradedError` WITHOUT
+        re-attempting init until the exponential window elapses, then the
+        next access retries once. A success resets the state (degraded→ok
+        transition). The property never leaks the raw init exception —
+        consumers degrade on the typed error alone.
+        """
+        if self._embedder is not None:
+            return self._embedder
+        # Serialize the init path: the processor loop thread and request
+        # threads can hit the lazy build concurrently; without the lock a
+        # racing pair would double-attempt (double backoff tick, double
+        # transition line). Contention is trivial — the fast path above
+        # serves every access once built.
+        with self._embedder_init_lock:
+            if self._embedder is not None:
+                return self._embedder
+            now = time.monotonic()
+            if self._embedder_retry_at is not None and now < self._embedder_retry_at:
+                raise EmbedderDegradedError(
+                    "embedder init degraded "
+                    f"(last error: {self._embedder_init_error}); "
+                    f"next retry in {self._embedder_retry_at - now:.0f}s"
+                )
+            try:
+                provider = create_embedding_provider(self.settings.embedding)
+            except Exception as exc:
+                self._record_embedder_init_failure(exc)
+                retry_in = 0.0
+                if self._embedder_retry_at is not None:
+                    retry_in = max(0.0, self._embedder_retry_at - time.monotonic())
+                raise EmbedderDegradedError(
+                    f"embedder init failed ({self._embedder_init_error}); "
+                    f"next retry in {retry_in:.0f}s"
+                ) from exc
+            self._embedder = provider
+            self._record_embedder_init_recovery()
+            return provider
+
+    def _record_embedder_init_failure(self, exc: Exception) -> None:
+        """Book-keep one init failure: bump attempts, schedule the backoff.
+
+        Journal discipline (incident 85832c2f): the ok→degraded TRANSITION
+        logs ONE error line (with traceback — the only place the original
+        init stack is recorded); each later real retry attempt logs one
+        SHORT warning. Accesses inside the backoff window raise
+        :class:`EmbedderDegradedError` silently.
+        """
+        self._embedder_init_failures += 1
+        self._embedder_init_error = f"{type(exc).__name__}: {exc}"
+        delay = min(
+            EMBEDDER_INIT_BACKOFF_BASE_SEC
+            * EMBEDDER_INIT_BACKOFF_FACTOR ** (self._embedder_init_failures - 1),
+            EMBEDDER_INIT_BACKOFF_MAX_SEC,
+        )
+        self._embedder_retry_at = time.monotonic() + delay
+        if not self._embedder_degraded:
+            self._embedder_degraded = True
+            logger.error(
+                "embedder init failed — vector leg DEGRADED, backing off "
+                "(attempt=%d, next_retry_in=%.0fs, error=%s)",
+                self._embedder_init_failures,
+                delay,
+                self._embedder_init_error,
+                exc_info=True,
+            )
+        else:
+            logger.warning(
+                "embedder still degraded (attempt=%d, next_retry_in=%.0fs, error=%s)",
+                self._embedder_init_failures,
+                delay,
+                self._embedder_init_error,
+            )
+
+    def _record_embedder_init_recovery(self) -> None:
+        """Reset the backoff state after a successful init (degraded→ok)."""
+        if self._embedder_degraded:
+            logger.warning(
+                "embedder init recovered after %d failed attempt(s) — vector leg back to ok",
+                self._embedder_init_failures,
+            )
+        self._embedder_init_failures = 0
+        self._embedder_retry_at = None
+        self._embedder_init_error = None
+        self._embedder_degraded = False
+
+    def _embedder_init_state(self) -> dict[str, Any]:
+        """Counters-only snapshot of the init-backoff state for ``stats()``.
+
+        Never touches the embedder (no init attempt, no backoff side
+        effect) — a pure read of the bookkeeping fields.
+        """
+        retry_in: float | None = None
+        if self._embedder_retry_at is not None:
+            retry_in = round(max(0.0, self._embedder_retry_at - time.monotonic()), 1)
+        return {
+            "init_failed": self._embedder_degraded,
+            "init_error": self._embedder_init_error,
+            "init_retry_in_sec": retry_in,
+            "init_failures": self._embedder_init_failures,
+        }
 
     def close(self) -> None:
         self.stop_background_processor()
@@ -5850,6 +5992,12 @@ class MemoryManager:
                 "provider": self.settings.embedding.provider,
                 "vectors_indexed": vector_count,
                 "degraded": degraded,
+                # Incident 85832c2f — the init-backoff state (read-only
+                # snapshot, never triggers an init attempt): ``init_failed``
+                # is the ok→degraded transition flag, ``init_error`` the
+                # short last-failure string, ``init_retry_in_sec`` the time
+                # left in the current backoff window (None = healthy).
+                **self._embedder_init_state(),
             },
             "processor": {
                 "queue_depth": queue_depth + refine_depth,
@@ -6719,7 +6867,22 @@ class MemoryManager:
         failed = 0
         stale_by_fingerprint = 0
         skipped_quarantined = 0
-        current_fingerprint = self._embedder_fingerprint()
+        try:
+            current_fingerprint = self._embedder_fingerprint()
+        except EmbedderDegradedError:
+            # Incident 85832c2f: the embedder init is in backoff — skip
+            # the pass quietly instead of crashing it every processor
+            # cycle (the manager already logged the transition/tick line;
+            # stats()["embedding_status"] carries the degraded state).
+            # The loop cycle continues; the pass heals once init recovers.
+            return {
+                "checked": 0,
+                "healed": 0,
+                "failed": 0,
+                "stale_by_fingerprint": 0,
+                "skipped_quarantined": 0,
+                "degraded": True,
+            }
         page = max(1, limit)
         offset = 0
         budget_left = limit
@@ -8148,7 +8311,27 @@ class MemoryManager:
             row = self.sqlite.get(memory_id)
             if row is None:
                 continue  # purged between flush and drain
-            result = vectorize_ledger_rows(self, [row], chunk_budget=budget_left)
+            try:
+                result = vectorize_ledger_rows(self, [row], chunk_budget=budget_left)
+            except EmbedderDegradedError:
+                # Incident 85832c2f: embedder init in backoff — the drain
+                # is skipped (the fingerprint probe raised BEFORE any
+                # chunk embed). The popped id returns to the HEAD of the
+                # queue (its original order is restored — it was the only
+                # row taken this cycle) and is served once init recovers.
+                # No traceback here: the manager logged the transition/
+                # tick line already.
+                counters["degraded"] = True
+                with self._ledger_vector_lock:
+                    cap = self._ledger_vector_queue.maxlen
+                    if cap is None or len(self._ledger_vector_queue) < cap:
+                        self._ledger_vector_queue.appendleft(memory_id)
+                    else:
+                        # Queue at capacity: no silent eviction — the row
+                        # falls to the heal backstop (the same net an
+                        # embed failure leaves it to).
+                        self._ledger_vector_dropped += 1
+                break
             budget_left = int(result["budget_left"])
             for key, value in result.items():
                 if key != "budget_left":
@@ -8272,7 +8455,16 @@ class MemoryManager:
                 break
             offset += len(page)
             totals["pages"] += 1
-            result = vectorize_ledger_rows(self, page, chunk_budget=budget_left)
+            try:
+                result = vectorize_ledger_rows(self, page, chunk_budget=budget_left)
+            except EmbedderDegradedError:
+                # Incident 85832c2f: the fingerprint probe inside
+                # ``vectorize_ledger_rows`` raised while the embedder init
+                # is in backoff — stop the heal pass WITHOUT the per-cycle
+                # traceback (the manager owns the journal discipline);
+                # stats()["embedding_status"] shows the degraded state.
+                totals["degraded"] = True
+                break
             budget_left = int(result["budget_left"])
             for key, value in result.items():
                 if key != "budget_left":

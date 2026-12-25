@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A failing embedder init degrades the vector leg instead of crash-looping the service (journal-storm incident 85832c2f)**: tokenizers 1.0.0 removed `Tokenizer.enable_truncation`, so `NanoProvider.__init__` raised on every lazy-init attempt and the background processor loop re-logged a full traceback every ~2 min cycle (844 journal records/day on the affected host). The `MemoryManager.embedder` property (`src/vesma/manager.py`) now owns an init-backoff state: repeated init failures schedule exponential retries (30 s → x2, capped at 10 min — the `EMBEDDER_INIT_BACKOFF_*` module constants are that incident's map), accesses inside the window raise the typed `EmbedderDegradedError` WITHOUT re-attempting init or logging, and the journal discipline is one line per STATE TRANSITION (ok→degraded with the traceback, degraded→ok on recovery) plus one short reminder per real backoff-tick retry — never per access. `stats()["embedding_status"]` carries the degraded state (new read-only fields `init_failed` / `init_error` / `init_retry_in_sec` / `init_failures` alongside the existing `degraded` flag, whose index-emptiness meaning is unchanged; the snapshot never triggers an init attempt). The vector-leg consumers degrade instead of crashing the processor cycle: `heal_stale_embeddings` and both ledger vectorization legs (`drain_ledger_vector_queue` — the popped row id returns to the queue head, `heal_session_ledger_embeddings`) return counters-only `degraded` results, and a successful init resets the flag, the counter and the interval. Pin tests: `tests/test_embedder_init_backoff.py` (exponential schedule + cap, journal discipline, recovery reset, consumer degradation).
+
 ## [6.24.1] — 2026-12-25
 
 ### Fixed
