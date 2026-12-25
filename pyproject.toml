@@ -29,7 +29,13 @@ dependencies = [
     # onnxruntime directly — chromadb is gone from the runtime. These three
     # were transitive via chromadb before and are now direct deps.
     "onnxruntime>=1.20",
-    "tokenizers>=0.21",
+    # Cap below the 1.0 line: tokenizers 1.0.0 (2026-12-15) removed
+    # Tokenizer.enable_truncation/enable_padding, which NanoProvider calls
+    # unconditionally at init — pip-resolved 1.0.x production venvs lost the
+    # embedding leg entirely (journal-storm crash loop, incident card
+    # 85832c2f; the locked 0.22.x line is unaffected). The 1.0-API adaptation
+    # is roadmap R16.1 — lift the cap there.
+    "tokenizers>=0.21,<1.0",
     "huggingface_hub>=0.30",
     # API
     "fastapi>=0.138.0",
