@@ -10,7 +10,7 @@ import logging
 import sqlite3
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn
 
 import typer
 from rich.console import Console
@@ -272,7 +272,7 @@ def _validate_cli_tags(tag_list: list[str], *, strict: bool) -> list[str]:
         console.print(
             "[dim]Pass --tags with at least one project:<slug>, one agent:<slug> and "
             "one vesma:<subtype> tag — e.g. "
-            "--tags 'project:myproj,agent:user,vesma:note'.[/dim]"
+            "--tags 'project:myproj,agent:user,vesma:learning'.[/dim]"
         )
         raise typer.Exit(1) from None
 
@@ -319,7 +319,43 @@ def _dry_run_filter_preview(text: str, tag_list: list[str], config: str | None) 
     console.print("[dim][dry-run] Memory would be saved with these filter stats.[/dim]")
 
 
-@app.command()
+# QA sweep 2026-12-25 (UX-3): a stray dash turns the intended content into an
+# EXTRA positional argument — click aborts with exit 2 and the content is
+# silently NOT saved (verified by search in the QA report). The tail after
+# the click error says so in one line, spelling the correct positional
+# form. No rich bracket markup in the tail (canon a75f6b10) — the literal
+# [flags] survives both the plain and the rich error rendering paths
+# (rich renders the message as a Text, which is never markup-parsed).
+_ADD_NOT_SAVED_TAIL = (
+    # RU operator-facing text by spec (QA sweep 25.12 UX-3); RUF001's
+    # lookalike warning is noise for genuinely Russian words.
+    "⚠ КОНТЕНТ НЕ СОХРАНЁН — контент позиционный, без разделителя: "  # noqa: RUF001
+    "vesma add [flags] 'content'"
+)
+
+
+class _AddUsageContext(typer.Context):
+    """add's click context: extra-argument failures carry the not-saved tail.
+
+    click's extra-argument abort (exit 2) rendered only
+    "Got unexpected extra argument(s) ..." — no hint that the intended
+    content was dropped. The tail rides the error message itself, so it
+    appears wherever the error does.
+    """
+
+    def fail(self, message: str) -> NoReturn:
+        if message.startswith("Got unexpected extra argument"):
+            super().fail(f"{message}\n{_ADD_NOT_SAVED_TAIL}")
+        super().fail(message)
+
+
+class _AddCommand(typer.core.TyperCommand):
+    """add's command class — installs :class:`_AddUsageContext`."""
+
+    context_class = _AddUsageContext
+
+
+@app.command(cls=_AddCommand)
 def add(
     content: str = typer.Argument(None, help="Text content to remember"),
     title: str = typer.Option(None, "--title", "-t"),
@@ -650,13 +686,34 @@ def search(
     """
     from vesma.models import MemoryStatus
 
+    # QA sweep 2026-12-25 (B-10): a negative --limit used to pass through
+    # to SQLite, where ``LIMIT -5`` silently means "no limit" — a
+    # non-positive limit is refused as a usage error instead. 0 is
+    # refused too: the flag means "max results" over a default of 10, so
+    # there is no honest "unlimited" reading to map 0 onto.
+    if limit < 1:
+        raise typer.BadParameter(
+            f"limit must be a positive integer, got {limit}",
+            param_hint="--limit",
+        )
     mgr = get_manager(config)
     # Input boundary: normalize legacy mnemos:* spellings so an old-style
     # filter matches the canonical vesma:* tags (exact-match filter).
     tag_list = (
         normalize_tag_aliases([t.strip() for t in tags.split(",") if t.strip()]) if tags else None
     )
-    status_enum = MemoryStatus(status) if status else None
+    if status is not None:
+        # QA sweep 2026-12-25 (B-8): a bogus value escaped as a raw
+        # ValueError traceback; name the valid values instead (the
+        # workflow set --to error form).
+        try:
+            status_enum = MemoryStatus(status)
+        except ValueError:
+            valid_statuses = " | ".join(s.value for s in MemoryStatus)
+            console.print(f"[red]✗[/red] unknown --status {status!r} — valid: {valid_statuses}")
+            raise typer.Exit(1) from None
+    else:
+        status_enum = None
     results = mgr.search(
         query=query,
         tags=tag_list,
@@ -1822,13 +1879,23 @@ def reindex_cmd(
 
     Re-embeds every published memory and upserts into the vector store.
     Use after enabling embeddings or switching embedding models.
+
+    A failed row prints ``[failed] <id>: <error>`` (QA sweep 2026-12-25,
+    B-4) and the command exits 1 when any row failed — the previous green
+    exit-0 on partial failure hid broken re-indexing from scripts.
     """
     mgr = get_manager(config)
     result = mgr.rebuild_vector_index(batch_size=batch_size)
     console.print(f"  [cyan]total: {result['total']}[/cyan]")
     console.print(f"  [green]indexed: {result['indexed']}[/green]")
     console.print(f"  [red]failed: {result['failed']}[/red]")
+    for failure in result.get("failures", []):
+        # markup=False: the reason text is data (bracket-eating class,
+        # map a75f6b10) and the [failed] marker itself is literal text.
+        console.print(f"  [failed] {failure['id']}: {failure['error']}", markup=False)
     mgr.close()
+    if result["failed"] > 0:
+        raise typer.Exit(1)
 
 
 # ── search v2 maintenance (issue #313) ──────────────────────────────────────

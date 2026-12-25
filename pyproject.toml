@@ -379,6 +379,10 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "RUF"]
 # mask_text() (ADR-0056 baseline verdicts are RU words) — Cyrillic IS the
 # tested content, same rationale class as above.
 "tests/test_w5_audit_tool.py" = ["RUF001"]
+# tests/test_cli_error_honesty_sweep.py: pins the RU operator-facing tail
+# "⚠ КОНТЕНТ НЕ СОХРАНЁН …" (QA sweep 2026-12-25 UX-3) verbatim — Cyrillic
+# IS the pinned content, same rationale class as above.
+"tests/test_cli_error_honesty_sweep.py" = ["RUF001", "RUF002"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

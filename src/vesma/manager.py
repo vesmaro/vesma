@@ -6970,6 +6970,7 @@ class MemoryManager:
         skipped_quarantined = len(published) - len(eligible)
         indexed = 0
         failed = 0
+        failures: list[dict[str, str]] = []
         for i in range(0, len(eligible), batch_size):
             batch = eligible[i : i + batch_size]
             for mem in batch:
@@ -6979,6 +6980,11 @@ class MemoryManager:
                 except Exception as exc:
                     logger.warning("rebuild_vector_index: failed for %s: %s", mem.id[:8], exc)
                     failed += 1
+                    # QA sweep 2026-12-25 (B-4): the failure reason used to be
+                    # logged only — the operator saw ``failed: 1`` with no
+                    # cause and a green exit. Collect per-entry reasons for
+                    # the CLI's ``[failed] <id>: <error>`` lines.
+                    failures.append({"id": mem.id, "error": str(exc)})
 
         logger.info(
             "rebuild_vector_index: indexed=%d failed=%d skipped_quarantined=%d total=%d",
@@ -6992,6 +6998,7 @@ class MemoryManager:
             "indexed": indexed,
             "failed": failed,
             "skipped_quarantined": skipped_quarantined,
+            "failures": failures,
         }
 
     def backfill_embedding_ids(
