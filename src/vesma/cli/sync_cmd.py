@@ -138,7 +138,16 @@ def sync_import_cmd(
     )
 
     label = "Dry-run" if dry_run else "Imported"
-    console.print(f"[green]✓[/green] {label}: {result.records_imported} records")
+    if result.errors:
+        # QA sweep 2026-12-25 (B-13): the ✓ checkmark on a failed import
+        # read as success while the error block below said otherwise —
+        # a failed batch answers with ⚠ and the error count instead.
+        console.print(
+            f"[yellow]⚠[/yellow] {label}: {result.records_imported} records "
+            f"(with {len(result.errors)} error(s))"
+        )
+    else:
+        console.print(f"[green]✓[/green] {label}: {result.records_imported} records")
     console.print(f"  skipped: {result.records_skipped}")
     if result.format_version:
         console.print(f"  format_version: {result.format_version}")

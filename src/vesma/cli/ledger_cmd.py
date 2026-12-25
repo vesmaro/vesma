@@ -36,6 +36,7 @@ from rich.table import Table
 from vesma.cli._manager import get_manager
 from vesma.session_ledger import (
     LedgerCloseForbiddenError,
+    LedgerDisabledError,
     is_session_ledger_row,
     ledger_serving_stats,
     ledger_ttl_stats,
@@ -145,17 +146,32 @@ def verify(
     config: Annotated[str | None, typer.Option("--config", help="Config file path")] = None,
     project: Annotated[str, typer.Option("--project", help="Project slug")] = "",
 ) -> None:
-    """Byte-verify one session's ledger rows (exit 1 on mismatch).
+    """Byte-verify one session's ledger rows (exit 1 on mismatch or no rows).
 
     Recomputes every row's SHA-256 over the bytes at rest and compares
     against the minted ledger.content_hash — the zero-loss check the
     compact flow relies on; a mismatch exits 1 and names the rows.
+
+    A session with ZERO ledger rows exits 1 with a warning, not a green
+    ``ok rows=0``: the store keeps no session registry, so rows=0 means
+    the id is missing, never flushed, or purged — in every case there is
+    nothing to verify and the verification gate must not answer ok on an
+    empty proof object (QA sweep 2026-12-25, B-12). A flushed session
+    always carries rows (flush refuses an empty batch), so there is no
+    "exists but empty" state to distinguish.
     """
     mgr = get_manager(config)
     if not project:
         console.print("[red]--project is required[/red]")
         raise typer.Exit(1)
     result = mgr.ledger_verify(project=project, session=session)
+    if result["rows"] == 0:
+        console.print(
+            f"[yellow]no ledger rows[/yellow] rows=0 for project={project!r} "
+            f"session={session!r} — the session is missing, was never flushed, "
+            "or was purged; nothing to verify"
+        )
+        raise typer.Exit(1)
     if result["ok"]:
         console.print(
             f"[green]ok[/green] rows={result['rows']} bytes={result['bytes']} "
@@ -237,6 +253,12 @@ def close(
         raise typer.Exit(1)
     try:
         receipt = mgr.ledger_close(project=project, agent=agent, session=session, close_note=note)
+    except LedgerDisabledError as exc:
+        # QA sweep 2026-12-25 (B-3): the disabled refusal escaped as a raw
+        # traceback; the typed message carries the enable remediation, so
+        # print it cleanly and exit 1 like the forbidden case.
+        console.print(f"[red]close refused[/red] {exc}")
+        raise typer.Exit(1) from exc
     except LedgerCloseForbiddenError as exc:
         console.print(f"[red]close refused[/red] {exc}")
         raise typer.Exit(1) from exc

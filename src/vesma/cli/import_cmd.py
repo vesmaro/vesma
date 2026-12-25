@@ -96,7 +96,15 @@ def import_cmd(
     )
 
     label = "Dry run" if dry_run else "Imported"
-    console.print(f"[green]✓[/green] {label}: {result.imported}")
+    if result.errors:
+        # QA sweep 2026-12-25 (B-13): the ✓ checkmark on a failed import
+        # read as success while the error block below said otherwise —
+        # a failed batch answers with ⚠ and the error count instead.
+        console.print(
+            f"[yellow]⚠[/yellow] {label}: {result.imported} (with {len(result.errors)} error(s))"
+        )
+    else:
+        console.print(f"[green]✓[/green] {label}: {result.imported}")
     console.print(f"  skipped: {result.skipped}, updated: {result.updated}")
     if result.format_version:
         console.print(f"  format_version: {result.format_version}")
