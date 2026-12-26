@@ -1,0 +1,65 @@
+name: Upstream currency audit (hub mirror)
+
+# Зеркало hub-аудита (D10) для случая, когда хаб-аккаунт (Korrnals) заблокирован.
+# Инструменты и манифест тянутся из публичного raw хаба; дрейф -> issue здесь.
+# Постоянный guards-контекст: ADR-0005, ADR-0006, docs/adr/0006-vscode-plugin-mcp-lifecycle.md.
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: upstream-currency-audit-mirror
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch audit tool + hub manifest (public raw)
+        run: |
+          curl -fsSL -o upstream_currency.py https://raw.githubusercontent.com/Korrnals/agent-plugins/main/tools/upstream_currency.py
+          curl -fsSL -o marketplace.json https://raw.githubusercontent.com/Korrnals/agent-plugins/main/marketplace.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run audit
+        run: |
+          set -o pipefail
+          python3 upstream_currency.py audit --json > currency-audit.json; rc=$?
+          echo "audit exit: $rc (0 ok / 2 drift / 3 uncertain / 1 tool error)"
+          cat currency-audit.json
+
+      - name: File drift issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, urllib.request
+
+          rows = json.load(open("currency-audit.json")).get("results", [])
+          drift = [r for r in rows if r.get("status") == "drift"]
+          if not drift:
+              print("no drift — no issue")
+              raise SystemExit(0)
+          table = "| plugin | hub | upstream | source |\n|---|---|---|---|\n"
+          table += "\n".join(f"| {r['plugin']} | {r['hub']} | {r['upstream']} | {r['source']} |" for r in drift)
+          title = "Upstream currency drift (daily audit)"
+          req = urllib.request.Request(
+              "https://api.github.com/repos/vesmaro/vesma/issues?labels=currency-drift",
+              data=json.dumps({"title": title, "body": f"Drift detected by the daily audit:\n\n{table}\n\nHub release train should sync these payloads (SEAM)."}).encode(),
+              headers={"Authorization": f"token {__import__('os').environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "User-Agent": "audit-mirror"},
+              method="POST")
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  print("issue created:", r.status)
+          except Exception as e:
+              print("issue create failed:", e)
+          PYEOF
