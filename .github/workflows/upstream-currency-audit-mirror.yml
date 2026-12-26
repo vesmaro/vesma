@@ -50,7 +50,7 @@ jobs:
               print("no drift — no issue")
               raise SystemExit(0)
           table = "| plugin | hub | upstream | source |\n|---|---|---|---|\n"
-          table += "\n".join(f"| {r['plugin']} | {r['hub']} | {r['upstream']} | {r['source']} |" for r in drift)
+          table += "\n".join(f"| {r['plugin']} | {r['hub_version']} | {r['upstream_version']} | {r['source']} |" for r in drift)
           title = "Upstream currency drift (daily audit)"
           req = urllib.request.Request(
               "https://api.github.com/repos/vesmaro/vesma/issues?labels=currency-drift",
