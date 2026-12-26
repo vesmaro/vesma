@@ -89,6 +89,7 @@ keeps ``vesma:rule`` / ``vesma:decision`` as the only lane selectors.
 from __future__ import annotations
 
 import hashlib
+import hmac
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
@@ -283,28 +284,46 @@ def sector_sort_key(lane: str) -> tuple[int, int, str]:
     return (SECTOR_ORDER.index(sector_of(lane)), lane_index, lane_name)
 
 
-def compute_sector_chain(texts: list[str], sectors: list[str]) -> dict[str, str]:
-    """Per-sector SHA-256 chain over the assembled prefix (R14.7; the R8
+def compute_sector_chain(texts: list[str], sectors: list[str], *, key: bytes) -> dict[str, str]:
+    """Per-sector KEYED chain over the assembled prefix (R14.7; the R8
     per-sector hit-rate surface of verdict 7343829e).
 
     ``texts`` and ``sectors`` are the parallel FINAL-ORDER block texts
     (provenance line + content — the exact bytes the budget stage joined
-    into the assembled text) and their sector values. The chain folds
-    ``sha256(prev_digest || sector_segment)`` with each segment joined
-    like the assembled text (``"\\n\\n"``): ``chain_s1`` pins S1's
-    bytes, ``chain_s2`` pins S1+S2, ``chain_s3`` pins the whole
-    sequence — the deepest chain equal across two assemblies of one
-    session measures the stable prefix depth (the R8 P50/P95 per
+    into the assembled text) and their sector values; ``key`` is the
+    per-install HMAC key — the SAME ``hkey`` the vitals plane's
+    ``MetricsStore.fingerprint`` uses (sink.py precedent). The chain
+    folds ``HMAC-SHA256(key, prev_digest || sector_segment)`` with each
+    segment joined like the assembled text (``"\\n\\n"``): ``chain_s1``
+    pins S1's bytes, ``chain_s2`` pins S1+S2, ``chain_s3`` pins the
+    whole sequence — the deepest chain equal across two assemblies of
+    one session measures the stable prefix depth (the R8 P50/P95 per
     project+agent surface; the provider's ``cache_read`` tokens are the
     single point-of-failure signal, the chain is the per-sector
     diagnostic).
 
+    KEYED, not a plain digest (SecEng gate 2026-12-27): the chains
+    never leave the install, so comparing them across installs is NOT
+    a use case — and a keyed fold closes the offline oracle of the
+    first link (an unkeyed digest of the S1 prefix would let an
+    observer verify guesses about the stable prefix bytes offline).
+    The SAME primitive and key as ``fingerprint`` keep the plane's
+    crypto story single. When the vitals plane is OFF (no store, no
+    key file) the caller supplies a fresh random key — chains stay
+    self-consistent within one assembly but are honestly NOT
+    comparable across assemblies; no install-external comparison ever
+    exists to break.
+
     16-hex truncation: 64 diagnostic bits, and it fits the vitals
-    sidecar's capped-string projection unchanged. PURE function — no
-    store access, no write: per the M10a rule the sidecar write happens
-    only at the hooks/MCP boundary (``record_assemble_vitals``), never
-    inside the assemble pipeline.
+    sidecar's capped-string projection (which additionally re-validates
+    the ``^[0-9a-f]{16}$`` shape at the gate). PURE function — no store
+    access, no write: per the M10a rule the sidecar write happens only
+    at the hooks/MCP boundary (``record_assemble_vitals``), never
+    inside the assemble pipeline. The key itself NEVER appears in the
+    output.
     """
+    if not key or not isinstance(key, (bytes, bytearray)):
+        raise ValueError("sector chain key must be non-empty bytes (the per-install hkey)")
     segments: dict[str, list[str]] = {sector.value: [] for sector in SECTOR_ORDER}
     for text, sector_value in zip(texts, sectors, strict=True):
         segments.setdefault(sector_value, []).append(text)
@@ -312,7 +331,7 @@ def compute_sector_chain(texts: list[str], sectors: list[str]) -> dict[str, str]
     chain: dict[str, str] = {}
     for sector in SECTOR_ORDER:
         segment = "\n\n".join(segments[sector.value])
-        digest = hashlib.sha256(digest + segment.encode("utf-8")).digest()
+        digest = hmac.new(bytes(key), digest + segment.encode("utf-8"), hashlib.sha256).digest()
         chain[sector.value] = digest.hex()[:16]
     return chain
 

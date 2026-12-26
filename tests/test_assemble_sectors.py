@@ -27,6 +27,7 @@ Acceptance map (ratified contract invariant → test):
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import sqlite3
 import tempfile
@@ -54,6 +55,7 @@ from vesma.lanes import (
 )
 from vesma.manager import MemoryManager
 from vesma.metrics.schema import SIDECAR_FILENAME
+from vesma.metrics.sink import _project_stage_stats
 from vesma.models import Memory, MemoryCreate, MemorySource, MemoryStatus
 
 PROJECT = "sec-proj"
@@ -397,24 +399,54 @@ class TestConfigGuard:
                 mgr.close()
 
 
-# ── Invariant 5: the SHA chain (pure unit + boundary-only write) ──────────────
+# ── Invariant 5: the keyed chain (pure unit + boundary-only write) ────────────
 
 
 class TestSectorChain:
-    def test_chain_unit_vectors(self) -> None:
-        chain = compute_sector_chain(["a", "b", "c"], ["s1", "s2", "s3"])
-        d1 = hashlib.sha256(b"a").digest()
+    def test_chain_unit_vectors_keyed_fold(self) -> None:
+        """The fold is HMAC-SHA256 keyed with the per-install hkey (the
+        fingerprint precedent): chain_sN = HMAC(key, prev || segment)."""
+        key = bytes(range(32))
+        chain = compute_sector_chain(["a", "b", "c"], ["s1", "s2", "s3"], key=key)
+        d1 = hmac.new(key, b"a", hashlib.sha256).digest()
         assert chain["s1"] == d1.hex()[:16]
-        d2 = hashlib.sha256(d1 + b"b").digest()
+        d2 = hmac.new(key, d1 + b"b", hashlib.sha256).digest()
         assert chain["s2"] == d2.hex()[:16]
-        d3 = hashlib.sha256(d2 + b"c").digest()
+        d3 = hmac.new(key, d2 + b"c", hashlib.sha256).digest()
         assert chain["s3"] == d3.hex()[:16]
 
+    def test_chain_is_keyed_not_a_plain_digest(self) -> None:
+        """SecEng P3#1: a different key yields a different chain, and the
+        first link is NOT the unkeyed sha256 of the segment — the
+        offline oracle of the stable prefix bytes is closed."""
+        content = ["prefix-bytes-a", "prefix-bytes-b"]
+        chain_a = compute_sector_chain(content, ["s1", "s2"], key=bytes(32))
+        chain_b = compute_sector_chain(content, ["s1", "s2"], key=b"k" * 32)
+        assert chain_a["s1"] != chain_b["s1"]
+        assert chain_a["s1"] != hashlib.sha256(content[0].encode()).hexdigest()[:16]
+        # same key → same chain (deterministic for one install)
+        assert chain_a == compute_sector_chain(content, ["s1", "s2"], key=bytes(32))
+
+    def test_chain_requires_non_empty_key(self) -> None:
+        with pytest.raises(ValueError, match="non-empty bytes"):
+            compute_sector_chain(["a"], ["s1"], key=b"")
+
     def test_chain_s3_change_preserves_upstream(self) -> None:
-        base = compute_sector_chain(["a", "b", "c"], ["s1", "s2", "s3"])
-        other = compute_sector_chain(["a", "b", "X"], ["s1", "s2", "s3"])
+        base = compute_sector_chain(["a", "b", "c"], ["s1", "s2", "s3"], key=b"k" * 32)
+        other = compute_sector_chain(["a", "b", "X"], ["s1", "s2", "s3"], key=b"k" * 32)
         assert base["s1"] == other["s1"] and base["s2"] == other["s2"]
         assert base["s3"] != other["s3"]
+
+    def test_sink_gate_drops_drifted_chain_format(self) -> None:
+        """SecEng P3#2: the sink projection admits chain values ONLY in
+        the produced format (16 lowercase hex) — a hypothetical future
+        producer drift is refused at the gate, not just by a test."""
+        good = "a" * 16
+        projected = _project_stage_stats({"sectors": {"chain_s1": good}})
+        assert projected["sectors.chain_s1"] == good
+        for drifted in ("Z" * 16, "a" * 17, "a" * 15, "0x1234567890abcdef", "a" * 16 + " "):
+            projected = _project_stage_stats({"sectors": {"chain_s1": drifted}})
+            assert "sectors.chain_s1" not in projected
 
     def test_chain_recorded_only_at_the_boundary(self, tmp_path: Path) -> None:
         """M10a: the pipeline computes the chain into stats and writes

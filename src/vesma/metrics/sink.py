@@ -194,6 +194,14 @@ _ENUM_STR_PATHS = frozenset(
     }
 )
 
+#: VESMA-R14.7 (SecEng gate 2026-12-27) — the chain paths admit ONLY
+#: the produced format: 16 lowercase hex. A hypothetical future
+#: producer drift is refused HERE, at the gate, not just by a test
+#: (the allowlist alone would admit any ≤32-char string on these
+#: paths). Keyed digests leak nothing about the key or the bytes.
+_SECTOR_CHAIN_PATHS = frozenset({"sectors.chain_s1", "sectors.chain_s2", "sectors.chain_s3"})
+_SECTOR_CHAIN_RE = re.compile(r"^[0-9a-f]{16}$")
+
 #: Phase C usage-loop limits (docs/architecture.md §2 ``usage_reports``).
 #: The usage report is the ONLY client-supplied write into the plane —
 #: every harness may call it — so its inputs are validated like hostile
@@ -265,6 +273,12 @@ def _project_stage_stats(stats: dict[str, Any]) -> dict[str, Any]:
                 ]
                 continue
             if self_ok and path in _ENUM_STR_PATHS and isinstance(value, str):
+                if path in _SECTOR_CHAIN_PATHS and not _SECTOR_CHAIN_RE.match(value):
+                    # VESMA-R14.7 — drifted chain format refused at the
+                    # gate (the only chain producer is the keyed fold,
+                    # 16 lowercase hex; anything else is a bug, not
+                    # telemetry).
+                    continue
                 out[path] = value[:_STR_VALUE_LIMIT]
                 continue
             if isinstance(value, dict):
@@ -298,6 +312,17 @@ class MetricsStore(VerbLedgerMixin):
         self._bootstrap_lock = threading.Lock()
         self._closed = False
         self._hmac_key = hmac_key if hmac_key is not None else self._load_or_create_key()
+
+    @property
+    def hmac_key(self) -> bytes:
+        """The per-install HMAC key, READ-ONLY for keyed consumers.
+
+        VESMA-R14.7 (SecEng gate 2026-12-27): the sector chain fold in
+        ``vesma/lanes.compute_sector_chain`` folds with this SAME key —
+        one install key, one crypto story for the plane. The key never
+        appears in any output, log or serialized row.
+        """
+        return self._hmac_key
 
     # ── Key management (key lives OUTSIDE the sidecar) ───────────────────
 

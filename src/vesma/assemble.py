@@ -128,6 +128,7 @@ narrow the per-call assembled tail and nothing else):
 from __future__ import annotations
 
 import logging
+import secrets
 import uuid
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -795,6 +796,7 @@ def _budget_stage(
     session_lane_budget_tokens: int | None = None,
     session_lane_max_blocks: int | None = None,
     sectors_enabled: bool = False,
+    sector_chain_key: bytes | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     """Greedy rank-ordered inclusion of whole provenance-wrapped blocks.
 
@@ -985,15 +987,21 @@ def _budget_stage(
             "tokens_used": session_lane_tokens_used,
         }
     if sectors_enabled:
-        # VESMA-R14.7 — per-sector spend/skip counters + the SHA-256
-        # prefix chain over the FINAL block sequence. PURE computation:
-        # the sidecar write happens only at the hooks/MCP boundary
-        # (manager.record_assemble_vitals → sink allowlist), never here
-        # (the M10a no-sidecar-write rule). The key rides only on the
-        # knob-on path; assemble_context hoists it into
-        # ``stats.sectors``.
+        # VESMA-R14.7 — per-sector spend/skip counters + the KEYED
+        # prefix chain over the FINAL block sequence. The fold key is
+        # the SAME per-install hkey the vitals plane's fingerprint uses
+        # (SecEng gate 2026-12-27: keyed closes the offline oracle of
+        # the first link; cross-install chain comparison is not a use
+        # case); when the vitals plane is OFF (no store, no key) the
+        # chain degrades to an EPHEMERAL random key — self-consistent
+        # within this assembly, honestly not comparable across
+        # assemblies. PURE computation: the sidecar write happens only
+        # at the hooks/MCP boundary (manager.record_assemble_vitals →
+        # sink allowlist), never here (the M10a no-sidecar-write rule).
         sector_values = [str(blk["sector"]) for blk in included]
-        chain = compute_sector_chain(texts, sector_values)
+        chain = compute_sector_chain(
+            texts, sector_values, key=sector_chain_key or secrets.token_bytes(32)
+        )
         stats["sectors"] = {
             "blocks_s1": sector_values.count(Sector.S1_SESSION_STABLE.value),
             "blocks_s2": sector_values.count(Sector.S2_PHASE_STABLE.value),
@@ -1286,6 +1294,7 @@ def assemble_context(
         session_lane_budget_tokens=lane_budget_tokens,
         session_lane_max_blocks=lane_max_blocks,
         sectors_enabled=sectors_enabled,
+        sector_chain_key=(mgr._vitals_store.hmac_key if mgr._vitals_store is not None else None),
     )
     sector_stats = budget_stats.pop("sectors", None)
     if session_lane_stats is not None:
