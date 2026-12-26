@@ -33,8 +33,8 @@ jobs:
       - name: Run audit
         run: |
           set -o pipefail
-          python3 upstream_currency.py audit --json > currency-audit.json; rc=$?
-          echo "audit exit: $rc (0 ok / 2 drift / 3 uncertain / 1 tool error)"
+          python3 upstream_currency.py audit --json > currency-audit.json || rc=$?
+          echo "audit exit: ${rc:-0} (0 ok / 2 drift / 3 uncertain / 1 tool error)"
           cat currency-audit.json
 
       - name: File drift issue
