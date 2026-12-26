@@ -727,6 +727,33 @@ class LanesConfig(BaseModel):
         return self
 
 
+class SectorsConfig(BaseModel):
+    """VESMA-R14.7 — the cache-first sector template (archcom 2026-12-21
+    verdict 7343829e; owner ratification 0148ef78).
+
+    Sectors are VIEWS over the ADR-0025 retrieval lanes (zero new SQL —
+    the C1 lane-add ≤50 ms discipline): S1 session-stable = the
+    deterministic rules/decisions lanes (~15% of budget, hard cap, the
+    prefix), S2 phase-stable = the knowledge lane (the residual, ≥60%
+    by construction), S3 per-turn = the session/foreign tail lanes
+    (~25%, hard cap, the tail). Under the knob the deterministic lanes
+    present APPEND-ONLY oldest-first, so a mid-session governance
+    addition extends the S1 tail instead of rewriting the prefix head.
+
+    ONE switch, default OFF — with ``enabled=False`` the assemble code
+    path is byte-identical to the pre-R14.7 pipeline (no sector sort
+    composition, no sector budget partition, no ``sector`` block field,
+    no ``stats.sectors`` telemetry; pinned). Requires ``lanes.enabled``
+    — a sector without lanes has no legs to view; enforced at the
+    assemble point of use (the LanesConfig mutex discipline). The
+    repo-map / tool-palette / beacon knobs are NOT touched by this
+    template — flipping walk/palette is a separate post-R16 decision.
+    Canonical env override: ``VESMA_SECTORS__ENABLED=true``.
+    """
+
+    enabled: bool = False
+
+
 class SessionLedgerConfig(BaseModel):
     """VESMA-R14.1 — Session Context Ledger (archcom 2026-12-21, verdicts
     edea66ac + 7343829e, ratified by the owner 2026-12-21; contract
@@ -2213,6 +2240,7 @@ class Settings(BaseSettings):
     ccr: CCRConfig = CCRConfig()
     hooks: HooksConfig = HooksConfig()
     lanes: LanesConfig = LanesConfig()
+    sectors: SectorsConfig = SectorsConfig()
     session_ledger: SessionLedgerConfig = SessionLedgerConfig()
     cache_aligner: CacheAlignerConfig = CacheAlignerConfig()
     output_style: OutputStyleConfig = OutputStyleConfig()

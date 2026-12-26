@@ -30,6 +30,17 @@ byte-stable prefix between assemblies of one session is the KV-cache
 hypothesis H2 surface (E0 §2.2). Lane order is fixed:
 ``rules → decisions → knowledge``.
 
+VESMA-R14.7 — the sector template (C4, archcom 2026-12-21 verdict
+7343829e, owner ratification 0148ef78): when ``SectorsConfig.enabled``
+is on, the SAME lanes are VIEWED as three cache sectors ordered by
+change frequency — S1 session-stable (rules/decisions, ~15% budget,
+the prefix), S2 phase-stable (knowledge, the ≥60% residual), S3
+per-turn (session/foreign tail, ~25%). Sectors are views only: no
+storage, no producer, ZERO new SQL (the C1 discipline); the
+deterministic lanes flip to an append-only oldest-first presentation
+under the knob; knob-off output is byte-identical to the pre-R14.7
+pipeline (pinned). See the ``Sector`` section below.
+
 Tag contract: CLOSED. ``area:`` is NOT added to
 ``ALLOWED_OPTIONAL_PREFIXES``; the closed ``VESMA_TAG_SUBTYPES`` set
 keeps ``vesma:rule`` / ``vesma:decision`` as the only lane selectors.
@@ -77,6 +88,7 @@ keeps ``vesma:rule`` / ``vesma:decision`` as the only lane selectors.
 
 from __future__ import annotations
 
+import hashlib
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
@@ -201,6 +213,110 @@ def assert_foreign_lanes_tail_only(lane_values: list[str]) -> None:
             )
 
 
+# ── VESMA-R14.7 — the sector template (C4): views over the lanes ─────────────
+#
+# Archcom 2026-12-21 verdict 7343829e (owner ratification 0148ef78): the
+# context is laid out in THREE sectors ordered by change frequency —
+# S1 session-stable (the owner's «долгосрочный»), S2 phase-stable
+# («семантический»), S3 per-turn («оперативный»). Sectors are VIEWS over
+# the ADR-0025 lanes above: no storage, no producer, ZERO new SQL (the C1
+# lane-add ≤50 ms discipline). The knob (``SectorsConfig.enabled``) is
+# off by default and the knob-off output is byte-identical to the
+# pre-R14.7 pipeline (pinned). The repo-map / tool-palette / beacon text
+# sections are deliberately NOT sector placement targets here (the
+# walk/palette knobs stay off — flipping them is a separate post-R16
+# decision, not part of this slice).
+
+
+class Sector(StrEnum):
+    """Cache sectors. The ``s1``/``s2``/``s3`` values are the stable
+    telemetry ids; the owner's Russian names are synonyms for the same
+    three sectors (verdict 7343829e)."""
+
+    S1_SESSION_STABLE = "s1"
+    S2_PHASE_STABLE = "s2"
+    S3_PER_TURN = "s3"
+
+
+#: Sector order, stable → volatile. THE order is the contract: the
+#: invalidation invariant reads "a byte change in sector N destroys only
+#: the suffix ≥ N" — per-turn churn must stay behind stable bytes.
+SECTOR_ORDER: Final[tuple[Sector, ...]] = (
+    Sector.S1_SESSION_STABLE,
+    Sector.S2_PHASE_STABLE,
+    Sector.S3_PER_TURN,
+)
+
+#: Budget shares of the caller budget (verdict: S1/S2/S3 = 15/≥60/25%).
+#: S1 and S3 are HARD caps; S2 spends the residual with S3's share held
+#: back — at least 60% by construction, growing when S1 underuses its
+#: share. Whole-block inclusion may underspend any allowance.
+SECTOR_S1_SHARE: Final[float] = 0.15
+SECTOR_S3_SHARE: Final[float] = 0.25
+
+#: The lane → sector view (the SSE facet). Deterministic governance
+#: lanes are the session-stable prefix; the RRF knowledge lane is the
+#: phase-stable middle; EVERY other lane value (``session`` today,
+#: ``synthesized``/future awareness/peer) is per-turn tail — an unknown
+#: lane must land in S3, never inside the stable prefix (same discipline
+#: as ``lane_sort_key``'s tail mapping).
+SECTOR_BY_LANE: Final[dict[str, Sector]] = {
+    Lane.RULES.value: Sector.S1_SESSION_STABLE,
+    Lane.DECISIONS.value: Sector.S1_SESSION_STABLE,
+    Lane.KNOWLEDGE.value: Sector.S2_PHASE_STABLE,
+}
+
+
+def sector_of(lane: str) -> Sector:
+    """The sector view of one lane value (total: unknown → S3 tail)."""
+    return SECTOR_BY_LANE.get(lane, Sector.S3_PER_TURN)
+
+
+def sector_sort_key(lane: str) -> tuple[int, int, str]:
+    """Budget-stage sort key composing the sector view over the lane key:
+    ``(sector order, lane order, lane)`` — the verdict's ``(sector,
+    lane, score)`` composition (the score leg is appended by the
+    caller). Monotone in :func:`lane_sort_key`, so the resulting order
+    equals the lanes-only order (pinned by tests) — sectors partition
+    the sequence, they never reshuffle it."""
+    lane_index, lane_name = lane_sort_key(lane)
+    return (SECTOR_ORDER.index(sector_of(lane)), lane_index, lane_name)
+
+
+def compute_sector_chain(texts: list[str], sectors: list[str]) -> dict[str, str]:
+    """Per-sector SHA-256 chain over the assembled prefix (R14.7; the R8
+    per-sector hit-rate surface of verdict 7343829e).
+
+    ``texts`` and ``sectors`` are the parallel FINAL-ORDER block texts
+    (provenance line + content — the exact bytes the budget stage joined
+    into the assembled text) and their sector values. The chain folds
+    ``sha256(prev_digest || sector_segment)`` with each segment joined
+    like the assembled text (``"\\n\\n"``): ``chain_s1`` pins S1's
+    bytes, ``chain_s2`` pins S1+S2, ``chain_s3`` pins the whole
+    sequence — the deepest chain equal across two assemblies of one
+    session measures the stable prefix depth (the R8 P50/P95 per
+    project+agent surface; the provider's ``cache_read`` tokens are the
+    single point-of-failure signal, the chain is the per-sector
+    diagnostic).
+
+    16-hex truncation: 64 diagnostic bits, and it fits the vitals
+    sidecar's capped-string projection unchanged. PURE function — no
+    store access, no write: per the M10a rule the sidecar write happens
+    only at the hooks/MCP boundary (``record_assemble_vitals``), never
+    inside the assemble pipeline.
+    """
+    segments: dict[str, list[str]] = {sector.value: [] for sector in SECTOR_ORDER}
+    for text, sector_value in zip(texts, sectors, strict=True):
+        segments.setdefault(sector_value, []).append(text)
+    digest = b""
+    chain: dict[str, str] = {}
+    for sector in SECTOR_ORDER:
+        segment = "\n\n".join(segments[sector.value])
+        digest = hashlib.sha256(digest + segment.encode("utf-8")).digest()
+        chain[sector.value] = digest.hex()[:16]
+    return chain
+
+
 def is_governance(memory: Memory) -> bool:
     """True when the row carries a governance-selecting tag.
 
@@ -211,18 +327,31 @@ def is_governance(memory: Memory) -> bool:
     return bool(GOVERNANCE_TAGS.intersection(memory.tags))
 
 
-def deterministic_lane_results(mgr: MemoryManager, *, lane: Lane, project: str) -> list[Memory]:
+def deterministic_lane_results(
+    mgr: MemoryManager, *, lane: Lane, project: str, ascending: bool = False
+) -> list[Memory]:
     """Deterministic SQL lane query — the ``recall_context`` pattern.
 
     ``list_all(tags=..., project=...)`` over the flat store (no schema
     change, no ranking); rows are gated by ``is_context_admissible``
     (ADR-0018 status gate + the ADR-0019 §5 quarantine exception — the
-    same entry invariant every LLM-bound path composes). Order is the
-    SQL order (``created_at DESC``); ``created_at`` ties resolve by
-    engine order (rowid) — deterministic for one store state, and the
-    stable tiebreak in the budget stage preserves it. The shared
-    ``list_all`` ORDER BY is the pre-existing ``recall_context``
-    precedent — deliberately NOT changed by this spike.
+    same entry invariant every LLM-bound path composes). The shared
+    ``list_all`` SQL stays ``ORDER BY created_at DESC`` — the
+    pre-existing ``recall_context`` precedent, never changed (zero new
+    queries). ``created_at`` ties resolve by engine order (rowid) —
+    deterministic for one store state, and the stable tiebreak in the
+    budget stage preserves it.
+
+    The PRESENTATION order is knob-gated (R14.7): default DESC — the
+    pre-R14.7 output, byte-identical — or, under the sector template
+    (``ascending=True``), a stable oldest-first RE-SORT of the
+    already-fetched rows: a pure Python view, ZERO new SQL (the C1
+    discipline). The stable sort keeps the engine's tie order of the
+    DESC fetch, so the effective order is ``(created_at ASC, rowid
+    ASC)`` — strictly append-only: a governance row added MID-SESSION
+    lands at the END of its lane segment instead of rewriting the
+    prefix head (the ASC-flip trade of verdict 7343829e: older rules
+    render above newer ones — accepted by ratification).
 
     Only the governance lanes have a deterministic leg: ``knowledge``
     rides the existing RRF hybrid recall in ``assemble.py``, and
@@ -233,18 +362,25 @@ def deterministic_lane_results(mgr: MemoryManager, *, lane: Lane, project: str) 
     if tag is None:
         raise ValueError(f"lane {lane!r} has no deterministic SQL leg (rules/decisions only)")
     rows = mgr.sqlite.list_all(limit=LANE_RECALL_LIMIT, project=project, tags=[tag])
-    return [m for m in rows if is_context_admissible(m)]
+    admissible = [m for m in rows if is_context_admissible(m)]
+    if ascending:
+        # R14.7 append-only view — a re-sort of FETCHED rows only (no
+        # new SQL); the stable sort → (created_at ASC, engine-tie ASC).
+        admissible.sort(key=lambda m: m.created_at)
+    return admissible
 
 
 def governance_lanes_recall(
-    mgr: MemoryManager, *, project: str
+    mgr: MemoryManager, *, project: str, ascending: bool = False
 ) -> tuple[list[tuple[Memory, Lane]], dict[str, int]]:
     """Run both deterministic lanes and record the lane telemetry trace.
 
     Returns ``(hits, counts)`` where each hit is ``(memory, lane)`` in
-    lane order (rules first, then decisions) with the deterministic SQL
-    order inside a lane. A row tagged BOTH ``vesma:rule`` and
-    ``vesma:decision`` is contract-legal (``validate_tag_contract``
+    lane order (rules first, then decisions) with the deterministic
+    presentation order inside a lane (DESC by default; the R14.7
+    append-only ASC view under ``ascending`` — see
+    :func:`deterministic_lane_results`). A row tagged BOTH ``vesma:rule``
+    and ``vesma:decision`` is contract-legal (``validate_tag_contract``
     requires "at least one" subtype, not uniqueness) — it is emitted
     ONCE, into the FIRST lane in pinned order (rules), so neither the
     assembled blocks nor the telemetry can double-count it. The caller
@@ -265,7 +401,9 @@ def governance_lanes_recall(
     with recorder.record("assemble_lanes", project, "recall") as trace:
         for lane in (Lane.RULES, Lane.DECISIONS):
             emitted = 0
-            for memory in deterministic_lane_results(mgr, lane=lane, project=project):
+            for memory in deterministic_lane_results(
+                mgr, lane=lane, project=project, ascending=ascending
+            ):
                 # Cross-lane dedup (review P2-1): first lane in pinned
                 # order wins — emitting a dual-tagged row in both lanes
                 # would duplicate the block and overcount telemetry.

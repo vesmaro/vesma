@@ -153,13 +153,46 @@ _STAGE_STATS_ALLOWLIST = frozenset(
         "session_lane.skipped_blocks",
         "session_lane.tokens_used",
         "session_lane.redactions",
+        # VESMA-R14.7 — sector template telemetry (counters only + the
+        # per-sector SHA chain, the ``sectors.chain_*`` paths in
+        # ``_ENUM_STR_PATHS`` below). Present ONLY on the sectors-knob-on
+        # path, so the default stage_stats shape is unchanged. The chain
+        # values are 16-hex DIAGNOSTIC digests of the assembled prefix —
+        # not content (the row already carries a ``fingerprint`` of the
+        # whole text; this is the per-sector split of the same class).
+        "sectors.blocks_s1",
+        "sectors.blocks_s2",
+        "sectors.blocks_s3",
+        "sectors.tokens_s1",
+        "sectors.tokens_s2",
+        "sectors.tokens_s3",
+        "sectors.skipped_s1",
+        "sectors.skipped_s2",
+        "sectors.skipped_s3",
+        # the chain paths ALSO ride _ENUM_STR_PATHS below — the
+        # projection admits a string value only when BOTH sets name it
+        # (the recall.query_source precedent).
+        "sectors.chain_s1",
+        "sectors.chain_s2",
+        "sectors.chain_s3",
     }
 )
 
 #: String values allowed through the projection: short enums only.
 _STR_VALUE_LIMIT = 32
 _LIST_VALUE_LIMIT = 16
-_ENUM_STR_PATHS = frozenset({"recall.query_source", "recall.lens.name"})
+_ENUM_STR_PATHS = frozenset(
+    {
+        "recall.query_source",
+        "recall.lens.name",
+        # VESMA-R14.7 — the per-sector SHA chain (16-hex diagnostic
+        # digests, emitted pre-truncated by lanes.compute_sector_chain;
+        # the cap below is a second, structural bound).
+        "sectors.chain_s1",
+        "sectors.chain_s2",
+        "sectors.chain_s3",
+    }
+)
 
 #: Phase C usage-loop limits (docs/architecture.md §2 ``usage_reports``).
 #: The usage report is the ONLY client-supplied write into the plane —

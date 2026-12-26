@@ -32,7 +32,12 @@ Fixed pipeline, in order (ADR-0017 D1 with the ADR-0018 CCR-stage amendment):
   5. align      — CacheAligner per block (dynamic spans relocated to the
                   BLOCK tail — see the note below on provenance ordering).
   6. budget     — greedy rank-ordered inclusion of whole provenance-wrapped
-                  blocks under the caller's token budget.
+                  blocks under the caller's token budget. VESMA-R14.7:
+                  with ``SectorsConfig.enabled`` on, the lane order is
+                  VIEWED as three cache sectors (S1 rules/decisions,
+                  S2 knowledge, S3 per-turn tail) with budget shares
+                  15/≥60/25 and a per-sector SHA chain in
+                  ``stats.sectors``; knob-off output stays byte-identical.
 
 Entry invariant (ADR-0018): every LTM → context path passes secret scan,
 provenance wrapper, and status gate. This module is that path for
@@ -135,12 +140,18 @@ from vesma.lanes import (
     B0_TYPE_BOOST_FACTOR,
     PRE_LLM_LANE_VALUES,
     PRE_LLM_PINNED_LANES,
+    SECTOR_S1_SHARE,
+    SECTOR_S3_SHARE,
     SESSION_LANE_VALUE,
     Lane,
+    Sector,
     assert_foreign_lanes_tail_only,
+    compute_sector_chain,
     governance_lanes_recall,
     is_governance,
     lane_sort_key,
+    sector_of,
+    sector_sort_key,
 )
 from vesma.lens import Lens, lens_active, lens_admits, resolve_lens
 from vesma.models import TASK_SLUG_RE, Memory
@@ -372,6 +383,7 @@ def _recall_stage(
     type_boost: bool = False,
     task: str | None = None,
     lens: Lens | None = None,
+    sectors_enabled: bool = False,
 ) -> tuple[list[_Candidate], dict[str, Any]]:
     """Hybrid RRF recall (status-gated) + contentType filter + applyTo pinning.
 
@@ -432,6 +444,13 @@ def _recall_stage(
     ``lanes.B0_TYPE_BOOST_FACTOR`` at recall and the candidate list is
     re-ranked by score (one ranking line, zero meta-level). With both
     flags off the stats dict carries no ``type_boost`` key either.
+
+    VESMA-R14.7 (``sectors_enabled``): the deterministic lanes present
+    their rows APPEND-ONLY oldest-first (the ``ascending`` view over
+    the same fetched rows — zero new SQL), so a mid-session governance
+    addition extends the S1 sector tail instead of rewriting the
+    prefix head. Nothing else changes at recall: same queries, same
+    gates, same stats shape.
     """
     derived_query = query if query else (Path(file).stem if file else project)
 
@@ -449,7 +468,9 @@ def _recall_stage(
     task_lane_filtered = 0
 
     if lanes_enabled:
-        lane_hits, lane_counts = governance_lanes_recall(mgr, project=project)
+        lane_hits, lane_counts = governance_lanes_recall(
+            mgr, project=project, ascending=sectors_enabled
+        )
         for memory, lane in lane_hits:
             # Task narrowing binds to the lanes leg too (intersection
             # doctrine, symmetric with the RRF/graph tags gate): a
@@ -773,6 +794,7 @@ def _budget_stage(
     lanes_enabled: bool = False,
     session_lane_budget_tokens: int | None = None,
     session_lane_max_blocks: int | None = None,
+    sectors_enabled: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     """Greedy rank-ordered inclusion of whole provenance-wrapped blocks.
 
@@ -800,10 +822,41 @@ def _budget_stage(
     out of their own budget (the lane spends from its own allowance
     first, then from whatever main budget remains — the greedy order
     puts the tail after the pinned prefix anyway).
+
+    VESMA-R14.7 sector budget partition (``sectors_enabled``, verdict
+    7343829e: S1/S2/S3 = 15/≥60/25% of the caller budget): S1 and S3
+    are HARD caps (``SECTOR_S1_SHARE``/``SECTOR_S3_SHARE``); S2 spends
+    the residual with S3's share held back, so S2's allowance is
+    ``budget - s1_spent - s3_cap`` — at least 60% by construction,
+    growing when S1 underuses its share (the ≥60% floor reading of the
+    verdict). A block over its sector allowance is SKIPPED whole and
+    counted per sector; the global ``remaining`` check below is
+    unchanged — the partition can only narrow, never widen. Included
+    blocks carry an additive ``sector`` field and the stats gain the
+    ``sectors`` key (per-sector spend/skip counters + the SHA-256
+    prefix chain) — BOTH strictly knob-on: with the flag off no sector
+    sort, no sector keys, the pre-R14.7 output byte-identical.
     """
     if lanes_enabled:
-        candidates.sort(key=lambda c: (*lane_sort_key(c.lane), -c.score))
+        if sectors_enabled:
+            # The sector view composes the budget-stage sort key as
+            # (sector, lane, score). The lane→sector mapping is monotone
+            # (S1 = rules/decisions, S2 = knowledge, S3 = every tail
+            # lane), so the resulting ORDER equals the lanes-only sort —
+            # the sector facet adds the budget partition and telemetry
+            # below, never a new sequence. The foreign-lane tail guard
+            # is unchanged and still runs POST-SORT.
+            candidates.sort(key=lambda c: (*sector_sort_key(c.lane), -c.score))
+        else:
+            candidates.sort(key=lambda c: (*lane_sort_key(c.lane), -c.score))
         assert_foreign_lanes_tail_only([c.lane for c in candidates])
+
+    # R14.7 sector budget bookkeeping (zero-cost ints when the knob is
+    # off — the checks below never fire for sector=None).
+    s1_cap = int(budget * SECTOR_S1_SHARE)
+    s3_cap = int(budget * SECTOR_S3_SHARE)
+    s1_spent = s2_spent = s3_spent = 0
+    s1_skipped = s2_skipped = s3_skipped = 0
 
     included: list[dict[str, Any]] = []
     texts: list[str] = []
@@ -832,6 +885,23 @@ def _budget_stage(
         block_text = f"{provenance}\n{cand.content}"
         tokens = estimate_tokens(block_text)
         candidates_tokens += tokens
+        # VESMA-R14.7 sector partition — a block over its sector's
+        # allowance is skipped WHOLE before the lane/global checks (the
+        # sector cap is the outer budget zone; a sector-skipped
+        # session-lane block must not pollute the lane's own counters).
+        sector = sector_of(cand.lane) if sectors_enabled else None
+        if sector is Sector.S1_SESSION_STABLE and s1_spent + tokens > s1_cap:
+            s1_skipped += 1
+            continue
+        # s1_spent is final by the first S2 block: the sort places every
+        # S1 block before it (monotone mapping); S3's share stays
+        # reserved for its own cap below.
+        if sector is Sector.S2_PHASE_STABLE and s2_spent + tokens > budget - s1_spent - s3_cap:
+            s2_skipped += 1
+            continue
+        if sector is Sector.S3_PER_TURN and s3_spent + tokens > s3_cap:
+            s3_skipped += 1
+            continue
         if cand.lane == SESSION_LANE_VALUE and session_lane_budget_tokens is not None:
             if session_lane_max_blocks is not None and session_lane_included >= (
                 session_lane_max_blocks
@@ -847,6 +917,12 @@ def _budget_stage(
         if cand.lane == SESSION_LANE_VALUE:
             session_lane_tokens_used += tokens
             session_lane_included += 1
+        if sector is Sector.S1_SESSION_STABLE:
+            s1_spent += tokens
+        elif sector is Sector.S2_PHASE_STABLE:
+            s2_spent += tokens
+        elif sector is Sector.S3_PER_TURN:
+            s3_spent += tokens
         remaining -= tokens
         block: dict[str, Any] = {
             "memory_id": mem.id,
@@ -878,6 +954,10 @@ def _budget_stage(
             # (they exist only on the session_ledger-enabled path, and
             # the serve telemetry + provenance envelope key on it).
             block["lane"] = cand.lane
+        if sectors_enabled:
+            # VESMA-R14.7 — additive sector field ONLY on the knob-on
+            # path (knob-off blocks keep the exact pre-R14.7 key set).
+            block["sector"] = sector_of(cand.lane).value
         if cand.redactions:
             block["redacted_patterns"] = cand.redacted_patterns
         included.append(block)
@@ -903,6 +983,30 @@ def _budget_stage(
             "skipped_budget": session_lane_skipped_budget,
             "skipped_blocks": session_lane_skipped_blocks,
             "tokens_used": session_lane_tokens_used,
+        }
+    if sectors_enabled:
+        # VESMA-R14.7 — per-sector spend/skip counters + the SHA-256
+        # prefix chain over the FINAL block sequence. PURE computation:
+        # the sidecar write happens only at the hooks/MCP boundary
+        # (manager.record_assemble_vitals → sink allowlist), never here
+        # (the M10a no-sidecar-write rule). The key rides only on the
+        # knob-on path; assemble_context hoists it into
+        # ``stats.sectors``.
+        sector_values = [str(blk["sector"]) for blk in included]
+        chain = compute_sector_chain(texts, sector_values)
+        stats["sectors"] = {
+            "blocks_s1": sector_values.count(Sector.S1_SESSION_STABLE.value),
+            "blocks_s2": sector_values.count(Sector.S2_PHASE_STABLE.value),
+            "blocks_s3": sector_values.count(Sector.S3_PER_TURN.value),
+            "tokens_s1": s1_spent,
+            "tokens_s2": s2_spent,
+            "tokens_s3": s3_spent,
+            "skipped_s1": s1_skipped,
+            "skipped_s2": s2_skipped,
+            "skipped_s3": s3_skipped,
+            "chain_s1": chain["s1"],
+            "chain_s2": chain["s2"],
+            "chain_s3": chain["s3"],
         }
     return included, texts, stats
 
@@ -1092,6 +1196,18 @@ def assemble_context(
             "are mutually exclusive treatments — a leg is exactly one of "
             "A/B0/B (construction validator bypassed by direct assignment?)"
         )
+    # VESMA-R14.7 — the sector template knob (SectorsConfig.enabled,
+    # default OFF; knob-off output is byte-identical, pinned). A sector
+    # is a VIEW over the ADR-0025 lane structure: without lanes there
+    # are no S1/S2 legs to compose. Same point-of-use guard discipline
+    # as the mutex above (the config models cannot see each other).
+    sectors_enabled = mgr.settings.sectors.enabled
+    if sectors_enabled and not lanes_enabled:
+        raise AssertionError(
+            "SectorsConfig: 'sectors.enabled' (VESMA-R14.7) is a view over "
+            "the retrieval lanes and requires 'lanes.enabled' — a sector "
+            "template without lanes has no deterministic legs to compose"
+        )
 
     # ── Fixed stage order (D1; recorded verbatim in stats) ────────────────
     candidates, recall_stats = _recall_stage(
@@ -1104,6 +1220,7 @@ def assemble_context(
         type_boost=type_boost,
         task=task,
         lens=resolved_lens,
+        sectors_enabled=sectors_enabled,
     )
     # ── VESMA-R14.1 session-lane (named ADR-0018 exception; archcom ──────
     # ── 2026-12-21 verdict edea66ac, SecE conditions 1/3/4). Runs as a ──
@@ -1168,7 +1285,9 @@ def assemble_context(
         lanes_enabled=lanes_enabled,
         session_lane_budget_tokens=lane_budget_tokens,
         session_lane_max_blocks=lane_max_blocks,
+        sectors_enabled=sectors_enabled,
     )
+    sector_stats = budget_stats.pop("sectors", None)
     if session_lane_stats is not None:
         lane_budget_bookkeeping = budget_stats.pop("session_lane_budget", None)
         if lane_budget_bookkeeping is not None:
@@ -1235,6 +1354,13 @@ def assemble_context(
         # had candidates this assembly (knob-off / no-ledger sessions
         # keep the whole result shape byte-identical — pinned).
         result["stats"]["session_lane"] = session_lane_stats
+    if sector_stats is not None:
+        # VESMA-R14.7 — additive stats key ONLY on the sectors-knob-on
+        # path (knob-off keeps the whole result shape byte-identical —
+        # pinned). Carries the per-sector budget counters and the
+        # SHA-256 prefix chain; the sidecar write belongs to the
+        # record_assemble_vitals boundary, never this pipeline.
+        result["stats"]["sectors"] = sector_stats
     # ADR-0032 §6/§8 — the PG-1 repo-map section: rides OUTSIDE the
     # budget blocks in its OWN hard sub-budget (the ADR-0030 §B.3
     # reserved-quota pattern): blocks/tokens.estimated stay byte-
