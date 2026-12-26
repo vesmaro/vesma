@@ -1,0 +1,48 @@
+name: Notify hub on release
+
+# D10 upstream notify — fires a repository_dispatch "upstream-released" event
+# to the Korrnals/agent-plugins hub when a release is published here, so the
+# hub's upstream-currency-audit workflow compares this release against the
+# hub's marketplace versions immediately (no waiting for the daily sweep).
+#
+# Requires the Actions secret HUB_NOTIFY_TOKEN: a fine-grained PAT with
+# contents:write on Korrnals/agent-plugins (only). Deployment steps and
+# verification: tools/upstream-triggers/DEPLOY.md in the hub repository.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  notify-hub:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send repository_dispatch to Korrnals/agent-plugins
+        env:
+          HUB_NOTIFY_TOKEN: ${{ secrets.HUB_NOTIFY_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HUB_NOTIFY_TOKEN:-}" ]; then
+            echo "::error::HUB_NOTIFY_TOKEN is not set on this repository — add it as an Actions secret (fine-grained PAT with contents:write on Korrnals/agent-plugins); see DEPLOY.md in the hub repo" >&2
+            exit 1
+          fi
+          payload=$(jq -n --arg version "$RELEASE_TAG" --arg url "$RELEASE_URL" \
+            '{event_type:"upstream-released", client_payload:{plugin:"vesma", version:$version, release_url:$url}}')
+          http_code=$(curl -sS -o /tmp/dispatch-response.txt -w '%{http_code}' \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${HUB_NOTIFY_TOKEN}" \
+            https://api.github.com/repos/Korrnals/agent-plugins/dispatches \
+            --data "$payload")
+          echo "dispatch response body:" >&2
+          cat /tmp/dispatch-response.txt >&2 || true
+          if [ "$http_code" != "204" ]; then
+            echo "::error::repository_dispatch failed: HTTP $http_code (expected 204). Check HUB_NOTIFY_TOKEN validity/expiry and its contents:write scope on Korrnals/agent-plugins." >&2
+            exit 1
+          fi
+          echo "repository_dispatch delivered (HTTP 204) — hub plugin 'vesma', release $RELEASE_TAG"
