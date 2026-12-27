@@ -358,3 +358,14 @@ worktree; ревендор gcw-vesma в хабе (полый плагин лом
   — RSS-замеры /usr/bin/time -v). Хвосты: R16.1, R15.18/19, архком-фазы P0–P4
   (после ратификации), mesh re-pin дизайн, walk-флаг 11b50dd2 (следующий
   core-поезд), board-8140 (c446033e, владелец).
+- 2026-12-27 (волна 27.12, ротация-хвост, пакет 6.25.1): закрыт наследником L1
+  (sess_31379c9b, мандат G3 4c7f84af): merge 6d30baa (bundled-write mkdir —
+  регресс hardening-стека incident 9e468b43) + nosec-B101 пин 473489c (bandit
+  красным в CI на голый assert e1a2d72; конвенция: каждый assert в src/ несёт
+  nosec-обоснование) + реестр P1–P19 канонизирован в git (docs/proposals-vesma.md,
+  577b8c6). Пакетный verify лично wt/tmp-2712-pkg @ 19601d4: 9920 passed /
+  1 env-флейк user_store_guard (ledger-audit писался живым MCP-трафиком во время
+  прогона; solo 0.9s зелёный) / 61 skipped — ровно ожидание предшественницы.
+  6.25.1 = walk-флип (закрыл хвост «следующий core-поезд») + installer-стек.
+  Ждут владельца: промоушен P1+накопитель (матрица 7a1b4538), 📦 sess_eabc6563 /
+  sess_c6c0e4d0, board-8140 (c446033e).
