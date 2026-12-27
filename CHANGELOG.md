@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`vesma.graph_walk` default flips ON → OFF (canon-vs-code divergence, board card 11b50dd2; the post-R16 decision the 6.25.0 R14.7 entry pointed at)**: the 1-hop `relates_to` walk of the search graph leg (ADR-0030 A0, #324) shipped DEFAULT-ON by the owner decision of 2026-09-28; the pre-registered probe R16 (2026-12-27, 65 pairs / 34 sessions, read-only snapshot on prod 6.24.2) measured the walked leg at −8% relative recall@10 with 0/65 gold arrivals through the walk — verdict NO-GO, the line is closed as a CR-019 graveyard (return only via a NEW pre-registration with a different design), so the activity justification for a default-ON flag is gone. The default now follows the flag-gated discipline: the flag-off state is the honest baseline, and the walk runs only on an operator's explicit opt-in. The flag CONTRACT is unchanged — explicit yaml (`vesma.graph_walk: true`) / env (`VESMA_VESMA__GRAPH_WALK=true`) re-enable stays the legitimate path, and `feedback_apply` remains an INDEPENDENT flag (inert while the walk does not run, per the ArchCom independence ruling — its own default is untouched). Walk mechanics, gates and invariants I1–I3 are untouched, as are the sectors/repo-map/tool-palette/beacon knobs. NOTE on attribution: ADR-0038's «flag-gated, default off» canon governs the `search_graph` walk SECTION (`code_graph.search_walk`), whose code default was already OFF and is NOT touched by this flip; this wave aligns the MEMORY-search walk flag (`vesma.graph_walk`), whose ON default was the actual divergence. Tests: the default pin flipped in `tests/test_graph_walk_invariants.py` (`test_default_settings_flag_off` — default OFF plus explicit-ON honored, the `sectors.enabled` pin precedent); `test_graph_walk_quota.py`, `test_feedback_apply.py` and the golden/A9/F0 suites stay green (they pass the flag explicitly).
+
 ## [6.25.0] — 2026-12-27
 
 ### Added

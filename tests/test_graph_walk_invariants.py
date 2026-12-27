@@ -165,11 +165,17 @@ def _fts_only(mgr: MemoryManager) -> None:
 
 
 class TestWalkFlagContract:
-    def test_default_settings_flag_on(self) -> None:
-        # Owner decision 2026-09-28 «graphs on by default»: S1 shipped
-        # with the reserved-quota discipline and its own guard floor
-        # (ADR-0030 B.3); flag-off semantics stay pinned below.
-        assert Settings().vesma.graph_walk is True
+    def test_default_settings_flag_off(self) -> None:
+        # Default flipped OFF (post-R16 decision 2026-12-27): the
+        # pre-registered probe measured the walked leg at -8% relative
+        # recall (verdict NO-GO, CR-019 graveyard), superseding the
+        # owner-decision-ON of 2026-09-28 (ADR-0030 B.3); flag-off
+        # semantics stay pinned below. The flag contract itself is
+        # unchanged — an explicit re-enable must keep working, so both
+        # sides of the knob are pinned here (the sectors.enabled pin
+        # precedent).
+        assert Settings().vesma.graph_walk is False
+        assert Settings(vesma={"graph_walk": True}).vesma.graph_walk is True  # type: ignore[arg-type]
 
     def test_relates_to_inert_when_flag_off(self, plain_manager: MemoryManager) -> None:
         """A DECLARED relates_to edge does nothing for search under the

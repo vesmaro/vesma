@@ -80,11 +80,17 @@ class VesmaConfig(BaseModel):
     # F2, ADR-0019 §4/§5) and the existing decay rule. Invariants
     # I1-I3 are codified as mutation-verified contract tests
     # (tests/test_graph_walk_invariants.py) — the Security condition
-    # for letting minted fuel reach search. DEFAULT ON (owner decision
-    # 2026-09-28): S1 shipped with the reserved-quota discipline and
-    # the dedicated guard floor recall@5 >= 0.9121 (ADR-0030 B.3).
-    # Canonical env override: VESMA_VESMA__GRAPH_WALK=false.
-    graph_walk: bool = True
+    # for letting minted fuel reach search. DEFAULT OFF (post-R16
+    # decision 2026-12-27): the owner decision of 2026-09-28 shipped it
+    # ON, but the pre-registered probe R16 measured the walked leg at
+    # -8% relative recall (0/65 gold arrivals; verdict NO-GO, the line
+    # is a CR-019 graveyard) — the activity justification for a
+    # default-ON flag is gone (divergence card 11b50dd2). The flag
+    # CONTRACT is unchanged: an explicit yaml / env re-enable stays the
+    # legitimate opt-in, and ``feedback_apply`` below stays independent
+    # (inert while the walk does not run, per the ArchCom ruling).
+    # Canonical env override: VESMA_VESMA__GRAPH_WALK=true.
+    graph_walk: bool = False
     # ADR-0030 A1-S2 (issue #325) — feedback APPLY: the edge_stats
     # `used` counters multiply walked-block edge weights by a
     # SATURATING, bounded factor (I6: rank-only, bounded Δ per
