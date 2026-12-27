@@ -3206,8 +3206,10 @@ class MemoryManager:
                 (ADR-0019 §5) and refined_only (§4). Headroom-gated: the expansion runs only when
                 the fused legs left room (a full fused page needs no
                 enrichment); no edges → the leg is a no-op. ADR-0030 A0 (issue
-                #324): with ``vesma.vesma.graph_walk`` ON (default ON since the owner
-        decision of 2026-09-28) the walk
+                #324): with ``vesma.vesma.graph_walk`` ON (default OFF since the
+        post-R16 flip of 2026-12-27 — the probe measured the walked leg at
+        -8% recall, verdict NO-GO; re-enable explicitly via
+        ``VESMA_VESMA__GRAPH_WALK=true``) the walk
                 additionally expands ``relates_to`` neighbours under the
                 identical gates and decay — invariants I1-I3 are pinned by
                 tests/test_graph_walk_invariants.py.
