@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import stat
 import urllib.request
 from pathlib import Path
 
@@ -1045,6 +1046,29 @@ class TestBinaryChildInstall:
         with pytest.raises(InstallError, match="hash mismatch"):
             install_component("mesh-agent", binary=source)
         assert not slot.exists()
+
+    def test_refusal_materializes_and_hardens_nothing_incident_9e468b43(
+        self, isolated_home: Path
+    ) -> None:
+        """Incident 9e468b43 (order class): the per-component verb used
+        to harden canonical dirs BEFORE the binary validation, so a
+        hash-refused install still left the chmod behind. Pin: every gate
+        (name, shape, pin, source, hash) precedes the first mutation and
+        the hardening is the atomic tail — a refusal leaves the
+        pre-state."""
+        source_dir = isolated_home / "artifacts"
+        source_dir.mkdir()
+        source = source_dir / "mesh-agent"
+        source.write_bytes(b"\x7fELF actual bytes")
+        components = layout.ensure_dir(layout.components_dir(), 0o700)
+        _write_binary_child_manifest(components, "mesh-agent", "b" * 64, binary_path=str(source))
+        data_dir = layout.data_dir("mesh-agent")
+        with pytest.raises(InstallError, match="hash mismatch"):
+            install_component("mesh-agent", binary=source)
+        assert not data_dir.exists(), "a refusing install materializes nothing"
+        assert stat.S_IMODE(components.stat().st_mode) == 0o700, (
+            "no chmod happened on refusal (the hardening tail never ran)"
+        )
 
     def test_binary_option_on_python_child_refuses(self, isolated_home: Path) -> None:
         with pytest.raises(InstallError, match="--binary applies to binary"):

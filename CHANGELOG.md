@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **service installer: `vesma service components install` no longer hardens the filesystem before validating (incident 9e468b43, 2026-12-27, harden-before-validate class)**: the per-component verb ran the user-plane canonical-dir hardening (`_ensure_canonical_dirs`, 0700 bar) before the binary gates — a hash-refused `install mesh --binary …` (fail-closed, correct) still clamped the system slots `/etc/vesma/components.d` + `/etc/vesma/env.d` 0750→0700, the vesma-GROUP service account lost manifest read access, the supervisor looped on «cannot load the installation manifests: Permission denied» into StartLimitBurst (restored by hand with chmod 750). Now every gate (name, shape, binary pin/source/hash via the new read-only `_prevalidate_binary_child`) precedes the first mutation, canonical-dir hardening is the atomic tail after successful materialization (a refusing install leaves the filesystem in its pre-state — no chmod, no rename, no write), and `_ensure_canonical_dirs` skips the system FHS slots entirely — they are the system installer's zone at 0750 `root:vesma` per the FHS manifest (group r-x; the same zone rule doctor DR-01 applies). Pins: a hash refusal leaves `components.d` at 0750 with the slot untouched; a successful install keeps 0750 on the `root:vesma` dirs.
+
 ## [6.25.0] — 2026-12-27
 
 ### Added
