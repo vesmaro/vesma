@@ -32,6 +32,7 @@ import yaml
 
 from vesma.service import doctor_checks, fhs, unitgen
 from vesma.service import system_install as si
+from vesma.service.install import InstallError, install_component
 from vesma.service.system_install import (
     SystemInstallError,
     install_system,
@@ -1455,6 +1456,99 @@ class TestSystemBinaryMaterialization:
     def test_verb_refuses_the_real_prefix_without_root(self) -> None:
         with pytest.raises(SystemInstallError, match="sudo vesma install"):
             si.install_system_binary("mesh-node", Path("/dev/null"))
+
+
+# ── Incident 9e468b43 (2026-12-27, P1): harden-before-validate ────────
+
+
+class TestHardenAfterValidateIncident9e468b43:
+    """The per-component verb (`vesma service components install`) used
+    to run the user-plane canonical-dir hardening BEFORE the binary
+    validation: a hash-refused install still clamped
+    /etc/vesma/components.d 0750→0700 and the vesma-GROUP service account
+    lost manifest read access (supervisor Permission-denied loop,
+    StartLimitBurst; restored by hand with chmod 750).
+
+    Pins: (1) a refusing install leaves the filesystem in its pre-state
+    — the FHS slots keep the manifest's 0750 root:vesma modes (group r-x
+    is how the service account reads manifests); (2) a successful
+    install keeps 0750 on the root:vesma dirs — NEVER the user-plane
+    0700 (the slots are the system installer's zone, the same rule
+    doctor DR-01 applies).
+    """
+
+    @pytest.fixture
+    def binary_child(self, sim: Path, tmp_path: Path) -> tuple[Path, Path, str]:
+        """A source artifact outside the conffile zone + its sha + the
+        manifest in the system components.d (launch.binary.path absolute)
+        — same shape as TestSystemBinaryMaterialization's fixture."""
+        source_dir = tmp_path / "artifacts"
+        source_dir.mkdir()
+        source = source_dir / "mesh-node"
+        source.write_bytes(b"\x7fELF system fake payload")
+        sha = hashlib.sha256(source.read_bytes()).hexdigest()
+        components = fhs.system_components_dir(sim)
+        components.mkdir(parents=True, exist_ok=True)
+        _write_binary_child_manifest(components, "mesh-node", sha, binary_path=str(source))
+        return source, fhs.system_binary_artifact("mesh-node", sim), sha
+
+    def test_hash_refusal_leaves_the_fhs_slots_in_pre_state(
+        self,
+        sim: Path,
+        seams: Seam,
+        binary_child: tuple[Path, Path, str],
+        isolated_home: Path,
+        tmp_path: Path,
+    ) -> None:
+        _, slot, _ = binary_child
+        install_system()
+        # Drift the slot off its pin (the incident shape: the slot holds
+        # the old artifact, the operator offers a new one, the pin pins
+        # neither) — the verb must resolve and hash the source.
+        slot.write_bytes(b"\x7fELF tampered")
+        components = fhs.system_components_dir(sim)
+        env_dir = fhs.system_env_dir(sim)
+        mode_before = stat.S_IMODE(components.stat().st_mode)
+        assert mode_before == 0o750  # the FHS manifest value (DR-15's zone)
+        bad = tmp_path / "mesh-node-wrong"
+        bad.write_bytes(b"\x7fELF wrong bytes")
+        with pytest.raises(InstallError, match="hash mismatch"):
+            install_component("mesh-node", binary=bad)
+        assert stat.S_IMODE(components.stat().st_mode) == mode_before, (
+            "a refusing install must not chmod the system components.d"
+        )
+        assert stat.S_IMODE(components.stat().st_mode) == 0o750
+        assert stat.S_IMODE(env_dir.stat().st_mode) == 0o750
+        assert slot.read_bytes() == b"\x7fELF tampered", "the slot is untouched too"
+
+    def test_successful_component_install_keeps_fhs_0750(
+        self,
+        sim: Path,
+        seams: Seam,
+        binary_child: tuple[Path, Path, str],
+        isolated_home: Path,
+        tmp_path: Path,
+    ) -> None:
+        _, slot, sha = binary_child
+        install_system()
+        upgraded = tmp_path / "mesh-node-upgraded"
+        upgraded.write_bytes(b"\x7fELF upgraded payload")
+        slot.write_bytes(b"\x7fELF tampered")  # force the replace path
+        manifest_path = fhs.system_components_dir(sim) / "mesh-node.yaml"
+        manifest_path.write_text(
+            manifest_path.read_text(encoding="utf-8").replace(
+                sha, hashlib.sha256(upgraded.read_bytes()).hexdigest()
+            ),
+            encoding="utf-8",
+        )
+        install_component("mesh-node", binary=upgraded)
+        assert slot.read_bytes() == upgraded.read_bytes()
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o755
+        # The root:vesma dirs keep their manifest modes: 0750, group r-x
+        # — not the user-plane 0700 the old harden-first order clamped.
+        assert stat.S_IMODE(fhs.system_components_dir(sim).stat().st_mode) == 0o750
+        assert stat.S_IMODE(fhs.system_config_root(sim).stat().st_mode) == 0o750
+        assert stat.S_IMODE(fhs.system_env_dir(sim).stat().st_mode) == 0o750
 
 
 # ── ADR-0058 fix-13: the TOCTOU re-check pin (pure-stamp flip) ────────

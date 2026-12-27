@@ -336,9 +336,22 @@ def _ensure_canonical_dirs() -> None:
     Generation-aware (layout v2 §3.2): the v2 tree adds the logs root and
     the systemd canonical storage; the state plane of v1.5 resolves as
     one root. The resolver owns the table — no path math here.
+
+    System FHS slots are NOT ours to mode here: on a system profile
+    ``components_dir()``/``env_dir()`` dispatch to ``/etc/vesma/…`` — the
+    system installer's zone, 0750 ``root:vesma`` per the FHS manifest
+    (group r-x is how the vesma service account reads manifests; the same
+    zone rule doctor DR-01 applies since cards a7830757 + 055a4c58). The
+    user-plane 0700 bar used to clamp them: incident 9e468b43 (2026-12-27)
+    — ``/etc/vesma/components.d`` went 0750→0700 and the supervisor lost
+    manifest read access.
     """
-    specs = layout.canonical_dir_specs()
-    for path, mode in specs:
+    system_slots: set[Path] = set()
+    if layout.system_profile_active():
+        system_slots = {fhs.system_components_dir(), fhs.system_env_dir()}
+    for path, mode in layout.canonical_dir_specs():
+        if path in system_slots:
+            continue  # system FHS slot — the system installer owns the modes
         layout.ensure_dir(path, mode)
 
 
@@ -474,6 +487,31 @@ def resolve_binary_source(manifest: ComponentManifest, binary_source: Path | Non
         "declare launch.binary.path (resolved relative to the manifest) "
         "and re-run"
     )
+
+
+def _prevalidate_binary_child(manifest: ComponentManifest, binary_source: Path | None) -> None:
+    """Read-only validation gate for a binary child (incident 9e468b43).
+
+    The pin, the source resolution and the source hash are checked BEFORE
+    the caller's first filesystem mutation, so a refusing install leaves
+    the tree in its pre-state — no chmod, no rename, no write (the
+    ``components install`` flow used to harden canonical dirs first and
+    validate last). The materializers keep their own verify-then-write
+    discipline unchanged; this gate is the fail-early pass.
+    """
+    pin = binary_pin(manifest)
+    slot = layout.binary_artifact_dir(manifest.name)
+    if slot.is_file() and not slot.is_symlink() and sha256_of(slot) == pin:
+        return  # current slot — an idempotent re-install needs no source
+    source = resolve_binary_source(manifest, binary_source)
+    actual = hashlib.sha256(source.read_bytes()).hexdigest()
+    if actual != pin:
+        raise InstallError(
+            f"binary artifact hash mismatch for {manifest.name!r}: {source} hashes "
+            f"{actual}, provenance.artifact_sha256 pins {pin} — install "
+            "refused (fail-closed); rebuild or re-export the artifact, "
+            "then update the pin"
+        )
 
 
 def _binary_slot_mode() -> int:
@@ -1084,6 +1122,14 @@ def install_component(name: str, *, binary: Path | None = None) -> InstallCompon
     gate + install-state recording); ``--binary`` on a python/in-process
     component is an addressed refusal.
 
+    Ordering (incident 9e468b43, 2026-12-27): every gate — unknown-name,
+    name-match, binary-shape, binary pin/source/hash — runs BEFORE the
+    first mutation, and canonical-dir hardening is the atomic tail. A
+    refusing install leaves the filesystem in its pre-state: no chmod,
+    no rename, no write (the old harden-first order clamped the system
+    ``components.d`` to 0700 even when the hash check refused, locking
+    the vesma-group service account out of the manifests).
+
     Spelling (``.yaml`` vs ``.yml``): the canonical install target is
     ``.yaml``. A bundled manifest parked under ``.yml`` is MOVED to the
     canonical name first (a rename preserves operator edits for the
@@ -1101,7 +1147,6 @@ def install_component(name: str, *, binary: Path | None = None) -> InstallCompon
     _validate_tree_name(name)
     report: list[str] = []
     _ensure_generation_stamp(report)
-    _ensure_canonical_dirs()
     target = components_dir / f"{name}.yaml"
     alt = components_dir / f"{name}.yml"
     written = False
@@ -1117,6 +1162,57 @@ def install_component(name: str, *, binary: Path | None = None) -> InstallCompon
             f"rename {alt.name}"
         )
 
+    # ── Phase 1 — resolve and validate (pure reads; incident 9e468b43):
+    # every gate — unknown-name, name-match, binary-shape, binary
+    # pin/source/hash — runs BEFORE the first mutation, so a refusal
+    # leaves the tree in its pre-state and the hardening tail below never
+    # runs (the old order hardened canonical dirs first and validated
+    # last: a hash-refused `components install` still clamped
+    # /etc/vesma/components.d to 0700 and the vesma-group service account
+    # lost manifest read access).
+    bundle_text: str | None = None
+    if name in BUNDLED_COMPONENTS:
+        # The bundle bytes govern what this verb writes, so validating
+        # them pre-write equals the old post-write load (the written
+        # target is the bundle verbatim).
+        bundle_text = bundled_manifest_path(name).read_text(encoding="utf-8")
+        manifest = load_manifest(bundled_manifest_path(name))
+        origin = "bundled"
+    elif target.exists():
+        manifest = load_manifest(target)
+        origin = "operator"
+    elif alt.exists():
+        # Operator-authored under the .yml spelling: the installation
+        # loader accepts both spellings (layout §3.5), so validate in
+        # place — never rewrite an operator file, never force a rename.
+        manifest = load_manifest(alt)
+        origin = "operator"
+    else:
+        installed = sorted(load_installation(components_dir)) if components_dir.is_dir() else []
+        raise InstallError(
+            f"component {name!r} is not installed and is not a bundled component "
+            f"(bundled: {list(BUNDLED_COMPONENTS)}; installed: {installed or 'nothing'}) — "
+            "external components install by dropping a valid manifest into "
+            f"{components_dir}, then re-running this command"
+        )
+
+    if manifest.name != name:
+        raise InstallError(
+            f"manifest {target.name} declares component {manifest.name!r}, not {name!r} — "
+            "the file name must match metadata.name"
+        )
+
+    if binary is not None and not is_binary_child(manifest):
+        shape = "python child" if _has_venv(manifest) else (manifest.kind or "unknown kind")
+        raise InstallError(
+            f"--binary applies to binary child-process components, and "
+            f"{name!r} is not one ({shape}) — nothing was materialized"
+        )
+    if is_binary_child(manifest):
+        _prevalidate_binary_child(manifest, binary)
+
+    # ── Phase 2 — mutate (validation is done; the materializers keep
+    # their own verify-then-write re-checks for TOCTOU honesty) ──────────
     if name in BUNDLED_COMPONENTS:
         if alt.exists() and not target.exists():
             # A bundled manifest parked under the non-canonical .yml
@@ -1133,8 +1229,7 @@ def install_component(name: str, *, binary: Path | None = None) -> InstallCompon
                     f"`vesma install {name}`"
                 ) from exc
             report.append(f"moved: {alt.name} → {target.name} (canonical .yaml spelling)")
-        bundle_text = bundled_manifest_path(name).read_text(encoding="utf-8")
-        written = False
+        assert bundle_text is not None  # phase 1 read it for this branch
         if target.exists() and target.read_text(encoding="utf-8") == bundle_text:
             report.append(f"manifest: {target} (current — matches the engine bundle)")
         else:
@@ -1157,41 +1252,14 @@ def install_component(name: str, *, binary: Path | None = None) -> InstallCompon
                 report.append(f"installed: {target} (from the engine bundle)")
             _atomic_write(target, bundle_text, 0o644)
             written = True
-        origin = "bundled"
     elif target.exists():
-        origin = "operator"
         report.append(f"manifest: {target} (operator-authored — validated, left untouched)")
-    elif alt.exists():
-        # Operator-authored under the .yml spelling: the installation
-        # loader accepts both spellings (layout §3.5), so validate in
-        # place — never rewrite an operator file, never force a rename.
-        origin = "operator"
+    else:
         target = alt
         report.append(
             f"manifest: {alt} (operator-authored, .yml spelling — validated, left untouched)"
         )
-    else:
-        installed = sorted(load_installation(components_dir)) if components_dir.is_dir() else []
-        raise InstallError(
-            f"component {name!r} is not installed and is not a bundled component "
-            f"(bundled: {list(BUNDLED_COMPONENTS)}; installed: {installed or 'nothing'}) — "
-            "external components install by dropping a valid manifest into "
-            f"{components_dir}, then re-running this command"
-        )
 
-    manifest = load_manifest(target)
-    if manifest.name != name:
-        raise InstallError(
-            f"manifest {target.name} declares component {manifest.name!r}, not {name!r} — "
-            "the file name must match metadata.name"
-        )
-
-    if binary is not None and not is_binary_child(manifest):
-        shape = "python child" if _has_venv(manifest) else (manifest.kind or "unknown kind")
-        raise InstallError(
-            f"--binary applies to binary child-process components, and "
-            f"{name!r} is not one ({shape}) — nothing was materialized"
-        )
     if is_binary_child(manifest):
         if layout.system_profile_active():
             # The system profile's slot is install-state recorded
@@ -1214,6 +1282,12 @@ def install_component(name: str, *, binary: Path | None = None) -> InstallCompon
             f"venv: {name} needs a component venv — manifests only here; "
             "(re)build venvs and the unit with `vesma service install`"
         )
+
+    # ── Hardening tail (LY-01; incident 9e468b43): canonical dirs are
+    # created and mode-set only AFTER the materialization succeeded — a
+    # refusing install never leaves a chmod behind. System FHS slots are
+    # skipped (the system installer's zone — see the helper).
+    _ensure_canonical_dirs()
 
     # Same final fail-closed pass as install(): the whole components.d
     # must load (stray file, duplicate, dependency cycle surface HERE).
