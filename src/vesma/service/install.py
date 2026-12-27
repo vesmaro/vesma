@@ -1214,6 +1214,14 @@ def install_component(name: str, *, binary: Path | None = None) -> InstallCompon
     # ── Phase 2 — mutate (validation is done; the materializers keep
     # their own verify-then-write re-checks for TOCTOU honesty) ──────────
     if name in BUNDLED_COMPONENTS:
+        # The atomic tmp-write needs its target directory to EXIST: the
+        # bundled write lands in components.d (and the divergence backup
+        # in its parent, the config root) — create the chain here,
+        # mkdir-only. NO chmod: the canonical modes stay owned by the
+        # hardening tail below, and a refusing install leaves no mode
+        # change behind (incident 9e468b43 discipline; the mkdir itself
+        # is a creation, not a re-tightening of existing dirs).
+        components_dir.mkdir(parents=True, exist_ok=True)
         if alt.exists() and not target.exists():
             # A bundled manifest parked under the non-canonical .yml
             # spelling: MOVE it to the canonical name first — a rename
