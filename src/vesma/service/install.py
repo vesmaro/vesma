@@ -1237,7 +1237,7 @@ def install_component(name: str, *, binary: Path | None = None) -> InstallCompon
                     f"`vesma install {name}`"
                 ) from exc
             report.append(f"moved: {alt.name} → {target.name} (canonical .yaml spelling)")
-        assert bundle_text is not None  # phase 1 read it for this branch
+        assert bundle_text is not None  # nosec B101 - phase 1 read it for this branch (invariant guard, feeds mypy narrowing)
         if target.exists() and target.read_text(encoding="utf-8") == bundle_text:
             report.append(f"manifest: {target} (current — matches the engine bundle)")
         else:
