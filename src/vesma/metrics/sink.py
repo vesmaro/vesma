@@ -101,6 +101,13 @@ _STAGE_STATS_ALLOWLIST = frozenset(
         "stages",  # list of stage names (order contract), capped
         # recall (query itself is raw text — never listed)
         "recall.query_source",
+        # VESMA-R17.1 pair accumulator: the query identity rides as
+        # KEYED DIGESTS only (server-minted at the sink boundary from
+        # the pipeline's own stats; the raw text stays structurally
+        # absent from the allowlist, like recall.query itself).
+        "recall.query_fingerprint",
+        "recall.query_term_fingerprints",
+        "recall.query_terms",
         "recall.candidates",
         "recall.admissible",
         "recall.content_type_filtered",
@@ -184,6 +191,9 @@ _LIST_VALUE_LIMIT = 16
 _ENUM_STR_PATHS = frozenset(
     {
         "recall.query_source",
+        # VESMA-R17.1 — keyed 16-hex digest (format-gated below, not
+        # just length-capped: a drifted digest is a bug, not telemetry).
+        "recall.query_fingerprint",
         "recall.lens.name",
         # VESMA-R14.7 — the per-sector SHA chain (16-hex diagnostic
         # digests, emitted pre-truncated by lanes.compute_sector_chain;
@@ -199,8 +209,18 @@ _ENUM_STR_PATHS = frozenset(
 #: producer drift is refused HERE, at the gate, not just by a test
 #: (the allowlist alone would admit any ≤32-char string on these
 #: paths). Keyed digests leak nothing about the key or the bytes.
+#: VESMA-R17.1 — the query-identity digest joins the same format gate:
+#: its producer (``MetricsStore._inject_query_identity``) emits exactly
+#: this shape from the install-key HMAC; anything else on these paths
+#: is producer drift and is refused at the gate.
 _SECTOR_CHAIN_PATHS = frozenset({"sectors.chain_s1", "sectors.chain_s2", "sectors.chain_s3"})
 _SECTOR_CHAIN_RE = re.compile(r"^[0-9a-f]{16}$")
+_KEYED_DIGEST_PATHS = _SECTOR_CHAIN_PATHS | {"recall.query_fingerprint"}
+_KEYED_DIGEST_RE = _SECTOR_CHAIN_RE
+
+#: VESMA-R17.1 — the per-term digest list path (capped list of keyed
+#: 16-hex digests; stray entries are dropped, never truncated).
+_QUERY_TERM_FP_PATH = "recall.query_term_fingerprints"
 
 #: Phase C usage-loop limits (docs/architecture.md §2 ``usage_reports``).
 #: The usage report is the ONLY client-supplied write into the plane —
@@ -272,10 +292,18 @@ def _project_stage_stats(stats: dict[str, Any]) -> dict[str, Any]:
                     :_LIST_VALUE_LIMIT
                 ]
                 continue
+            if self_ok and path == _QUERY_TERM_FP_PATH and isinstance(value, list):
+                # VESMA-R17.1 — keyed digests only: a stray entry is
+                # producer drift, dropped (never truncated); the list
+                # itself is capped, the true count rides recall.query_terms.
+                kept = [v for v in value if isinstance(v, str) and _KEYED_DIGEST_RE.fullmatch(v)]
+                if kept:
+                    out[path] = kept[:_LIST_VALUE_LIMIT]
+                continue
             if self_ok and path in _ENUM_STR_PATHS and isinstance(value, str):
-                if path in _SECTOR_CHAIN_PATHS and not _SECTOR_CHAIN_RE.match(value):
-                    # VESMA-R14.7 — drifted chain format refused at the
-                    # gate (the only chain producer is the keyed fold,
+                if path in _KEYED_DIGEST_PATHS and not _KEYED_DIGEST_RE.fullmatch(value):
+                    # VESMA-R14.7 / R17.1 — drifted digest format refused
+                    # at the gate (the only producers are keyed folds,
                     # 16 lowercase hex; anything else is a bug, not
                     # telemetry).
                     continue
@@ -393,6 +421,55 @@ class MetricsStore(VerbLedgerMixin):
             hmac.new(self._hmac_key, r.encode("utf-8"), hashlib.sha256).hexdigest() for r in raw
         ]
 
+    def _inject_query_identity(self, stats: dict[str, Any]) -> dict[str, Any]:
+        """VESMA-R17.1 — mint the keyed query identity into a stats COPY.
+
+        The pair accumulator's query side: the effective recall query
+        (``stats.recall.query`` — already carried in the host result but
+        NEVER persisted raw) is reduced to keyed 16-hex digests under
+        the install HMAC key: the whole-query fingerprint (the
+        identical-repeat identity the operator contract §3 heuristic
+        needs), distinct-term digests (lowercase-folded, first-seen
+        order, capped at ``_LIST_VALUE_LIMIT``), and the distinct-term
+        count (the honest size behind the capped list).
+
+        The enriched copy flows through the STANDARD
+        :func:`_project_stage_stats` gate — the allowlist stays the
+        single writer of ``stage_stats_json``, and every emitted key is
+        subject to the same format gate as if any other producer had
+        emitted it. Degraded store (no key), non-dict stats, or an
+        absent/empty query return the ORIGINAL object untouched: no
+        keys, no null placeholders — the row shape must not hint at a
+        suppressed value. The caller's dicts are never mutated.
+        """
+        if not self._hmac_key:
+            return stats
+        recall = stats.get("recall")
+        if not isinstance(recall, dict):
+            return stats
+        query = recall.get("query")
+        if not isinstance(query, str) or not query:
+            return stats
+        query_fp = self.fingerprint(query)
+        if query_fp is None:  # unreachable with a key present; mypy honesty
+            return stats
+        seen: set[str] = set()
+        terms: list[str] = []
+        for match in _SHINGLE_RE.finditer(query):
+            term = match.group(0).lower()
+            if term not in seen:
+                seen.add(term)
+                terms.append(term)
+        identity: dict[str, Any] = {
+            "query_fingerprint": query_fp[:16],
+            "query_terms": len(terms),
+        }
+        capped = terms[:_LIST_VALUE_LIMIT]
+        if capped:
+            fps = [self.fingerprint(t) for t in capped]
+            identity["query_term_fingerprints"] = [fp[:16] for fp in fps if fp is not None]
+        return {**stats, "recall": {**recall, **identity}}
+
     # ── Connection (TraceRecorder-grade degradation) ──────────────────────
 
     def _chmod_sidecar_files(self) -> None:
@@ -480,7 +557,12 @@ class MetricsStore(VerbLedgerMixin):
                 return None
             ts = datetime.now(UTC).timestamp()
             tokens = result.get("tokens") or {}
-            stats = result.get("stats") or {}
+            # VESMA-R17.1: the query identity (keyed digests only) is
+            # minted into a COPY of the stats here, at the recording
+            # boundary — the assemble pipeline itself stays write-free
+            # and cache-untouched; the projection gate below stays the
+            # single writer of stage_stats_json.
+            stats = self._inject_query_identity(result.get("stats") or {})
             blocks = result.get("blocks") or []
             file_val = result.get("file")
             session = result.get("session")
