@@ -196,7 +196,7 @@ def _pair_rows(
         # retention cascade removes old parents, so the stream is
         # naturally bounded by the assemble-family horizon. The table
         # name is fixed and the filter values bind as parameters.
-        "SELECT a.id, a.ts, a.session, a.project, a.agent, a.mode,"
+        "SELECT a.id, a.ts, a.session, a.project, a.agent, a.mode,"  # nosec B608 - static column list; {where} is fixed clause templates, every value binds as a parameter
         " a.query_source, a.file_stem, a.stage_stats_json"
         f" FROM assemble_metrics a{where} ORDER BY a.id",
         args,
