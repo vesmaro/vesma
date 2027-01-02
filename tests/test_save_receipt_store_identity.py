@@ -50,4 +50,8 @@ def test_add_receipt_names_the_store(isolated_config: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "Saved" in result.output
     assert "store" in result.output
-    assert "cli-smoke.db" in result.output
+    # Console width detection differs across runners (tty-less CI vs local
+    # pty): a long tmp path can wrap mid-token, so normalize newlines before
+    # matching the store basename. Robustness-only (CR-087 class A): the
+    # assertion still requires the exact name present in the output.
+    assert "cli-smoke.db" in result.output.replace("\n", "")
