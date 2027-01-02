@@ -224,6 +224,37 @@ vesma integration setup --target hermes
 Full walkthrough: [Hermes section of the integration
 guide](../docs/en/user/integration-guide.md#hermes-agent).
 
+## Sync-on-connect shim (injector plane / hub plugins)
+
+When Vesma runs behind the shared local HTTP MCP injector plane (`vesma serve`
++ injector on `VESMA_URL`, default `http://127.0.0.1:8789/mcp/`), plugin
+flavors in the [vesmaro/agent-plugins](https://github.com/vesmaro/agent-plugins)
+hub launch the sync-on-connect wrapper `vesma-connector.sh` instead of spawning
+a standalone stdio process per client.
+
+The canonical upstream copy ships in this repository at
+[`integrations/mcp/vesma-connector.sh`](mcp/vesma-connector.sh) (byte-identical
+to the hub plugin copies `plugins/vesma/<flavor>/mcp/vesma-connector.sh`,
+mode `0755`, LF line endings). On every MCP (re)connect it:
+
+- enforces the pure-bash loopback-only guard on `VESMA_URL` (refusing off-box
+  URLs before any credentials move) and checks that `python3` is available;
+- discovers `vesma` across `PATH`, `~/.local/bin`, `~/.vesma/venv/bin`, and
+  macOS pip-user paths (`~/Library/Python/3*/bin`), running at most one
+  best-effort user-scope `vesma self-update` per 6h TTL when the CLI trails the
+  plugin manifest version (never downgrading);
+- probes the injector plane and, on Linux/WSL, starts
+  `vesma-mcp-injector.service` with a bounded 15s readiness wait (skipped on
+  macOS/Darwin where systemd is absent);
+- hands off the stdio session via `exec "$CLI_BIN" mcp-bridge` without ever
+  editing harness config files.
+
+The script lives under `integrations/mcp/` — deliberately outside the
+text-mirrored pack trees (`integrations/{skills,agents,instructions}`) — so it
+ships inside the wheel via `integrations/` without colliding with hub surface
+mirroring. See [cli-reference.md](../docs/en/user/cli-reference.md) for
+`vesma mcp-bridge` auth and environment options.
+
 ---
 
 ## Tuning

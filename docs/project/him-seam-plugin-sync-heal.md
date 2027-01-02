@@ -5,6 +5,8 @@ No implementation of `plugin-sync heal` lives in this repository; this file
 contracts expectations, not code. Updated 2026-12-23 for the hub/vesma
 responsibility split (owner word 2026-12-23): the hub owns the general
 mechanism for **all** plugins (R1–R3); vesma keeps its system overlay (R4).
+Pin refreshed 2027-01-02 to hub `vesmaro/agent-plugins` `v0.6.0` (board card
+`431d0c9c`).
 **Owner:** vesma leg (this repository) — Phase 2 self-heal, plan line VESMA-R3.
 **Consumer:** agent-plugins hub leg — the `plugin-sync` audit/heal executor.
 **Contract basis:** Architectural Committee contract of 2026-12-18,
@@ -17,17 +19,25 @@ in the agent-plugins repository (PR #35, **merged** `19cd2a9`, L1-accepted
 2026-12-23): entity↔plugin binding (R1), private-over-shared precedence (R2),
 audit/heal for any plugin and all kinds (R3). Waves A/B/C landed and accepted.
 **Companion:** hub-side decision record `docs/adr/0002-him-matrix-selfheal.md`
-in the agent-plugins repository; reference implementation `tools/plugin-sync`
-in the same repository (pinned build `0d672aea` at contract time;
-re-vendored to hub `edd11ff` / sha256 `82dbb018…c5fb` by the 6.23.6
-train, and to hub `19cd2a9`
-(`19cd2a90a9a2555f76a92afe8ddc823164eab2c5`, the `v0.1.0` state
-carrying ADR-0003 waves R1–R3; blob `0c38ef1d94e8fadc52ae4503a8ac74f35c1e6b24`;
-sha256 `4d1c0aa594ea7d449cda201db26c2ed8b9c47d61da291b5cfd8ddd291badeb3c`)
-by the 6.24.0 train — the contract-time build broke on Python 3.14.4
-argparse `SUPPRESS`; the new pin was verified double-downloaded
-byte-identical and against the offline git object, clean on Python
-3.14.4).
+in the `vesmaro/agent-plugins` hub repository; reference implementation
+`tools/plugin-sync` in the same repository (**current pin:** hub
+`vesmaro/agent-plugins` released tag `v0.6.0`, commit
+`7f647f2d8c8dd3e63df88ca8e4f1201e4a12e087`, identical on `main` base
+`714276b53d7d81802204d730bcb21d7ed7029986`; mode `100755`; git blob
+`39295cc97a03d0bb56751000b96ad7730c79d381`; sha256
+`b6cda7ced97d43686febb655ff198f535f07d10d77442ded4ac6b646a94182d8`, verified
+against the offline git objects at both `v0.6.0` and `714276b5…`, refreshed
+2027-01-02 per board card `431d0c9c`).
+*Historical pin provenance:* contract-time build `0d672aea` (broke on Python
+3.14.4 argparse `SUPPRESS`) → re-vendored to hub `edd11ff` / sha256
+`82dbb018…c5fb` in the 6.23.6 train → superseded by hub `19cd2a9`
+(`19cd2a90a9a2555f76a92afe8ddc823164eab2c5`, then `Korrnals/agent-plugins`
+`v0.1.0` carrying ADR-0003 waves R1–R3; blob
+`0c38ef1d94e8fadc52ae4503a8ac74f35c1e6b24`; sha256
+`4d1c0aa594ea7d449cda201db26c2ed8b9c47d61da291b5cfd8ddd291badeb3c`) in the
+6.24.0 train → superseded by the current `vesmaro/agent-plugins` `v0.6.0` pin
+above (covers hub org migration, idempotent lifecycle driver `d56df04`, and
+the cross-platform wave through `v0.6.0`).
 
 ## Why the seam exists
 
@@ -261,18 +271,18 @@ note together with the acceptance gate.
   residual risks, security contours), §6 (open questions), §8 (binding
   amendments A2, A4).
 - Hub ADR-0003: `docs/adr/0003-entity-binding-precedence-selfheal.md`
-  (agent-plugins repository, PR #35 — <https://github.com/Korrnals/agent-plugins/pull/35>).
+  (`vesmaro/agent-plugins` repository, PR #35 — <https://github.com/vesmaro/agent-plugins/pull/35>).
   §1 composition (R1), §2 precedence doctrine + self-contained
   SHADOWED/STAMP-DRIFT/DUPLICATE definitions (R2), §3 audit/heal
   generalization (R3), §4 vendor gaps VG-1…VG-5. Normative implementation:
   `tools/plugin-sync`, `collide_scan()` / `heal_classify_tier_a()`.
 - Hub decision record: `docs/adr/0002-him-matrix-selfheal.md`
-  (agent-plugins repository).
-- Reference implementation: `tools/plugin-sync`, agent-plugins repository,
-  pinned build `0d672aea` at contract time (re-vendored to hub `edd11ff` /
-  sha256 `82dbb018…c5fb` by the 6.23.6 train; re-vendored to hub `19cd2a9`
-  / sha256 `4d1c0aa5…b3c` by the 6.24.0 train — full anchors in the
-  Companion header above).
+  (`vesmaro/agent-plugins` repository).
+- Reference implementation: `tools/plugin-sync`, `vesmaro/agent-plugins`
+  repository — **current pin:** `v0.6.0` (`7f647f2d` / `main` base `714276b5`,
+  blob `39295cc9…381`, sha256 `b6cda7ce…82d8`, refreshed 2027-01-02; prior
+  historical pins: contract-time `0d672aea` → 6.23.6 `edd11ff` → 6.24.0
+  `19cd2a9` — full anchors in the Companion header above).
 - vesma-side executor: `vesma doctor heal`, Phase 2 self-heal, this
   repository (plan line VESMA-R3); M-slice cross-home `known_homes` /
   COLLISION / prune — PR #559 (<https://github.com/vesmaro/vesma/pull/559>),

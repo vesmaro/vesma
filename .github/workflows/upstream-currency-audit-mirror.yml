@@ -23,8 +23,8 @@ jobs:
     steps:
       - name: Fetch audit tool + hub manifest (public raw)
         run: |
-          curl -fsSL -o upstream_currency.py https://raw.githubusercontent.com/Korrnals/agent-plugins/main/tools/upstream_currency.py
-          curl -fsSL -o marketplace.json https://raw.githubusercontent.com/Korrnals/agent-plugins/main/marketplace.json
+          curl -fsSL -o upstream_currency.py https://raw.githubusercontent.com/vesmaro/agent-plugins/main/tools/upstream_currency.py
+          curl -fsSL -o marketplace.json https://raw.githubusercontent.com/vesmaro/agent-plugins/main/marketplace.json
 
       - uses: actions/setup-python@v5
         with:
