@@ -193,7 +193,8 @@ both are deployed, the memory store is the same, so nothing conflicts.
 | `agents` | `~/.agents/skills/<name>/SKILL.md` | `~/.agents/mcp.json` → top-level `mcpServers` |
 
 > **Plugin carrier (6.21.0+):** when the vesma plugin from the
-> `Korrnals/agent-plugins` hub is installed, it IS the skills carrier for
+> [vesmaro/agent-plugins](https://github.com/vesmaro/agent-plugins) hub is
+> installed, it IS the skills carrier for
 > these targets — `setup`/`update` skip the flat skill copies and remove
 > previously stamped ones (stamped-only; your own files stay untouched),
 > and `verify` reports the surface as carrier-owned. Uninstall still

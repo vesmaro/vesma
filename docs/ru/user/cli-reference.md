@@ -963,7 +963,7 @@ vesma mcp-bridge [OPTIONS]
 VESMA_URL=http://127.0.0.1:8789/mcp/ vesma mcp-bridge
 ```
 
-Список инструментов — в [mcp-tools.md](mcp-tools.md). Шим со стороны плагина живёт в хабе `Korrnals/agent-plugins` (`plugins/vesma/mcp/vesma-connector.sh`).
+Список инструментов — в [mcp-tools.md](mcp-tools.md). Канонический sync-on-connect шим живёт upstream в `integrations/mcp/vesma-connector.sh` и поставляется поканально в хабе [vesmaro/agent-plugins](https://github.com/vesmaro/agent-plugins) (`plugins/vesma/<flavor>/mcp/vesma-connector.sh`).
 
 ---
 

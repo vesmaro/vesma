@@ -949,7 +949,7 @@ The upstream comes from `VESMA_URL` (default `http://127.0.0.1:8789/mcp/`); any 
 VESMA_URL=http://127.0.0.1:8789/mcp/ vesma mcp-bridge
 ```
 
-See [mcp-tools.md](mcp-tools.md) for the tool list. The plugin-side shim lives in the `Korrnals/agent-plugins` hub (`plugins/vesma/mcp/vesma-connector.sh`).
+See [mcp-tools.md](mcp-tools.md) for the tool list. The canonical sync-on-connect shim lives upstream at `integrations/mcp/vesma-connector.sh` and is bundled per flavor in the [vesmaro/agent-plugins](https://github.com/vesmaro/agent-plugins) hub (`plugins/vesma/<flavor>/mcp/vesma-connector.sh`).
 
 ---
 
